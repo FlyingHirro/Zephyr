@@ -1,0 +1,15 @@
+# Rust
+src-tauri/target/
+src-tauri/Cargo.lock
+
+# Node (if any frontend tooling is added later)
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp

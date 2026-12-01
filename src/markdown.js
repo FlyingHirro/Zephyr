@@ -1,0 +1,532 @@
+// Zephyr Markdown — zero dependencies. Parses Markdown, wiki-links, callouts,
+// a lightweight LaTeX subset and a lightweight Mermaid flowchart subset.
+(function () {
+    'use strict';
+
+    const esc = (t) => t
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    // ---------- LaTeX subset ----------
+
+    const SYMBOLS = {
+        alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', zeta: 'ζ',
+        eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ',
+        nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ',
+        upsilon: 'υ', phi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω',
+        Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Pi: 'Π', Sigma: 'Σ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+        times: '×', cdot: '·', div: '÷', pm: '±', mp: '∓',
+        leq: '≤', geq: '≥', neq: '≠', le: '≤', ge: '≥', ne: '≠', ll: '≪', gg: '≫',
+        approx: '≈', equiv: '≡', propto: '∝',
+        infty: '∞', sum: '∑', prod: '∏', int: '∫', partial: '∂', nabla: '∇',
+        forall: '∀', exists: '∃', emptyset: '∅', in: '∈', notin: '∉',
+        subset: '⊂', subseteq: '⊆', cup: '∪', cap: '∩',
+        to: '→', rightarrow: '→', leftarrow: '←', Rightarrow: '⇒', Leftarrow: '⇐',
+        leftrightarrow: '↔', mapsto: '↦', perp: '⊥', parallel: '∥',
+        angle: '∠', star: '⋆', circ: '∘', langle: '⟨', rangle: '⟩',
+        ldots: '…', cdots: '⋯', dots: '…',
+        mathbb: 'b', mathrm: 'r', text: 't', operatorname: 'o'
+    };
+
+    function braceArg(src, i) {
+        // src[i] must be '{'; returns [content, indexAfterBrace]
+        let depth = 0, out = '';
+        for (let j = i; j < src.length; j++) {
+            const c = src[j];
+            if (c === '{') { depth++; if (depth === 1) continue; }
+            if (c === '}') { depth--; if (depth === 0) return [out, j + 1]; }
+            out += c;
+        }
+        return [out, src.length];
+    }
+
+    function latex(tex) {
+        let out = '';
+        let i = 0;
+        while (i < tex.length) {
+            const c = tex[i];
+            if (c === '\\') {
+                let j = i + 1;
+                if (tex[j] === ' ' || tex[j] === ',' || tex[j] === ';') { out += ' '; i = j + 1; continue; }
+                let name = '';
+                while (j < tex.length && /[A-Za-z]/.test(tex[j])) { name += tex[j++]; }
+                if (!name) { out += esc(tex[j] || ''); i = j + 1; continue; }
+                if (name === 'frac' || name === 'dfrac' || name === 'tfrac') {
+                    let num = '', den = '';
+                    if (tex[i + name.length + 1] === '{') {
+                        const a = braceArg(tex, i + name.length + 1); num = a[0];
+                        if (tex[a[1]] === '{') { const b = braceArg(tex, a[1]); den = b[0]; j = b[1]; }
+                    }
+                    out += `<span class="frac"><span class="num">${latex(num)}</span><span class="den">${latex(den)}</span></span>`;
+                    i = j;
+                    continue;
+                }
+                if (name === 'sqrt') {
+                    let body = '';
+                    const p = i + name.length + 1;
+                    if (tex[p] === '{') { const a = braceArg(tex, p); body = a[0]; j = a[1]; }
+                    else { while (j < tex.length && /[^\s^_{}]/.test(tex[j])) body += tex[j++]; }
+                    out += `<span class="sqrt">${latex(body)}</span>`;
+                    i = j;
+                    continue;
+                }
+                if (name === 'left' || name === 'right') {
+                    if (tex[j] === '.') { j++; }
+                    else if (tex[j] === '(' || tex[j] === ')' || tex[j] === '[' || tex[j] === ']') { out += esc(tex[j]); j++; }
+                    else if (tex[j] === '{') { const a = braceArg(tex, j); out += latex(a[0]); j = a[1]; }
+                    i = j;
+                    continue;
+                }
+                if (name === 'text' || name === 'mathrm' || name === 'operatorname' || name === 'mathbb') {
+                    let body = '';
+                    const p = i + name.length + 1;
+                    if (tex[p] === '{') { const a = braceArg(tex, p); body = a[0]; j = a[1]; }
+                    else { while (j < tex.length && /[A-Za-z0-9]/.test(tex[j])) body += tex[j++]; }
+                    out += `<span style="font-style:normal">${esc(body)}</span>`;
+                    i = j;
+                    continue;
+                }
+                if (name === 'overline') {
+                    const a = tex[i + name.length + 1] === '{' ? braceArg(tex, i + name.length + 1) : ['', tex.length];
+                    out += `<span style="border-top:1px solid var(--muted);padding-top:2px">${latex(a[0])}</span>`;
+                    i = a[1];
+                    continue;
+                }
+                if (name === 'boxed') {
+                    const a = tex[i + name.length + 1] === '{' ? braceArg(tex, i + name.length + 1) : ['', tex.length];
+                    out += `<span style="border:1px solid var(--line);border-radius:4px;padding:2px 6px">${latex(a[0])}</span>`;
+                    i = a[1];
+                    continue;
+                }
+                const sym = SYMBOLS[name];
+                if (sym) { out += sym; i = j; continue; }
+                out += esc(name);
+                i = j;
+                continue;
+            }
+            if (c === '^') {
+                let j = i + 1, body = '';
+                if (tex[j] === '{') { const a = braceArg(tex, j); body = a[0]; j = a[1]; }
+                else { while (j < tex.length && /[^\s_{}]/.test(tex[j])) body += tex[j++]; }
+                out += `<sup>${latex(body)}</sup>`;
+                i = j;
+                continue;
+            }
+            if (c === '_') {
+                let j = i + 1, body = '';
+                if (tex[j] === '{') { const a = braceArg(tex, j); body = a[0]; j = a[1]; }
+                else { while (j < tex.length && /[^\s^{}]/.test(tex[j])) body += tex[j++]; }
+                out += `<sub>${latex(body)}</sub>`;
+                i = j;
+                continue;
+            }
+            if (c === '{') { const a = braceArg(tex, i); out += latex(a[0]); i = a[1]; continue; }
+            if (c === '\\' + '') { i++; continue; }
+            out += esc(c);
+            i++;
+        }
+        return out;
+    }
+
+    // ---------- Syntax highlight (generic, cheap) ----------
+
+    const KEYWORDS = new Set([
+        'fn', 'let', 'mut', 'const', 'pub', 'use', 'struct', 'enum', 'impl', 'match', 'if', 'else',
+        'for', 'while', 'loop', 'return', 'async', 'await', 'type', 'class', 'def', 'import', 'from',
+        'export', 'function', 'var', 'new', 'this', 'try', 'catch', 'throw', 'switch', 'case', 'break',
+        'continue', 'true', 'false', 'null', 'undefined', 'None', 'Some', 'Ok', 'Err', 'self', 'where',
+        'static', 'unsafe', 'package', 'extends', 'interface', 'void', 'int', 'float', 'bool', 'string'
+    ]);
+
+    function highlight(code) {
+        let out = '';
+        let i = 0;
+        while (i < code.length) {
+            const c = code[i];
+            if (c === '"' || c === "'" || c === '`') {
+                let j = i + 1;
+                while (j < code.length && code[j] !== c) { if (code[j] === '\\' && j + 1 < code.length) j += 2; else j++; }
+                out += `<span class="tok-str">${esc(code.slice(i, Math.min(j + 1, code.length)))}</span>`;
+                i = j + 1;
+                continue;
+            }
+            if (c === '/' && code[i + 1] === '/') {
+                let j = i; while (j < code.length && code[j] !== '\n') j++;
+                out += `<span class="tok-com">${esc(code.slice(i, j))}</span>`;
+                i = j;
+                continue;
+            }
+            if (c === '#' && (code[i + 1] === ' ' || /[A-Za-z]/.test(code[i + 1] || ''))) {
+                let j = i; while (j < code.length && code[j] !== '\n') j++;
+                out += `<span class="tok-com">${esc(code.slice(i, j))}</span>`;
+                i = j;
+                continue;
+            }
+            if (c === '-' && code[i + 1] === '-') {
+                let j = i; while (j < code.length && code[j] !== '\n') j++;
+                out += `<span class="tok-com">${esc(code.slice(i, j))}</span>`;
+                i = j;
+                continue;
+            }
+            if (/[0-9]/.test(c)) {
+                let j = i; while (j < code.length && /[0-9._xXa-fA-F]/.test(code[j])) j++;
+                out += `<span class="tok-num">${esc(code.slice(i, j))}</span>`;
+                i = j;
+                continue;
+            }
+            if (/[A-Za-z_]/.test(c)) {
+                let j = i; while (j < code.length && /[A-Za-z0-9_]/.test(code[j])) j++;
+                const word = code.slice(i, j);
+                out += KEYWORDS.has(word) ? `<span class="tok-key">${esc(word)}</span>` : esc(word);
+                i = j;
+                continue;
+            }
+            out += esc(c);
+            i++;
+        }
+        return out;
+    }
+
+    // ---------- Mermaid flowchart subset ----------
+
+    function mermaid(src) {
+        const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
+        if (!lines.length) return '';
+        const head = lines[0].match(/^(graph|flowchart)\s+(TD|TB|LR|RL|BT)/i);
+        if (!head) return '';
+        const dir = head[2].toUpperCase();
+        const nodes = new Map();
+        const edges = [];
+
+        const shapeOf = (raw) => {
+            if (raw.startsWith('[[')) return { shape: 'square', label: raw.slice(2, -2) };
+            if (raw.startsWith('([')) return { shape: 'round', label: raw.slice(2, -2) };
+            if (raw.startsWith('((')) return { shape: 'circle', label: raw.slice(2, -2) };
+            if (raw.startsWith('(')) return { shape: 'round', label: raw.slice(1, -1) };
+            if (raw.startsWith('{')) return { shape: 'diamond', label: raw.slice(1, -1) };
+            if (raw.startsWith('[')) return { shape: 'rect', label: raw.slice(1, -1) };
+            return { shape: 'rect', label: raw };
+        };
+
+        const absorb = (token) => {
+            const m = token.match(/^([A-Za-z0-9_]+)\s*(\[\[.*?\]\]|\(.*?\)|\{.*?\}|\[.*?\])?$/);
+            if (!m) return null;
+            const id = m[1];
+            const shape = m[2] ? shapeOf(m[2]) : { shape: 'rect', label: id };
+            if (!nodes.has(id)) nodes.set(id, shape);
+            else if (m[2]) nodes.set(id, shape);
+            return id;
+        };
+
+        for (const line of lines.slice(1)) {
+            const m = line.match(/^([A-Za-z0-9_]+(?:\s*(?:\[\[.*?\]\]|\(.*?\)|\{.*?\}|\[.*?\]))?)\s*(-->|-.->|==>|<-->)\s*(?:\|([^|]*)\|)?\s*([A-Za-z0-9_]+(?:\s*(?:\[\[.*?\]\]|\(.*?\)|\{.*?\}|\[.*?\]))?)$/);
+            if (!m) continue;
+            const from = absorb(m[1]);
+            const to = absorb(m[4]);
+            if (!from || !to) continue;
+            const arrow = m[2];
+            edges.push({
+                from,
+                to,
+                label: (m[3] || '').trim(),
+                style: arrow === '-.->' ? 'dashed' : arrow === '==>' ? 'thick' : 'solid'
+            });
+        }
+
+        if (!nodes.size) return '';
+
+        // Layer assignment: longest path from roots, with a cap for cycles.
+        const adj = new Map();
+        for (const [id] of nodes) adj.set(id, []);
+        for (const e of edges) adj.get(e.from).push(e.to);
+        const layer = new Map();
+        let changed = true, guard = 0;
+        for (const [id] of nodes) if (!edges.some(e => e.to === id)) layer.set(id, 0);
+        while (changed && guard++ < 40) {
+            changed = false;
+            for (const e of edges) {
+                const l = layer.get(e.from);
+                if (l === undefined) continue;
+                const want = l + 1;
+                if (layer.get(e.to) === undefined || layer.get(e.to) < want) { layer.set(e.to, want); changed = true; }
+            }
+        }
+        for (const [id] of nodes) if (layer.get(id) === undefined) layer.set(id, 0);
+
+        const layers = [];
+        for (const [id, l] of layer) {
+            if (!layers[l]) layers[l] = [];
+            layers[l].push(id);
+        }
+        layers.forEach(g => { if (g) g.sort(); });
+
+        const vertical = dir === 'TD' || dir === 'TB' || dir === 'BT';
+        const size = (label) => Math.min(150, Math.max(44, label.length * 7.5 + 22));
+        const gapRow = vertical ? 92 : 150;
+        const gapCol = vertical ? 150 : 92;
+
+        let maxSpan = 0;
+        for (const g of layers) if (g) maxSpan = Math.max(maxSpan, g.length * gapCol);
+        const rows = layers.length;
+        const W = vertical ? maxSpan + 60 : rows * gapRow + 60;
+        const H = vertical ? rows * gapRow + 40 : maxSpan + 60;
+
+        const pos = new Map();
+        for (let l = 0; l < rows; l++) {
+            const g = layers[l] || [];
+            const span = g.length * gapCol;
+            for (let k = 0; k < g.length; k++) {
+                const along = (k + 0.5) * gapCol - span / 2 + (vertical ? W / 2 : H / 2);
+                const across = l * gapRow + 30;
+                pos.set(g[k], vertical ? { x: along, y: across } : { x: across, y: along });
+            }
+        }
+        if (dir === 'BT' || dir === 'RL') {
+            for (const [id, p] of pos) {
+                if (dir === 'BT') p.y = H - p.y;
+                if (dir === 'RL') p.x = W - p.x;
+            }
+        }
+
+        const parts = [];
+        parts.push(`<svg viewBox="0 0 ${Math.ceil(W)} ${Math.ceil(H)}" width="${Math.ceil(W)}" height="${Math.ceil(H)}" role="img">`);
+        parts.push('<defs><marker id="zarrows" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 2L9 5L0 8z" fill="var(--muted)"/></marker></defs>');
+
+        for (const e of edges) {
+            const a = pos.get(e.from), b = pos.get(e.to);
+            if (!a || !b) continue;
+            const dash = e.style === 'dashed' ? ' stroke-dasharray="4 4"' : '';
+            const w = e.style === 'thick' ? 2.2 : 1.2;
+            parts.push(`<path class="edge" d="M${a.x} ${a.y} L${b.x} ${b.y}" stroke-width="${w}"${dash} marker-end="url(#zarrows)"/>`);
+            if (e.label) {
+                parts.push(`<text class="edge-label" x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 5}" text-anchor="middle">${esc(e.label)}</text>`);
+            }
+        }
+
+        for (const [id, n] of nodes) {
+            const p = pos.get(id);
+            if (!p) continue;
+            const w = size(n.label), h = n.shape === 'diamond' ? 46 : 34;
+            const label = esc(n.label.length > 20 ? n.label.slice(0, 19) + '…' : n.label);
+            if (n.shape === 'circle') {
+                parts.push(`<g class="node"><circle cx="${p.x}" cy="${p.y}" r="${Math.min(w, 46) / 2}"/><text x="${p.x}" y="${p.y + 4}" text-anchor="middle">${label}</text></g>`);
+            } else if (n.shape === 'diamond') {
+                parts.push(`<g class="node"><polygon points="${p.x},${p.y - h / 2} ${p.x + w / 2},${p.y} ${p.x},${p.y + h / 2} ${p.x - w / 2},${p.y}"/><text x="${p.x}" y="${p.y + 4}" text-anchor="middle">${label}</text></g>`);
+            } else {
+                const rx = n.shape === 'round' ? h / 2 : 5;
+                parts.push(`<g class="node"><rect x="${p.x - w / 2}" y="${p.y - h / 2}" width="${w}" height="${h}" rx="${rx}"/><text x="${p.x}" y="${p.y + 4}" text-anchor="middle">${label}</text></g>`);
+            }
+        }
+        parts.push('</svg>');
+        return `<div class="mermaid">${parts.join('')}</div>`;
+    }
+
+    // ---------- Inline ----------
+
+    function parseInline(text) {
+        const stash = [];
+        const hold = (html) => { stash.push(html); return `\u0000${stash.length - 1}\u0000`; };
+
+        let s = text;
+
+        // Protect code + math before escaping/other rules.
+        s = s.replace(/`([^`]+)`/g, (_, c) => hold(`<code>${esc(c)}</code>`));
+        s = s.replace(/\$\$([^$]+)\$\$/g, (_, c) => hold(`<span class="math math-block">${latex(c.trim())}</span>`));
+        s = s.replace(/\$([^$\s][^$]*?)\$/g, (_, c) => hold(`<span class="math">${latex(c)}</span>`));
+
+        s = esc(s);
+
+        s = s.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+        s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+        s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
+        s = s.replace(/\*([^*]+?)\*/g, '<em>$1</em>');
+        s = s.replace(/(?<![\w])_([^_]+?)_(?![\w])/g, '<em>$1</em>');
+        s = s.replace(/~~(.+?)~~/g, '<del>$1</del>');
+        s = s.replace(/==(.+?)==/g, '<mark style="background:var(--accent-soft);color:var(--accent);border-radius:3px;padding:1px 4px">$1</mark>');
+        s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" />');
+        s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+        s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) =>
+            `<a class="wikilink" data-note="${name.trim()}">${esc(alias || name)}</a>`);
+        s = s.replace(/(^|[\s(])#([A-Za-z0-9_\/-]+)/g, (_, pre, tag) => `${pre}<span class="tag">#${tag}</span>`);
+
+        s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)]);
+        return s;
+    }
+
+    // ---------- Block level ----------
+
+    const CALLOUT_TYPES = { note: '', info: '', tip: 'tip', warning: 'warning', danger: 'danger', bug: 'danger', quote: '' };
+
+    function parseMarkdown(md) {
+        const lines = md.split('\n');
+        let html = '';
+        let i = 0;
+
+        // YAML-ish frontmatter as chips.
+        if (lines[0] && lines[0].trim() === '---') {
+            const end = lines.findIndex((l, idx) => idx > 0 && l.trim() === '---');
+            if (end > 0) {
+                const chips = lines.slice(1, end)
+                    .filter(l => l.includes(':'))
+                    .map(l => {
+                        const idx = l.indexOf(':');
+                        return `<span><b>${esc(l.slice(0, idx).trim())}</b> ${esc(l.slice(idx + 1).trim())}</span>`;
+                    });
+                if (chips.length) html += `<div class="frontmatter">${chips.join('')}</div>`;
+                i = end + 1;
+            }
+        }
+
+        let inList = false, listType = '';
+        let inTable = false, tableRows = [];
+
+        const closeList = () => { if (inList) { html += listType === 'ul' ? '</ul>' : '</ol>'; inList = false; } };
+        const closeTable = () => {
+            if (!inTable) return;
+            html += '<table>';
+            tableRows.forEach((row, r) => {
+                const cells = row.split('|').slice(1, -1).map(c => c.trim());
+                const tag = r === 0 ? 'th' : 'td';
+                html += `<tr>${cells.map(c => `<${tag}>${parseInline(c)}</${tag}>`).join('')}</tr>`;
+            });
+            html += '</table>';
+            inTable = false;
+            tableRows = [];
+        };
+
+        while (i < lines.length) {
+            const line = lines[i];
+
+            // Fenced code / mermaid
+            if (line.trim().startsWith('```')) {
+                closeList(); closeTable();
+                const lang = line.trim().slice(3).trim().toLowerCase();
+                const body = [];
+                i++;
+                while (i < lines.length && !lines[i].trim().startsWith('```')) { body.push(lines[i]); i++; }
+                i++;
+                const code = body.join('\n');
+                if (lang === 'mermaid') html += mermaid(code);
+                else html += `<pre><code${lang ? ` class="lang-${lang}"` : ''}>${highlight(code)}</code></pre>`;
+                continue;
+            }
+
+            // Display math: $$ on its own lines, with the TeX spanning many lines.
+            if (line.trim() === '$$') {
+                closeList(); closeTable();
+                const body = [];
+                i++;
+                while (i < lines.length && lines[i].trim() !== '$$') { body.push(lines[i]); i++; }
+                if (i < lines.length) i++;
+                html += `<div class="math math-block">${latex(body.join('\n').trim())}</div>`;
+                continue;
+            }
+
+            // Callouts
+            const callout = line.match(/^>\s*\[!(\w+)\]\s*(.*)$/);
+            if (callout) {
+                closeList(); closeTable();
+                const type = CALLOUT_TYPES[callout[1].toLowerCase()] ?? '';
+                const title = callout[2].trim() || callout[1].toUpperCase();
+                const body = [];
+                i++;
+                while (i < lines.length && /^>\s?/.test(lines[i]) && !/^>\s*\[!\w+\]/.test(lines[i])) {
+                    body.push(lines[i].replace(/^>\s?/, ''));
+                    i++;
+                }
+                html += `<div class="callout ${type}"><div class="callout-title">${esc(title)}</div>${parseMarkdown(body.join('\n'))}</div>`;
+                continue;
+            }
+
+            // Blockquote
+            if (/^>\s?/.test(line)) {
+                closeList(); closeTable();
+                const body = [];
+                while (i < lines.length && /^>\s?/.test(lines[i]) && !/^>\s*\[!\w+\]/.test(lines[i])) {
+                    body.push(lines[i].replace(/^>\s?/, ''));
+                    i++;
+                }
+                html += `<blockquote>${parseMarkdown(body.join('\n'))}</blockquote>`;
+                continue;
+            }
+
+            // Tables
+            if (line.trim().startsWith('|') && line.includes('|')) {
+                if (/^\|[\s\-:|]+\|$/.test(line.trim())) { i++; continue; }
+                closeList();
+                inTable = true;
+                tableRows.push(line);
+                i++;
+                continue;
+            }
+            closeTable();
+
+            // Headings
+            const h = line.match(/^(#{1,6})\s+(.+)$/);
+            if (h) {
+                closeList();
+                html += `<h${h[1].length}>${parseInline(h[2].trim())}</h${h[1].length}>`;
+                i++;
+                continue;
+            }
+
+            // Rules
+            if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) {
+                closeList();
+                html += '<hr />';
+                i++;
+                continue;
+            }
+
+            // Tasks
+            const task = line.match(/^\s*[-*+]\s+\[( |x|X)\s*\]\s?(.*)$/);
+            if (task) {
+                if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
+                const done = task[1].toLowerCase() === 'x';
+                html += `<li class="${done ? 'done' : ''}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${parseInline(task[2])}</li>`;
+                i++;
+                continue;
+            }
+
+            // Lists
+            const ul = line.match(/^\s*[-*+]\s+(.+)$/);
+            if (ul) {
+                if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
+                html += `<li>${parseInline(ul[1])}</li>`;
+                i++;
+                continue;
+            }
+            const ol = line.match(/^\s*\d+[.)]\s+(.+)$/);
+            if (ol) {
+                if (!inList || listType !== 'ol') { closeList(); html += '<ol>'; inList = true; listType = 'ol'; }
+                html += `<li>${parseInline(ol[1])}</li>`;
+                i++;
+                continue;
+            }
+            closeList();
+
+            if (line.trim() === '') { i++; continue; }
+
+            // Paragraph: gather consecutive text lines into one <p>.
+            const para = [line];
+            i++;
+            while (i < lines.length && lines[i].trim() !== '' &&
+                lines[i].trim() !== '$$' &&
+                !lines[i].trim().startsWith('```') && !/^#{1,6}\s/.test(lines[i]) &&
+                !/^>\s?/.test(lines[i]) && !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+[.)]\s/.test(lines[i]) &&
+                !lines[i].trim().startsWith('|')) {
+                para.push(lines[i]);
+                i++;
+            }
+            html += `<p>${para.map(parseInline).join('<br />')}</p>`;
+        }
+
+        closeList();
+        closeTable();
+        return html;
+    }
+
+    window.ZephyrMarkdown = { parse: parseMarkdown, latex, mermaid, highlight };
+})();
