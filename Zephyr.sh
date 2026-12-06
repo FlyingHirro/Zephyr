@@ -7,6 +7,11 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 cd "$root/src-tauri"
 
+# rustup lands cargo in ~/.cargo/bin and may not be on PATH
+if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+fi
+
 if ! cargo tauri --version >/dev/null 2>&1; then
     echo "cargo tauri not found. Install it with: cargo install tauri-cli --locked"
     exit 1
