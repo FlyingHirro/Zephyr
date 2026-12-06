@@ -25,7 +25,9 @@ def pixel(x: int, y: int) -> tuple[int, int, int, int]:
         r, g, b = 190, 236, 232
     else:
         t = 1.0 - d
-        r, g, b = int(40 + 110 * t), int(150 + 120 * t), int(150 + 100 * t)
+        r = min(255, int(40 + 110 * t))
+        g = min(255, int(150 + 100 * t))
+        b = min(255, int(150 + 105 * t))
     a = int(255 * max(0.0, min(1.0, (1.0 - d) * 4)))
     return (r, g, b, a)
 
