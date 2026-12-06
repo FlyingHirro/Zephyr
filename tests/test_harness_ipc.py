@@ -179,6 +179,79 @@ class HarnessIPCTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("Unknown command", result["error"])
 
+    def test_list_canvas_finds_canvas_files_without_touching_the_note_index(self):
+        (self.vault / "Board.canvas").write_text(
+            json.dumps({"nodes": [{"id": "a", "type": "text", "x": 0, "y": 0,
+                                   "width": 200, "height": 60, "text": "hi"}], "edges": []}),
+            encoding="utf-8")
+        result = self.invoke("list_canvas", {"root": str(self.vault)})
+        self.assertTrue(result["ok"])
+        self.assertEqual([entry["name"] for entry in result["result"]], ["Board.canvas"])
+        # Canvas files are documents, not notes: the .md index must not count them.
+        index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        self.assertEqual(index["stats"]["notes"], 2)
+
+    def test_canvas_round_trip_clamps_geometry_and_backs_up_the_shape(self):
+        path = self.vault / "Board.canvas"
+        path.write_text(json.dumps({
+            "nodes": [
+                {"id": "a", "type": "shape", "shape": "hexagon", "x": 10 ** 9, "y": -10 ** 9,
+                 "width": 5000, "height": 4, "text": "decide", "color": "2"},
+                {"id": "b", "type": "link", "x": 1, "y": 2, "width": 160, "height": 50, "link": "Alpha.md"},
+            ],
+            "edges": [{"id": "", "fromId": "a", "toId": "b", "label": "go"}],
+        }), encoding="utf-8")
+
+        read = self.invoke("read_canvas", {"path": str(path)})
+        self.assertTrue(read["ok"])
+        nodes = read["result"]["nodes"]
+        self.assertEqual(nodes[0]["x"], 8000.0)
+        self.assertEqual(nodes[0]["y"], -8000.0)
+        self.assertEqual(nodes[0]["width"], 1200.0)
+        self.assertEqual(nodes[0]["height"], 30.0)
+        self.assertEqual(nodes[0]["shape"], "rounded")   # unknown shape falls back
+        self.assertEqual(nodes[1]["link"], "Alpha.md")
+        self.assertEqual(read["result"]["edges"][0]["id"], "e0")
+
+        self.invoke("write_canvas", {"path": str(path), "doc": read["result"]})
+        again = self.invoke("read_canvas", {"path": str(path)})["result"]
+        self.assertEqual(len(again["nodes"]), 2)
+        self.assertEqual(again["nodes"][0]["text"], "decide")
+        self.assertEqual(again["nodes"][0]["color"], "2")
+
+    def test_canvas_rejects_duplicate_ids_dangling_edges_and_junk(self):
+        dup = self.vault / "dup.canvas"
+        dup.write_text(json.dumps({"nodes": [{"id": "a"}, {"id": "a"}]}), encoding="utf-8")
+        self.assertIn("Duplicate canvas node id", self.invoke("read_canvas", {"path": str(dup)})["error"])
+
+        dangling = self.vault / "dangling.canvas"
+        dangling.write_text(json.dumps({"nodes": [{"id": "a"}],
+                                        "edges": [{"id": "e", "fromId": "a", "toId": "ghost"}]}), encoding="utf-8")
+        self.assertIn("not on the canvas", self.invoke("read_canvas", {"path": str(dangling)})["error"])
+
+        linkless = self.vault / "linkless.canvas"
+        linkless.write_text(json.dumps({"nodes": [{"id": "a", "type": "link", "link": "  "}]}), encoding="utf-8")
+        self.assertIn("has no target", self.invoke("read_canvas", {"path": str(linkless)})["error"])
+
+        junk = self.vault / "junk.canvas"
+        junk.write_text("not json at all", encoding="utf-8")
+        self.assertIn("not a canvas file", self.invoke("read_canvas", {"path": str(junk)})["error"])
+
+        huge = self.vault / "huge.canvas"
+        huge.write_text(json.dumps({"nodes": [], "junk": "x" * (self.harness.MAX_CANVAS_BYTES + 1)}),
+                        encoding="utf-8")
+        self.assertIn("too large", self.invoke("read_canvas", {"path": str(huge)})["error"])
+
+    def test_rename_note_keeps_an_explicit_extension(self):
+        (self.vault / "Board.canvas").write_text(json.dumps({"nodes": [], "edges": []}), encoding="utf-8")
+        canvas = self.invoke("rename_note", {"path": str(self.vault / "Board.canvas"),
+                                             "newName": "Plan.canvas"})
+        self.assertTrue(canvas["ok"])
+        self.assertEqual(canvas["result"], str(self.vault / "Plan.canvas"))
+        self.assertTrue((self.vault / "Plan.canvas").is_file())
+        note = self.invoke("rename_note", {"path": str(self.vault / "Alpha.md"), "newName": "Renamed"})
+        self.assertEqual(note["result"], str(self.vault / "Renamed.md"))
+
     def test_index_html_serves_the_tauri_stub(self):
         with urllib.request.urlopen(
             f"http://127.0.0.1:{self.port}/index.html", timeout=REQUEST_TIMEOUT) as response:

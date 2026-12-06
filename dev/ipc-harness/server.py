@@ -9,6 +9,7 @@ frontend be exercised in a browser without the native folder picker.
 Env: ZEPHYR_VAULT (vault returned by plugin:dialog|open), ZEPHYR_PORT.
 """
 import json
+import math
 import os
 import threading
 import time
@@ -24,6 +25,12 @@ IGNORED_DIRS = {"node_modules", ".git", ".obsidian", ".trash"}
 MAX_SEARCH_FILES = 60
 MAX_MATCHES_PER_FILE = 6
 HEADINGS_CAP = 64
+MAX_CANVAS_NODES = 300
+MAX_CANVAS_EDGES = 600
+MAX_CANVAS_BYTES = 512_000
+MAX_CANVAS_TEXT = 2000
+MAX_CANVAS_LABEL = 120
+CANVAS_SHAPES = {"rounded", "square", "diamond", "ellipse"}
 
 state = {"index": None, "dirty": False}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
@@ -138,6 +145,84 @@ def relative_key(root: Path, path: str) -> str:
     except ValueError:
         rel = Path(p.name)
     return trim_md(str(rel).replace("\\", "/").lower())
+
+
+def collect_canvas_files(root: Path) -> list[Path]:
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+        for f in filenames:
+            if f.lower().endswith(".canvas"):
+                out.append(Path(dirpath) / f)
+    return out
+
+
+def normalize_canvas(doc) -> dict:
+    """Mirror of lib.rs normalize_canvas: same errors, same clamps."""
+    nodes_in = doc.get("nodes") or []
+    edges_in = doc.get("edges") or []
+    if len(nodes_in) > MAX_CANVAS_NODES:
+        raise ValueError(f"Canvas has {len(nodes_in)} nodes (max {MAX_CANVAS_NODES})")
+    if len(edges_in) > MAX_CANVAS_EDGES:
+        raise ValueError(f"Canvas has {len(edges_in)} edges (max {MAX_CANVAS_EDGES})")
+
+    def coord(v, fallback=0.0):
+        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+            return float(v)
+        return fallback
+
+    ids = set()
+    nodes = []
+    for raw in nodes_in:
+        ident = str(raw.get("id", "")).strip()
+        if not ident:
+            raise ValueError("Canvas node without an id")
+        if ident in ids:
+            raise ValueError(f'Duplicate canvas node id "{ident}"')
+        ids.add(ident)
+        kind = raw.get("type")
+        if kind not in ("text", "shape", "link"):
+            kind = "text"
+        shape = raw.get("shape")
+        if shape is not None and shape not in CANVAS_SHAPES:
+            shape = "rounded"
+        if kind == "shape" and shape is None:
+            shape = "rounded"
+        link = raw.get("link")
+        if kind == "link" and not str(link or "").strip():
+            raise ValueError(f'Link node "{ident}" has no target')
+        node = {"id": ident, "type": kind,
+                "x": max(-8000.0, min(8000.0, coord(raw.get("x")))),
+                "y": max(-8000.0, min(8000.0, coord(raw.get("y")))),
+                "width": max(60.0, min(1200.0, coord(raw.get("width"), 220.0))),
+                "height": max(30.0, min(900.0, coord(raw.get("height"), 60.0)))}
+        if kind == "shape":
+            node["shape"] = shape
+        if kind == "link":
+            node["link"] = str(link).strip()
+        else:
+            node["text"] = str(raw.get("text") or "")[:MAX_CANVAS_TEXT]
+        if raw.get("color"):
+            node["color"] = raw["color"]
+        nodes.append(node)
+
+    edge_ids = set()
+    edges = []
+    for i, raw in enumerate(edges_in):
+        from_id, to_id = str(raw.get("fromId", "")), str(raw.get("toId", ""))
+        if from_id not in ids or to_id not in ids:
+            raise ValueError(f'Edge "{str(raw.get("id", ""))}" points at a node that is not on the canvas')
+        eid = str(raw.get("id") or "").strip() or f"e{i}"
+        if eid in edge_ids:
+            raise ValueError(f'Duplicate canvas edge id "{eid}"')
+        edge_ids.add(eid)
+        edge = {"id": eid, "fromId": from_id, "toId": to_id}
+        if raw.get("label"):
+            edge["label"] = str(raw["label"])[:MAX_CANVAS_LABEL]
+        if raw.get("color"):
+            edge["color"] = raw["color"]
+        edges.append(edge)
+    return {"nodes": nodes, "edges": edges}
 
 
 def build_index(root: Path) -> dict:
@@ -309,7 +394,9 @@ def cmd_rename_note(args):
     name = (args.get("newName") or args.get("new_name") or "").strip()
     if not name:
         raise ValueError("Empty name")
-    name = name if name.endswith(".md") else f"{name}.md"
+    # An explicit extension is kept (Board.canvas stays a canvas); a bare name
+    # defaults to .md, same as lib.rs.
+    name = name if "." in name else f"{name}.md"
     if "/" in name or "\\" in name:
         raise ValueError("Name must not contain path separators")
     old = Path(args["path"])
@@ -321,6 +408,37 @@ def cmd_rename_note(args):
     old.rename(target)
     state["dirty"] = True
     return str(target)
+
+
+def cmd_read_canvas(args):
+    path = Path(args["path"])
+    raw = path.read_text(encoding="utf-8")
+    if len(raw) > MAX_CANVAS_BYTES:
+        raise ValueError(f"Canvas file is too large ({len(raw)} bytes, max {MAX_CANVAS_BYTES})")
+    try:
+        doc = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path.name} is not a canvas file: {exc}") from exc
+    return normalize_canvas(doc)
+
+
+def cmd_write_canvas(args):
+    doc = normalize_canvas(args.get("doc") or {})
+    path = Path(args["path"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    state["dirty"] = True
+    return None
+
+
+def cmd_list_canvas(args):
+    root = Path(args["root"])
+    if not root.is_dir():
+        raise ValueError(f"Not a directory: {args['root']}")
+    entries = [{"name": p.name, "path": str(p), "size": p.stat().st_size,
+                "mtime_ms": mtime_ms(p)} for p in collect_canvas_files(root)]
+    entries.sort(key=lambda e: e["name"].lower())
+    return entries
 
 
 def cmd_toggle_task(args):
@@ -352,6 +470,9 @@ COMMANDS = {
     "get_backlinks": cmd_get_backlinks,
     "toggle_task": cmd_toggle_task,
     "rename_note": cmd_rename_note,
+    "read_canvas": cmd_read_canvas,
+    "write_canvas": cmd_write_canvas,
+    "list_canvas": cmd_list_canvas,
     "plugin:dialog|open": lambda args: str(VAULT),
 }
 

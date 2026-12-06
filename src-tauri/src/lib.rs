@@ -1,11 +1,11 @@
 // Zephyr backend — plain .md files on disk plus a cached vault index
 // (wiki-links, tasks, stats). No database, no cloud, no async runtime.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
@@ -13,6 +13,14 @@ use walkdir::WalkDir;
 const IGNORED_DIRS: [&str; 4] = ["node_modules", ".git", ".obsidian", ".trash"];
 const MAX_SEARCH_FILES: usize = 60;
 const MAX_MATCHES_PER_FILE: usize = 6;
+// Canvas documents are JSON beside the notes: bounded so a stray file cannot
+// blow up the view or the memory footprint.
+const MAX_CANVAS_NODES: usize = 300;
+const MAX_CANVAS_EDGES: usize = 600;
+const MAX_CANVAS_BYTES: usize = 512_000;
+const MAX_CANVAS_TEXT: usize = 2000;
+const MAX_CANVAS_LABEL: usize = 120;
+const CANVAS_SHAPES: [&str; 4] = ["rounded", "square", "diamond", "ellipse"];
 
 #[derive(Serialize, Clone)]
 pub struct FileEntry {
@@ -84,6 +92,61 @@ pub struct SearchResult {
     pub matches: Vec<Match>,
 }
 
+/// A `.canvas` document node. Field names match Obsidian's `.canvas` JSON
+/// (`type`, `fromId`, `toId`) so their files load unchanged.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CanvasNode {
+    pub id: String,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub shape: Option<String>,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub width: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub link: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CanvasEdge {
+    #[serde(default)]
+    pub id: String,
+    #[serde(rename = "fromId")]
+    pub from_id: String,
+    #[serde(rename = "toId")]
+    pub to_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CanvasDoc {
+    #[serde(default)]
+    pub nodes: Vec<CanvasNode>,
+    #[serde(default)]
+    pub edges: Vec<CanvasEdge>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct CanvasEntry {
+    pub name: String,
+    pub path: String,
+    pub size: usize,
+    pub mtime_ms: u64,
+}
+
 #[derive(Serialize, Clone)]
 pub struct VaultIndex {
     pub root: String,
@@ -99,7 +162,9 @@ pub struct VaultIndex {
 
 #[derive(Default)]
 pub struct AppState {
-    cache: Mutex<Option<VaultIndex>>,
+    // Shared, not copied: a warm hit hands out the same index instead of deep-cloning
+    // 1200 notes, their links and the backlink maps on every refresh.
+    cache: Mutex<Option<Arc<VaultIndex>>>,
     dirty: Mutex<bool>,
 }
 fn now_ms() -> u64 {
@@ -390,24 +455,35 @@ fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
     if cached.root != root.to_string_lossy() {
         return false;
     }
-    let mut count = 0usize;
-    for path in collect_md_files(root) {
-        count += 1;
-        if mtime_ms(&path) > cached.generated_ms {
-            return false;
-        }
+    let paths = collect_md_files(root);
+    if paths.len() != cached.files.len() {
+        return false;
     }
-    count == cached.files.len()
+    // Stat-only, and split across threads like the index build: serially this
+    // probe cost more than the rebuild it was supposed to skip.
+    let generated = cached.generated_ms;
+    let threads = paths.len().div_ceil(200).clamp(1, 8);
+    let chunk = paths.len().div_ceil(threads).max(1);
+    let mut handles = Vec::new();
+    for group in paths.chunks(chunk) {
+        let group = group.to_vec();
+        handles.push(thread::spawn(move || {
+            group.iter().all(|p| mtime_ms(p) <= generated)
+        }));
+    }
+    handles.into_iter().all(|h| h.join().unwrap_or(false))
 }
 
-fn index_for(root: &Path, state: &AppState, force: bool) -> Result<VaultIndex, String> {
-    let mut cache = state.cache.lock().map_err(|e| e.to_string())?;
+fn index_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<VaultIndex>, String> {
+    let cache = state.cache.lock().map_err(|e| e.to_string())?;
     let dirty = *state.dirty.lock().map_err(|e| e.to_string())?;
     if !force && !dirty && cache.as_ref().map(|c| is_fresh(root, c)).unwrap_or(false) {
+        // Arc clone: bump the refcount, do not copy the vault.
         return Ok(cache.clone().expect("cached index"));
     }
-    let index = build_index(root);
-    *cache = Some(index.clone());
+    drop(cache);
+    let index = Arc::new(build_index(root));
+    *state.cache.lock().map_err(|e| e.to_string())? = Some(index.clone());
     *state.dirty.lock().map_err(|e| e.to_string())? = false;
     Ok(index)
 }
@@ -554,7 +630,7 @@ fn vault_index(
     root: String,
     force: Option<bool>,
     state: tauri::State<'_, AppState>,
-) -> Result<VaultIndex, String> {
+) -> Result<Arc<VaultIndex>, String> {
     let path = Path::new(&root);
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
@@ -581,11 +657,17 @@ fn get_backlinks(
 
 #[tauri::command]
 fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    rename_note_at(path, new_name, &state.dirty)
+}
+
+fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result<String, String> {
     let name = new_name.trim();
     if name.is_empty() {
         return Err("Empty name".to_string());
     }
-    let name = if name.ends_with(".md") {
+    // A name carrying an extension is used as-is (so Board.canvas stays a
+    // canvas); a bare name keeps the historical .md default.
+    let name = if name.contains('.') {
         name.to_string()
     } else {
         format!("{name}.md")
@@ -605,7 +687,7 @@ fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>
         return Err(format!("A note named {name} already exists"));
     }
     fs::rename(&old, &target).map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    *dirty.lock().map_err(|e| e.to_string())? = true;
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -637,6 +719,146 @@ fn toggle_task_line(line: &mut String) -> bool {
     }
 }
 
+fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
+    WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_type().is_file()
+                && e
+                    .path()
+                    .extension()
+                    .map(|x| x.eq_ignore_ascii_case("canvas"))
+                    .unwrap_or(false)
+        })
+        .map(|e| e.path().to_path_buf())
+        .collect()
+}
+
+/// Validate and clamp a canvas document. Anything unusable is an error rather
+/// than a silent fix, so a hand-edited file tells the user what is wrong.
+fn normalize_canvas(doc: CanvasDoc) -> Result<CanvasDoc, String> {
+    if doc.nodes.len() > MAX_CANVAS_NODES {
+        return Err(format!("Canvas has {} nodes (max {MAX_CANVAS_NODES})", doc.nodes.len()));
+    }
+    if doc.edges.len() > MAX_CANVAS_EDGES {
+        return Err(format!("Canvas has {} edges (max {MAX_CANVAS_EDGES})", doc.edges.len()));
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    let mut nodes = Vec::with_capacity(doc.nodes.len());
+    for mut n in doc.nodes {
+        let id = n.id.trim().to_string();
+        if id.is_empty() {
+            return Err("Canvas node without an id".to_string());
+        }
+        if !ids.insert(id.clone()) {
+            return Err(format!("Duplicate canvas node id \"{id}\""));
+        }
+        if !n.x.is_finite() {
+            n.x = 0.0;
+        }
+        if !n.y.is_finite() {
+            n.y = 0.0;
+        }
+        n.x = n.x.clamp(-8000.0, 8000.0);
+        n.y = n.y.clamp(-8000.0, 8000.0);
+        n.width = if n.width.is_finite() { n.width.clamp(60.0, 1200.0) } else { 220.0 };
+        n.height = if n.height.is_finite() { n.height.clamp(30.0, 900.0) } else { 60.0 };
+        if n.text.chars().count() > MAX_CANVAS_TEXT {
+            n.text = n.text.chars().take(MAX_CANVAS_TEXT).collect();
+        }
+        if n.kind != "shape" && n.kind != "link" {
+            n.kind = "text".to_string();
+        }
+        if let Some(shape) = &n.shape {
+            if !CANVAS_SHAPES.contains(&shape.as_str()) {
+                n.shape = Some("rounded".to_string());
+            }
+        }
+        if n.kind == "shape" && n.shape.is_none() {
+            n.shape = Some("rounded".to_string());
+        }
+        if n.kind == "link" && n.link.as_ref().map(|l| l.trim().is_empty()).unwrap_or(true) {
+            return Err(format!("Link node \"{id}\" has no target"));
+        }
+        nodes.push(n);
+    }
+
+    let mut edge_ids = std::collections::HashSet::new();
+    let mut edges = Vec::with_capacity(doc.edges.len());
+    for (i, mut e) in doc.edges.into_iter().enumerate() {
+        if !ids.contains(e.from_id.as_str()) || !ids.contains(e.to_id.as_str()) {
+            return Err(format!("Edge \"{}\" points at a node that is not on the canvas", e.id.trim()));
+        }
+        let id = if e.id.trim().is_empty() {
+            format!("e{i}")
+        } else {
+            e.id.trim().to_string()
+        };
+        if !edge_ids.insert(id.clone()) {
+            return Err(format!("Duplicate canvas edge id \"{id}\""));
+        }
+        e.id = id;
+        if let Some(label) = &e.label {
+            if label.chars().count() > MAX_CANVAS_LABEL {
+                e.label = Some(label.chars().take(MAX_CANVAS_LABEL).collect());
+            }
+        }
+        edges.push(e);
+    }
+
+    Ok(CanvasDoc { nodes, edges })
+}
+
+#[tauri::command]
+fn read_canvas(path: String) -> Result<CanvasDoc, String> {
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if content.len() > MAX_CANVAS_BYTES {
+        return Err(format!("Canvas file is too large ({} bytes, max {MAX_CANVAS_BYTES})", content.len()));
+    }
+    let doc: CanvasDoc = serde_json::from_str(&content)
+        .map_err(|e| format!("{} is not a canvas file: {e}", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path)))?;
+    normalize_canvas(doc)
+}
+
+#[tauri::command]
+fn write_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    write_canvas_doc(&path, doc, &state.dirty)
+}
+
+fn write_canvas_doc(path: &str, doc: CanvasDoc, dirty: &Mutex<bool>) -> Result<(), String> {
+    let doc = normalize_canvas(doc)?;
+    if let Some(parent) = Path::new(&path).parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())?;
+    *dirty.lock().map_err(|e| e.to_string())? = true;
+    Ok(())
+}
+
+#[tauri::command]
+fn list_canvas(root: String) -> Result<Vec<CanvasEntry>, String> {
+    let root = Path::new(&root);
+    if !root.is_dir() {
+        return Err(format!("Not a directory: {}", root.display()));
+    }
+    let mut out = Vec::new();
+    for path in collect_canvas_files(root) {
+        out.push(CanvasEntry {
+            name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            path: path.to_string_lossy().to_string(),
+            size: path.metadata().map(|m| m.len()).unwrap_or(0) as usize,
+            mtime_ms: mtime_ms(&path),
+        });
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(out)
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -650,7 +872,10 @@ pub fn run() {
             vault_index,
             get_backlinks,
             toggle_task,
-            rename_note
+            rename_note,
+            read_canvas,
+            write_canvas,
+            list_canvas
         ])
         .manage(AppState::default())
         .run(tauri::generate_context!())
@@ -786,6 +1011,8 @@ mod tests {
         let again = index_for(&root, &state, false).unwrap();
         assert_eq!(first.stats.notes, again.stats.notes);
         assert_eq!(first.generated_ms, again.generated_ms);
+        // A warm hit hands out the same index; it must not deep-copy the vault.
+        assert!(Arc::ptr_eq(&first, &again), "warm hit deep-cloned the index");
         fs::write(root.join("c.md"), "three").unwrap();
         *state.dirty.lock().unwrap() = true;
         let third = index_for(&root, &state, false).unwrap();
@@ -795,8 +1022,9 @@ mod tests {
     }
 
     /// Throughput smoke test over a synthetic vault: 1200 notes spread across
-    /// folders, each with links and tasks. Prints the real numbers; the bounds
-    /// are generous so a debug build is never flaky.
+    /// folders, each with links and tasks. Each measurement is repeated so the
+    /// printed numbers are a median, not one lucky pass. The bounds are generous
+    /// so a debug build is never flaky.
     #[test]
     fn index_and_search_throughput_on_a_large_vault() {
         let root = temp_vault("throughput");
@@ -816,22 +1044,142 @@ mod tests {
             );
         }
 
-        let index = build_index(&root);
-        assert_eq!(index.stats.notes, notes);
-        assert_eq!(index.stats.tasks, notes * 2);
-        assert!(index.stats.edges > 0);
-        let index_ms = index.stats.rebuild_ms;
+        let median = |runs: &mut Vec<u64>| {
+            runs.sort_unstable();
+            runs[runs.len() / 2]
+        };
 
-        let started = Instant::now();
-        let hits = search_files(root.to_string_lossy().to_string(), "zephyr".to_string())
-            .unwrap_or_else(|e| panic!("search failed: {e}"));
-        let search_ms = started.elapsed().as_millis();
-        assert_eq!(hits.len(), MAX_SEARCH_FILES);
-        assert!(hits.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
+        // Cold rebuilds: the walk every vault-open pays for.
+        let state = AppState::default();
+        let mut cold = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let index = index_for(&root, &state, true).unwrap();
+            assert_eq!(index.stats.notes, notes);
+            assert_eq!(index.stats.tasks, notes * 2);
+            assert!(index.stats.edges > 0);
+            cold.push(started.elapsed().as_millis() as u64);
+        }
+        // Warm hits: freshness probe + cached clone, what typing actually costs.
+        let mut warm = Vec::new();
+        for _ in 0..5 {
+            let started = Instant::now();
+            let index = index_for(&root, &state, false).unwrap();
+            assert_eq!(index.stats.notes, notes);
+            warm.push(started.elapsed().as_millis() as u64);
+        }
+        let mut search = Vec::new();
+        for _ in 0..3 {
+            let started = Instant::now();
+            let hits = search_files(root.to_string_lossy().to_string(), "zephyr".to_string())
+                .unwrap_or_else(|e| panic!("search failed: {e}"));
+            assert_eq!(hits.len(), MAX_SEARCH_FILES);
+            assert!(hits.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
+            search.push(started.elapsed().as_millis() as u64);
+        }
 
-        println!("throughput: {notes} notes -> index {index_ms}ms, search {search_ms}ms");
+        let index_ms = median(&mut cold);
+        let cache_ms = median(&mut warm);
+        let search_ms = median(&mut search);
+        println!(
+            "throughput over {notes} notes (median of 3): rebuild {index_ms}ms ({}..{}ms), cached refresh {cache_ms}ms ({}..{}ms), search {search_ms}ms ({}..{}ms)",
+            cold.iter().min().unwrap(), cold.iter().max().unwrap(),
+            warm.iter().min().unwrap(), warm.iter().max().unwrap(),
+            search.iter().min().unwrap(), search.iter().max().unwrap()
+        );
         assert!(index_ms < 1500, "index took {index_ms}ms");
         assert!(search_ms < 1500, "search took {search_ms}ms");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn canvas_round_trip_clamps_geometry_and_keeps_links() {
+        let root = temp_vault("canvas");
+        let path = root.join("Board.canvas");
+        fs::write(
+            &path,
+            r#"{"nodes":[{"id":"a","type":"shape","shape":"hexagon","x":1e9,"y":-1e9,"width":5000,"height":4,"text":"decide","color":"2"},{"id":"b","type":"link","x":10,"y":20,"width":160,"height":50,"link":"welcome.md"}],"edges":[{"id":"","fromId":"a","toId":"b","label":"go"}]}"#,
+        )
+        .unwrap();
+        let doc = read_canvas(path.to_string_lossy().to_string()).unwrap();
+        assert_eq!(doc.nodes.len(), 2);
+        assert_eq!(doc.nodes[0].x, 8000.0);
+        assert_eq!(doc.nodes[0].y, -8000.0);
+        assert_eq!(doc.nodes[0].width, 1200.0);
+        assert_eq!(doc.nodes[0].height, 30.0);
+        assert_eq!(doc.nodes[0].kind, "shape");
+        assert_eq!(doc.nodes[0].shape.as_deref(), Some("rounded"));
+        assert_eq!(doc.nodes[1].kind, "link");
+        assert_eq!(doc.nodes[1].link.as_deref(), Some("welcome.md"));
+        assert_eq!(doc.edges[0].id, "e0");
+        assert_eq!(doc.edges[0].to_id, "b");
+
+        let state = AppState::default();
+        write_canvas_doc(&path.to_string_lossy().to_string(), doc.clone(), &state.dirty).unwrap();
+        let again = read_canvas(path.to_string_lossy().to_string()).unwrap();
+        assert_eq!(again.nodes.len(), 2);
+        assert_eq!(again.edges.len(), 1);
+        assert_eq!(again.nodes[0].text, "decide");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn canvas_rejects_duplicate_ids_dangling_edges_and_huge_files() {
+        let root = temp_vault("canvas-bad");
+        let dup = root.join("dup.canvas");
+        fs::write(&dup, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"a","x":1,"y":1}]}"#).unwrap();
+        assert!(read_canvas(dup.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas node id"));
+
+        let dangling = root.join("bad.canvas");
+        fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#).unwrap();
+        assert!(read_canvas(dangling.to_string_lossy().to_string()).unwrap_err().contains("not on the canvas"));
+
+        let linkless = root.join("linkless.canvas");
+        fs::write(&linkless, r#"{"nodes":[{"id":"a","type":"link","x":0,"y":0,"link":"   "}]}"#).unwrap();
+        assert!(read_canvas(linkless.to_string_lossy().to_string()).unwrap_err().contains("has no target"));
+
+        let huge = root.join("huge.canvas");
+        let junk = "x".repeat(MAX_CANVAS_BYTES + 1);
+        fs::write(&huge, format!("{{\"nodes\":[],\"junk\":\"{junk}\"}}")).unwrap();
+        assert!(read_canvas(huge.to_string_lossy().to_string()).unwrap_err().contains("too large"));
+
+        let many = root.join("many.canvas");
+        let mut node_json = String::new();
+        for i in 0..MAX_CANVAS_NODES + 1 {
+            if i > 0 {
+                node_json.push(',');
+            }
+            node_json.push_str(&format!("{{\"id\":\"n{i}\",\"x\":0,\"y\":0}}"));
+        }
+        fs::write(&many, format!("{{\"nodes\":[{node_json}],\"edges\":[]}}")).unwrap();
+        assert!(read_canvas(many.to_string_lossy().to_string()).unwrap_err().contains("max"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn list_canvas_finds_canvas_files_and_skips_junk_dirs() {
+        let root = temp_vault("canvas-list");
+        write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        write(&root.join("sub").join("other.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        write(&root.join(".trash").join("Junk.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        write(&root.join("UPPER.CANVAS"), r#"{"nodes":[],"edges":[]}"#);
+        write(&root.join("note.md"), "not a canvas");
+        let entries = list_canvas(root.to_string_lossy().to_string()).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["Board.canvas", "other.canvas", "UPPER.CANVAS"]);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn rename_note_keeps_an_explicit_extension() {
+        let root = temp_vault("rename-ext");
+        write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        write(&root.join("Note.md"), "hi");
+        let state = AppState::default();
+        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.dirty).unwrap();
+        assert_eq!(Path::new(&canvas).file_name().unwrap().to_string_lossy(), "Plan.canvas");
+        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.dirty).unwrap();
+        assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
         fs::remove_dir_all(&root).ok();
     }
 }

@@ -5,6 +5,13 @@ src-tauri/Cargo.lock
 # Node (if any frontend tooling is added later)
 node_modules/
 
+# Python dev harness
+__pycache__/
+*.pyc
+
+# Dev throwaway vault (dev/smoke-vault.py)
+.smoke-vault/
+
 # OS
 .DS_Store
 Thumbs.db

@@ -1,0 +1,484 @@
+// Zephyr Canvas — tiny .canvas editor on a 2D canvas. No dependencies.
+// Drag a node to move it, drag its corner to resize, Shift+drag from one node to
+// another to link them, click an edge to select it, double-click an edge to label it.
+// Format mirrors Obsidian's .canvas JSON: { nodes:[{id,type,x,y,width,height,text,link,shape,color}],
+// edges:[{id,fromId,toId,label,color}] } so an Obsidian canvas file loads unchanged.
+(function () {
+    'use strict';
+
+    const PALETTE = { '1': '#e2707a', '2': '#f0b564', '3': '#56cbb8', '4': '#9ec7f0', '5': '#c9a0dc', '6': '#8b9aab' };
+    const MIN_W = 60, MIN_H = 30, MAX_W = 1200, MAX_H = 900;
+    const GRID = 40;
+    const HANDLE = 10;      // resize handle, in screen px
+    const EDGE_HIT = 7;     // how close to an edge counts as clicking it (screen px)
+
+    function colorOf(c) {
+        if (!c) return 'rgba(139, 154, 171, 0.6)';
+        if (PALETTE[c]) return PALETTE[c];
+        if (/^#[0-9a-f]{3,8}$/i.test(c)) return c;
+        return 'rgba(139, 154, 171, 0.6)';
+    }
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const num = (v, fallback) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+
+    function create(canvas, handlers) {
+        const h = handlers || {};
+        const ctx = canvas.getContext('2d');
+        let doc = { nodes: [], edges: [] };
+        let view = { x: 0, y: 0, scale: 1 };
+        let selected = null, selEdge = null, hover = null, hoverHandle = false;
+        let drag = null, pan = null, resizer = null, connect = null, mouse = { x: 0, y: 0 };
+        let W = 0, H = 0, dpr = 1;
+
+        function resize() {
+            const rect = canvas.getBoundingClientRect();
+            dpr = window.devicePixelRatio || 1;
+            W = Math.max(120, rect.width);
+            H = Math.max(120, rect.height);
+            canvas.width = Math.round(W * dpr);
+            canvas.height = Math.round(H * dpr);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            draw();
+        }
+
+        const toWorld = (px, py) => ({ x: px / view.scale + view.x, y: py / view.scale + view.y });
+        const toScreen = (wx, wy) => ({ x: (wx - view.x) * view.scale, y: (wy - view.y) * view.scale });
+        const nodeById = (id) => doc.nodes.find(n => n.id === id);
+
+        function bounds() {
+            if (!doc.nodes.length) return null;
+            let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+            for (const n of doc.nodes) {
+                x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y);
+                x1 = Math.max(x1, n.x + n.width); y1 = Math.max(y1, n.y + n.height);
+            }
+            return { x0, y0, x1, y1 };
+        }
+
+        function fit() {
+            const b = bounds();
+            if (!b) { view = { x: 0, y: 0, scale: 1 }; return; }
+            const pad = 40;
+            const bw = b.x1 - b.x0 + pad * 2, bh = b.y1 - b.y0 + pad * 2;
+            view.scale = clamp(Math.min(W / bw, H / bh), 0.25, 1.6);
+            view.x = b.x0 - pad - (W / view.scale - bw) / 2;
+            view.y = b.y0 - pad - (H / view.scale - bh) / 2;
+        }
+
+        function wrapText(text, width) {
+            const words = String(text).split(/\s+/).filter(Boolean);
+            const lines = [];
+            let line = '';
+            for (const word of words) {
+                const next = line ? line + ' ' + word : word;
+                if (ctx.measureText(next).width > width && line) { lines.push(line); line = word; }
+                else line = next;
+            }
+            if (line) lines.push(line);
+            return lines;
+        }
+
+        // Point on a node's border along the ray from its centre toward (wx, wy).
+        function borderPoint(n, wx, wy) {
+            const cx = n.x + n.width / 2, cy = n.y + n.height / 2;
+            const dx = wx - cx, dy = wy - cy;
+            if (!dx && !dy) return { x: cx, y: cy };
+            const tx = dx ? (n.width / 2) / Math.abs(dx) : Infinity;
+            const ty = dy ? (n.height / 2) / Math.abs(dy) : Infinity;
+            const t = Math.min(tx, ty);
+            return { x: cx + dx * t, y: cy + dy * t };
+        }
+
+        function draw() {
+            ctx.clearRect(0, 0, W, H);
+            ctx.fillStyle = '#0e1116';
+            ctx.fillRect(0, 0, W, H);
+
+            // Faint grid so dragging has something to push against.
+            if (view.scale > 0.45) {
+                const step = GRID * view.scale;
+                const offX = (-view.x * view.scale) % step, offY = (-view.y * view.scale) % step;
+                ctx.fillStyle = 'rgba(139, 154, 171, 0.12)';
+                for (let x = offX; x < W; x += step) {
+                    for (let y = offY; y < H; y += step) ctx.fillRect(x, y, 1.5, 1.5);
+                }
+            }
+
+            ctx.font = `${Math.round(12 * view.scale)}px "Segoe UI", system-ui, sans-serif`;
+
+            for (const e of doc.edges) {
+                const a = nodeById(e.fromId), b = nodeById(e.toId);
+                if (!a || !b) continue;
+                const ac = { x: a.x + a.width / 2, y: a.y + a.height / 2 };
+                const bc = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+                const p1 = borderPoint(a, bc.x, bc.y), p2 = borderPoint(b, ac.x, ac.y);
+                const lit = selEdge === e.id || (selected && (e.fromId === selected || e.toId === selected));
+                ctx.strokeStyle = e.color ? colorOf(e.color) : (lit ? '#56cbb8' : 'rgba(139, 154, 171, 0.35)');
+                ctx.lineWidth = lit ? 2.2 : 1.4;
+                const sx1 = (p1.x - view.x) * view.scale, sy1 = (p1.y - view.y) * view.scale;
+                const sx2 = (p2.x - view.x) * view.scale, sy2 = (p2.y - view.y) * view.scale;
+                ctx.beginPath();
+                ctx.moveTo(sx1, sy1);
+                ctx.lineTo(sx2, sy2);
+                ctx.stroke();
+                // Arrowhead at the target.
+                const ang = Math.atan2(sy2 - sy1, sx2 - sx1);
+                const size = 7 * view.scale;
+                ctx.fillStyle = ctx.strokeStyle;
+                ctx.beginPath();
+                ctx.moveTo(sx2, sy2);
+                ctx.lineTo(sx2 - size * Math.cos(ang - 0.4), sy2 - size * Math.sin(ang - 0.4));
+                ctx.lineTo(sx2 - size * Math.cos(ang + 0.4), sy2 - size * Math.sin(ang + 0.4));
+                ctx.closePath();
+                ctx.fill();
+                if (e.label) {
+                    ctx.fillStyle = 'rgba(219, 227, 234, 0.75)';
+                    ctx.textAlign = 'center';
+                    ctx.fillText(e.label, (sx1 + sx2) / 2, (sy1 + sy2) / 2 - 6 * view.scale);
+                }
+            }
+
+            for (const n of doc.nodes) {
+                const sx = (n.x - view.x) * view.scale, sy = (n.y - view.y) * view.scale;
+                const sw = n.width * view.scale, sh = n.height * view.scale;
+                const stroke = colorOf(n.color);
+                const isSel = selected === n.id, isHover = hover === n.id;
+                ctx.fillStyle = isSel ? 'rgba(86, 203, 184, 0.14)' : 'rgba(27, 34, 43, 0.92)';
+                ctx.strokeStyle = isSel ? '#56cbb8' : isHover ? 'rgba(86, 203, 184, 0.6)' : stroke;
+                ctx.lineWidth = isSel ? 2 : 1.4;
+                const shape = n.shape || 'rounded';
+                ctx.beginPath();
+                if (shape === 'ellipse') {
+                    ctx.ellipse(sx + sw / 2, sy + sh / 2, sw / 2, sh / 2, 0, 0, Math.PI * 2);
+                } else if (shape === 'diamond') {
+                    ctx.moveTo(sx + sw / 2, sy); ctx.lineTo(sx + sw, sy + sh / 2);
+                    ctx.lineTo(sx + sw / 2, sy + sh); ctx.lineTo(sx, sy + sh / 2);
+                    ctx.closePath();
+                } else if (shape === 'square') {
+                    ctx.rect(sx, sy, sw, sh);
+                } else {
+                    ctx.roundRect(sx, sy, sw, sh, Math.min(10 * view.scale, sw / 4, sh / 4));
+                }
+                ctx.fill();
+                ctx.stroke();
+
+                const text = n.link ? n.link.replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop() : (n.text || '');
+                ctx.fillStyle = n.link ? '#9ad6cf' : 'rgba(219, 227, 234, 0.88)';
+                ctx.textAlign = 'left';
+                const pad = 10 * view.scale;
+                const lines = wrapText(text, sw - pad * 2);
+                const lineH = 1.45 * Math.round(12 * view.scale);
+                const top = sy + sh / 2 - (Math.min(lines.length, Math.floor(sh / lineH)) * lineH) / 2 + lineH * 0.8;
+                const cap = Math.min(lines.length, Math.max(1, Math.floor(sh / lineH)));
+                for (let i = 0; i < cap; i++) {
+                    const line = lines[i];
+                    ctx.fillText(i === cap - 1 && lines.length > cap ? line.slice(0, 18) + '…' : line, sx + pad, top + i * lineH);
+                }
+            }
+
+            // Resize handle on the selected node's bottom-right corner.
+            const sel = selected ? nodeById(selected) : null;
+            if (sel) {
+                const c = toScreen(sel.x + sel.width, sel.y + sel.height);
+                ctx.fillStyle = hoverHandle ? '#8fe3d4' : '#56cbb8';
+                ctx.fillRect(c.x - HANDLE / 2, c.y - HANDLE / 2, HANDLE, HANDLE);
+            }
+
+            // Dashed preview while Shift+dragging a new edge.
+            if (connect) {
+                const a = nodeById(connect.fromId);
+                if (a) {
+                    const w = toWorld(mouse.x, mouse.y);
+                    const p1 = borderPoint(a, w.x, w.y);
+                    const s1 = toScreen(p1.x, p1.y);
+                    ctx.setLineDash([5, 4]);
+                    ctx.strokeStyle = 'rgba(86, 203, 184, 0.85)';
+                    ctx.lineWidth = 1.6;
+                    ctx.beginPath();
+                    ctx.moveTo(s1.x, s1.y);
+                    ctx.lineTo(mouse.x, mouse.y);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+                    const ang = Math.atan2(mouse.y - s1.y, mouse.x - s1.x);
+                    const size = 7 * view.scale;
+                    ctx.fillStyle = 'rgba(86, 203, 184, 0.85)';
+                    ctx.beginPath();
+                    ctx.moveTo(mouse.x, mouse.y);
+                    ctx.lineTo(mouse.x - size * Math.cos(ang - 0.4), mouse.y - size * Math.sin(ang - 0.4));
+                    ctx.lineTo(mouse.x - size * Math.cos(ang + 0.4), mouse.y - size * Math.sin(ang + 0.4));
+                    ctx.closePath();
+                    ctx.fill();
+                }
+            }
+        }
+
+        function nodeAt(wx, wy) {
+            for (let i = doc.nodes.length - 1; i >= 0; i--) {
+                const n = doc.nodes[i];
+                if (wx >= n.x && wx <= n.x + n.width && wy >= n.y && wy <= n.y + n.height) return n;
+            }
+            return null;
+        }
+
+        // Screen-space corner of the selected node: the resize handle.
+        function handleAt(n, p) {
+            const c = toScreen(n.x + n.width, n.y + n.height);
+            return Math.abs(p.x - c.x) <= HANDLE && Math.abs(p.y - c.y) <= HANDLE;
+        }
+
+        // Nearest edge within EDGE_HIT screen px, or null.
+        function edgeAt(wx, wy) {
+            const tol = EDGE_HIT / view.scale;
+            let best = null, bestDist = tol;
+            for (const e of doc.edges) {
+                const a = nodeById(e.fromId), b = nodeById(e.toId);
+                if (!a || !b) continue;
+                const ax = a.x + a.width / 2, ay = a.y + a.height / 2;
+                const dx = b.x + b.width / 2 - ax, dy = b.y + b.height / 2 - ay;
+                const len2 = dx * dx + dy * dy;
+                const t = len2 ? clamp(((wx - ax) * dx + (wy - ay) * dy) / len2, 0, 1) : 0;
+                const dist = Math.hypot(wx - (ax + dx * t), wy - (ay + dy * t));
+                if (dist < bestDist) { bestDist = dist; best = e; }
+            }
+            return best;
+        }
+
+        const local = (ev) => {
+            const rect = canvas.getBoundingClientRect();
+            return { x: ev.clientX - rect.left, y: ev.clientY - rect.top };
+        };
+
+        canvas.addEventListener('mousedown', (ev) => {
+            canvas.tabIndex = 0;
+            canvas.focus();
+            const p = local(ev);
+            mouse = p;
+            const w = toWorld(p.x, p.y);
+            const hit = nodeAt(w.x, w.y);
+            const sel = selected ? nodeById(selected) : null;
+            if (sel && !ev.shiftKey && handleAt(sel, p)) {
+                resizer = { id: sel.id, sx: p.x, sy: p.y, w: sel.width, h: sel.height, moved: false };
+                canvas.style.cursor = 'nwse-resize';
+                return;
+            }
+            if (ev.shiftKey && hit) {
+                connect = { fromId: hit.id };
+                selected = hit.id;
+                selEdge = null;
+                canvas.style.cursor = 'crosshair';
+                draw();
+                return;
+            }
+            if (hit) drag = { id: hit.id, dx: w.x - hit.x, dy: w.y - hit.y, moved: false };
+            else {
+                const edge = edgeAt(w.x, w.y);
+                if (edge) { selected = null; selEdge = edge.id; draw(); return; }
+                pan = { sx: p.x, sy: p.y, ox: view.x, oy: view.y, moved: false };
+            }
+        });
+
+        canvas.addEventListener('mousemove', (ev) => {
+            const p = local(ev);
+            mouse = p;
+            const w = toWorld(p.x, p.y);
+            if (resizer) {
+                const n = nodeById(resizer.id);
+                if (n) {
+                    n.width = clamp(resizer.w + (p.x - resizer.sx) / view.scale, MIN_W, MAX_W);
+                    n.height = clamp(resizer.h + (p.y - resizer.sy) / view.scale, MIN_H, MAX_H);
+                    resizer.moved = true;
+                    h.onChange && h.onChange();
+                    draw();
+                }
+            } else if (connect) {
+                draw();
+            } else if (drag) {
+                const n = nodeById(drag.id);
+                if (n) {
+                    n.x = clamp(w.x - drag.dx, -8000, 8000);
+                    n.y = clamp(w.y - drag.dy, -8000, 8000);
+                    drag.moved = true;
+                    h.onChange && h.onChange();
+                    draw();
+                }
+            } else if (pan) {
+                view.x = pan.ox - (p.x - pan.sx) / view.scale;
+                view.y = pan.oy - (p.y - pan.sy) / view.scale;
+                pan.moved = true;
+                draw();
+            } else {
+                const hit = nodeAt(w.x, w.y);
+                const selNow = selected ? nodeById(selected) : null;
+                const overHandle = !!(selNow && handleAt(selNow, p));
+                if (overHandle !== hoverHandle) { hoverHandle = overHandle; draw(); }
+                if (hit !== hover) { hover = hit ? hit.id : null; draw(); }
+                canvas.style.cursor = overHandle ? 'nwse-resize' : hit ? 'grab' : 'default';
+            }
+        });
+
+        canvas.addEventListener('mouseup', (ev) => {
+            const p = local(ev);
+            const w = toWorld(p.x, p.y);
+            if (resizer) {
+                if (resizer.moved) h.onChange && h.onChange();
+                resizer = null;
+            } else if (connect) {
+                const target = nodeAt(w.x, w.y);
+                if (target && target.id !== connect.fromId && addEdge(connect.fromId, target.id)) {
+                    h.onChange && h.onChange();
+                }
+                connect = null;
+                canvas.style.cursor = 'default';
+            } else if (drag && !drag.moved) selected = drag.id;
+            else if (pan && !pan.moved) { selected = null; selEdge = null; }
+            drag = null; pan = null;
+            draw();
+        });
+
+        canvas.addEventListener('mouseleave', () => {
+            hover = null; drag = null; pan = null; resizer = null; connect = null;
+            canvas.style.cursor = 'default';
+            draw();
+        });
+
+        canvas.addEventListener('dblclick', (ev) => {
+            const w = toWorld(local(ev).x, local(ev).y);
+            const hit = nodeAt(w.x, w.y);
+            if (hit) {
+                if (hit.link && h.onOpen) h.onOpen(hit.link);
+                else if (h.onEdit) h.onEdit(hit);
+            } else {
+                const edge = edgeAt(w.x, w.y);
+                if (edge) {
+                    selected = null; selEdge = edge.id;
+                    draw();
+                    h.onLabel && h.onLabel(edge);
+                    return;
+                }
+                h.onAdd && h.onAdd(Math.round(w.x), Math.round(w.y));
+            }
+        });
+
+        canvas.addEventListener('wheel', (ev) => {
+            ev.preventDefault();
+            const p = local(ev);
+            const before = toWorld(p.x, p.y);
+            view.scale = clamp(view.scale * (ev.deltaY < 0 ? 1.12 : 0.89), 0.25, 3);
+            view.x = before.x - p.x / view.scale;
+            view.y = before.y - p.y / view.scale;
+            draw();
+        }, { passive: false });
+
+        canvas.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Escape') { selected = null; selEdge = null; draw(); return; }
+            if (ev.key === 'Delete' || ev.key === 'Backspace') {
+                if (selected) {
+                    removeNode(selected);
+                    h.onChange && h.onChange();
+                    ev.preventDefault();
+                } else if (selEdge) {
+                    removeEdge(selEdge);
+                    h.onChange && h.onChange();
+                    ev.preventDefault();
+                }
+            }
+        });
+
+        function nextId(prefix) {
+            const taken = prefix === 'e'
+                ? (id) => doc.edges.some(e => e.id === id)
+                : (id) => nodeById(id);
+            let i = 1;
+            while (taken(prefix + i)) i++;
+            return prefix + i;
+        }
+
+        function addNode(x, y, text) {
+            const node = { id: nextId('n'), type: 'text', x, y, width: 220, height: 60, text: text || '' };
+            doc.nodes.push(node);
+            selected = node.id;
+            draw();
+            return node;
+        }
+
+        function removeNode(id) {
+            doc.nodes = doc.nodes.filter(n => n.id !== id);
+            doc.edges = doc.edges.filter(e => e.fromId !== id && e.toId !== id);
+            if (selected === id) selected = null;
+            selEdge = null;
+            draw();
+        }
+
+        // Shift+drag lands here: same pair twice is not an edge worth keeping.
+        function addEdge(fromId, toId) {
+            if (!fromId || !toId || fromId === toId) return null;
+            if (doc.edges.some(e => e.fromId === fromId && e.toId === toId)) return null;
+            const edge = { id: nextId('e'), fromId, toId, label: null, color: null };
+            doc.edges.push(edge);
+            selected = null;
+            selEdge = edge.id;
+            draw();
+            return edge;
+        }
+
+        function removeEdge(id) {
+            doc.edges = doc.edges.filter(e => e.id !== id);
+            if (selEdge === id) selEdge = null;
+            draw();
+        }
+
+        function setData(next) {
+            doc = {
+                nodes: (next.nodes || []).map(n => ({
+                    id: String(n.id), type: n.type || 'text', shape: n.shape || 'rounded',
+                    x: num(n.x, 0), y: num(n.y, 0),
+                    width: clamp(num(n.width, 220), MIN_W, MAX_W),
+                    height: clamp(num(n.height, 60), MIN_H, MAX_H),
+                    text: n.text || '', link: n.link || null, color: n.color || null
+                })),
+                edges: (next.edges || []).map((e, i) => ({
+                    id: String(e.id || `e${i}`), fromId: String(e.fromId), toId: String(e.toId),
+                    label: e.label || null, color: e.color || null
+                }))
+            };
+            selected = null; selEdge = null; hover = null; hoverHandle = false;
+            resizer = null; connect = null;
+            fit();
+            draw();
+        }
+
+        function getData() {
+            return {
+                nodes: doc.nodes.map(n => {
+                    const out = { id: n.id, type: n.type, x: Math.round(n.x), y: Math.round(n.y), width: Math.round(n.width), height: Math.round(n.height) };
+                    if (n.type === 'shape') out.shape = n.shape || 'rounded';
+                    if (n.link) out.link = n.link; else out.text = n.text || '';
+                    if (n.color) out.color = n.color;
+                    return out;
+                }),
+                edges: doc.edges.map(e => {
+                    const out = { id: e.id, fromId: e.fromId, toId: e.toId };
+                    if (e.label) out.label = e.label;
+                    if (e.color) out.color = e.color;
+                    return out;
+                })
+            };
+        }
+
+        window.addEventListener('resize', resize);
+        resize();
+
+        return {
+            setData, getData, resize, fit, redraw: draw, addNode, removeNode,
+            addEdge, removeEdge,
+            select: (id) => { selected = id; selEdge = null; draw(); },
+            selected: () => selected,
+            selectedEdge: () => selEdge,
+            stats: () => ({ nodes: doc.nodes.length, edges: doc.edges.length }),
+            camera: () => ({ ...view })
+        };
+    }
+
+    window.ZephyrCanvas = { create, palette: PALETTE };
+})();

@@ -20,18 +20,25 @@
     const wrapper = $('editor-wrapper');
     const graphCanvas = $('graph-canvas');
     const graphHint = $('graph-hint');
+    const graphTip = $('graph-tip');
+    const drawingCanvas = $('drawing-canvas');
+    const canvasHint = $('canvas-hint');
 
     const state = {
         root: null,
         file: null,
         content: '',
-        view: 'edit',      // edit | preview | split
+        view: 'edit',      // edit | preview | split | graph
+        prevView: 'edit',  // what Ctrl+G / Esc returns to
         tab: 'links',
-        index: null
+        index: null,
+        canvas: null,      // CanvasDoc while a .canvas file is open, else null
+        canvases: []       // canvas files in the vault, from list_canvas
     };
 
-    let saveTimer = 0, searchTimer = 0, previewTimer = 0, indexTimer = 0;
+    let saveTimer = 0, searchTimer = 0, previewTimer = 0, indexTimer = 0, canvasTimer = 0;
     let graph = null;
+    let drawing = null;
 
     // ---------- helpers ----------
 
@@ -95,8 +102,12 @@
       modal('Zephyr', el('div', undefined, msg), 'Dismiss');
     }
 
-    const baseName = (p) => p.split(/[\\/]/).pop().replace(/\.md$/, '');
+    const baseName = (p) => p.split(/[\\/]/).pop().replace(/\.(md|canvas)$/, '');
     const relPath = (p) => (state.root ? p.slice(state.root.length + 1) : p).replace(/\\/g, '/');
+    // New paths use whatever separator the vault root actually uses, so creating
+    // notes/canvases works on Windows (`C:\vault`) and POSIX (`/home/hiro/vault`).
+    const vaultBase = () => (state.root || '').replace(/[\\/]+$/, '');
+    const vaultSep = () => (state.root && state.root.includes('/') ? '/' : '\\');
     // Wiki-links may name a subfolder ([[Projects/Alpha]]): keep the folder
     // parts, sanitize each segment, and let the backend create the directory.
     const joinVault = (name) => {
@@ -104,7 +115,7 @@
             .map(s => s.trim().replace(/[:*?"<>|]/g, '').trim())
             .filter(Boolean);
         if (!parts.length) return null;
-        return state.root.replace(/[\\/]+$/, '') + '\\' + parts.join('\\') + '.md';
+        return vaultBase() + vaultSep() + parts.join(vaultSep()) + '.md';
     };
 
     // ---------- vault ----------
@@ -120,9 +131,11 @@
         if (!chosen) return;
         state.root = chosen;
         state.file = null;
+        state.canvas = null;
+        state.view = 'edit';
+        clearTimeout(canvasTimer);
         fileTitle.textContent = '—';
-        editor.classList.remove('hidden');
-        emptyState.classList.add('hidden');
+        applyView();
         await refresh(true);
     }
 
@@ -130,6 +143,8 @@
         if (!state.root) return;
         try {
             state.index = await invoke('vault_index', { root: state.root, force: !!force });
+            // Canvas files sit beside the notes but are not part of the .md index.
+            state.canvases = await invoke('list_canvas', { root: state.root }).catch(() => []);
         } catch (e) { fail(e); return; }
         renderStats();
         renderTree();
@@ -170,18 +185,30 @@
                 tree.appendChild(row);
             }
         }
+        if (state.canvases.length) {
+            tree.appendChild(el('div', 'tree-dir', 'Canvas'));
+            for (const c of state.canvases) {
+                const row = el('div', 'tree-item canvas' + (c.path === state.file ? ' active' : ''));
+                row.appendChild(icon('i-canvas'));
+                row.appendChild(el('span', 'tree-name', baseName(c.name)));
+                row.title = c.path;
+                row.onclick = () => openCanvas(c.path);
+                tree.appendChild(row);
+            }
+        }
     }
 
     async function openFile(path) {
         try {
             state.content = await invoke('read_file', { path });
         } catch (e) { fail(e); return; }
+        state.canvas = null;
+        clearTimeout(canvasTimer);
         state.file = path;
         editor.value = state.content;
-        editor.classList.remove('hidden');
-        emptyState.classList.add('hidden');
         fileTitle.textContent = baseName(path);
         markSaved('Opened');
+        applyView();
         renderTree();
         renderLinks();
         renderGraph();
@@ -203,6 +230,7 @@
 
     async function saveNow() {
         if (!state.file) return;
+        if (state.canvas) return saveCanvasNow();
         try {
             await invoke('write_file', { path: state.file, content: editor.value });
             state.content = editor.value;
@@ -213,6 +241,13 @@
     }
 
     function updateEditorStats() {
+        if (state.canvas && drawing) {
+            const s = drawing.stats();
+            $('stat-words').textContent = `${s.nodes} nodes`;
+            $('stat-chars').textContent = `${s.edges} edges`;
+            $('stat-read').textContent = 'canvas';
+            return;
+        }
         const text = editor.value;
         const words = text.split(/\s+/).filter(Boolean).length;
         $('stat-words').textContent = `${words} words`;
@@ -243,20 +278,51 @@
             baseName(f.name).toLowerCase() === wanted || relPath(f.path).toLowerCase() === wanted) || null;
     }
 
+    // One place decides what the middle panel shows: editor, preview, split,
+    // a .canvas document, or the graph.
+    function applyView() {
+        const graphOn = state.view === 'graph';
+        const canvasOn = !!state.canvas && !graphOn;
+        graphCanvas.classList.toggle('hidden', !graphOn);
+        graphTip.classList.toggle('hidden', !graphOn);
+        graphHint.classList.toggle('hidden', !graphOn || !!(state.index && state.index.nodes.length));
+        drawingCanvas.classList.toggle('hidden', !canvasOn);
+        canvasHint.classList.toggle('hidden', !canvasOn);
+        editor.classList.toggle('hidden', graphOn || canvasOn || state.view === 'preview');
+        preview.classList.toggle('hidden', graphOn || canvasOn || state.view === 'edit');
+        emptyState.classList.toggle('hidden', !!state.root || graphOn || canvasOn);
+        wrapper.classList.toggle('split', state.view === 'split' && !graphOn && !canvasOn);
+        $('toggle-preview').classList.toggle('active', state.view === 'preview');
+        $('toggle-split').classList.toggle('active', state.view === 'split');
+        $('toggle-graph').classList.toggle('active', graphOn);
+        $('toggle-preview').disabled = graphOn || canvasOn;
+        $('toggle-split').disabled = graphOn || canvasOn;
+        document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn);
+        if (graphOn) requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
+        if (!graphOn && !canvasOn && state.view !== 'edit') renderPreview();
+    }
+
     function setView(view) {
+        if (state.canvas && view !== 'graph') return;   // a canvas has no editor/preview halves
+        if (view !== 'graph') state.prevView = view;
         state.view = view;
-        editor.classList.toggle('hidden', view === 'preview');
-        preview.classList.toggle('hidden', view === 'edit');
-        wrapper.classList.toggle('split', view === 'split');
-        $('toggle-preview').classList.toggle('active', view === 'preview');
-        $('toggle-split').classList.toggle('active', view === 'split');
-        document.body.classList.toggle('no-panel', view === 'preview');
-        if (view !== 'edit') renderPreview();
-        if (graph) graph.resize();
+        applyView();
     }
 
     function togglePreview() { setView(state.view === 'preview' ? 'edit' : 'preview'); }
     function toggleSplit() { setView(state.view === 'split' ? 'edit' : 'split'); }
+
+    // Ctrl+G hands the middle panel to the graph; pressing it again returns
+    // to whatever was on screen. Canvas mode keeps its own document.
+    function toggleGraph() {
+        if (state.view === 'graph') {
+            state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
+        } else {
+            state.prevView = state.view;
+            state.view = 'graph';
+        }
+        applyView();
+    }
 
     // In split view the two panes travel together, matched by scroll fraction.
     let scrollOwner = null;
@@ -290,6 +356,12 @@
         const back = $('backlinks-list');
         out.textContent = '';
         back.textContent = '';
+        if (state.canvas) {
+            const s = drawing ? drawing.stats() : { nodes: state.canvas.nodes.length, edges: state.canvas.edges.length };
+            out.appendChild(el('div', 'empty-note', `${s.nodes} nodes · ${s.edges} edges`));
+            back.appendChild(el('div', 'empty-note', 'Canvas files are not indexed'));
+            return;
+        }
         if (!state.index || !state.file) {
             out.appendChild(el('div', 'empty-note', 'No note open'));
             back.appendChild(el('div', 'empty-note', 'Nothing references this note yet'));
@@ -320,15 +392,17 @@
 
     function renderGraph() {
         if (!graph) graph = window.ZephyrGraph.create(graphCanvas, (node) => {
+            // Clicking a node leaves graph view and opens the note behind it.
+            if (state.view === 'graph') state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
+            applyView();
             if (node.path) openFile(node.path);
             else createNote(node.name);
         });
         if (!state.index || !state.index.nodes.length) {
-            graphHint.classList.remove('hidden');
             graph.setData([], [], null);
+            applyView();
             return;
         }
-        graphHint.classList.add('hidden');
         const nodes = state.index.nodes.map(n => ({
             id: n.id,
             name: n.name,
@@ -339,16 +413,102 @@
         graph.setData(nodes, state.index.edges, state.file);
     }
 
+    // ---------- canvas ----------
+
+    function touchCanvas() {
+        state.canvas = drawing.getData();
+        markDirty();
+        clearTimeout(canvasTimer);
+        canvasTimer = setTimeout(saveCanvasNow, 700);
+        updateEditorStats();
+        renderLinks();
+    }
+
+    function ensureDrawing() {
+        if (!drawing) {
+            drawing = window.ZephyrCanvas.create(drawingCanvas, {
+                onChange: touchCanvas,
+                onAdd: (x, y) => ask('New node', '', 'Add').then((text) => {
+                    if (text === null) return;
+                    drawing.addNode(x, y, text);
+                    touchCanvas();
+                }),
+                onEdit: (node) => ask('Edit node', node.text, 'Save').then((text) => {
+                    if (text === null) return;
+                    node.text = text;
+                    drawing.redraw();
+                    touchCanvas();
+                }),
+                onOpen: (link) => {
+                    const hit = findNote(String(link).replace(/\.md$/, ''));
+                    if (hit) openFile(hit.path);
+                    else fail(`No note named ${link} in this vault.`);
+                },
+                onLabel: (edge) => ask('Edge label', edge.label || '', 'Save').then((text) => {
+                    if (text === null) return;
+                    edge.label = text.trim();
+                    drawing.redraw();
+                    touchCanvas();
+                })
+            });
+        }
+        return drawing;
+    }
+
+    async function openCanvas(path) {
+        let doc;
+        try {
+            doc = await invoke('read_canvas', { path });
+        } catch (e) { fail(e); return; }
+        state.canvas = doc;
+        state.file = path;
+        state.content = '';
+        state.view = state.view === 'graph' ? 'edit' : state.view;
+        clearTimeout(saveTimer);
+        fileTitle.textContent = baseName(path);
+        markSaved('Opened');
+        const view = ensureDrawing();
+        view.setData(doc);
+        view.resize();
+        applyView();
+        renderTree();
+        renderLinks();
+        renderGraph();
+        updateEditorStats();
+    }
+
+    async function saveCanvasNow() {
+        if (!state.file || !state.canvas || !drawing) return;
+        try {
+            await invoke('write_canvas', { path: state.file, doc: drawing.getData() });
+            state.canvas = drawing.getData();
+            markSaved('Saved ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        } catch (e) { fail(e); }
+    }
+
+    async function newCanvasFlow() {
+        if (!state.root) { fail('Open a vault first (Ctrl+O).'); return; }
+        const name = await ask('New canvas', 'Untitled');
+        if (name === null) return;
+        const parts = String(name).split(/[\\/]/).map(s => s.trim().replace(/[:*?"<>|]/g, '').trim()).filter(Boolean);
+        if (!parts.length) { fail('That name is not usable.'); return; }
+        const path = vaultBase() + vaultSep() + parts.join(vaultSep()) + '.canvas';
+        const starter = {
+            nodes: [{ id: 'n1', type: 'text', x: 0, y: 0, width: 240, height: 60, text: parts[parts.length - 1] }],
+            edges: []
+        };
+        try {
+            await invoke('create_file', { path, content: JSON.stringify(starter) });
+            await refresh(true);
+            await openCanvas(path);
+        } catch (e) { fail(e); }
+    }
+
     function switchTab(tab) {
         state.tab = tab;
         document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
         $('panel-links').classList.toggle('hidden', tab !== 'links');
-        $('panel-graph').classList.toggle('hidden', tab !== 'graph');
         $('panel-tasks').classList.toggle('hidden', tab !== 'tasks');
-        if (tab === 'graph') {
-            graphHint.classList.toggle('hidden', !!(state.index && state.index.nodes.length));
-            requestAnimationFrame(() => graph && graph.resize());
-        }
         if (tab === 'tasks') renderTasks();
     }
 
@@ -429,7 +589,8 @@
         fileTitle.classList.remove('hidden');
         if (!name || !state.file) return;
         try {
-            const path = await invoke('rename_note', { path: state.file, newName: name });
+            const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
+            const path = await invoke('rename_note', { path: state.file, newName: withExt });
             state.file = path;
             fileTitle.textContent = baseName(path);
             await refresh(true);
@@ -449,7 +610,11 @@
             emptyState.classList.remove('hidden');
             fileTitle.textContent = '—';
             saveState.textContent = '';
+            state.canvas = null;
+            clearTimeout(canvasTimer);
+            state.view = state.view === 'graph' ? 'edit' : state.view;
             await refresh(true);
+            applyView();
             renderLinks();
         } catch (e) { fail(e); }
     }
@@ -703,6 +868,12 @@
         if (ev.key === 'Escape') {
             switcher.classList.add('hidden');
             templateMenu.classList.add('hidden');
+            if (state.view === 'graph') {
+                state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
+                applyView();
+                return;
+            }
+            if (state.canvas && drawing) drawing.select(null);
             if (editor.classList.contains('hidden') && !preview.classList.contains('hidden')) setView('edit');
             return;
         }
@@ -718,15 +889,18 @@
             case 't': ev.preventDefault(); openTemplates(); break;
             case 'f': ev.preventDefault(); searchInput.focus(); searchInput.select(); break;
             case 'r': ev.preventDefault(); startRename(); break;
-            case 'g': ev.preventDefault(); switchTab('graph'); break;
+            case 'g': ev.preventDefault(); toggleGraph(); break;
+            case 'd': ev.preventDefault(); newCanvasFlow(); break;
         }
     });
 
     $('open-folder').onclick = pickVault;
     $('empty-open').onclick = pickVault;
     $('new-note').onclick = newNoteFlow;
+    $('new-canvas').onclick = newCanvasFlow;
     $('toggle-preview').onclick = togglePreview;
     $('toggle-split').onclick = toggleSplit;
+    $('toggle-graph').onclick = toggleGraph;
     $('templates').onclick = openTemplates;
     $('rename-file').onclick = startRename;
     $('delete-file').onclick = deleteFlow;
@@ -734,4 +908,5 @@
 
     updateEditorStats();
     switchTab('links');
+    applyView();
 })();

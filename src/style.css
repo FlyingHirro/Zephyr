@@ -49,6 +49,9 @@ body {
 #app {
     display: grid;
     grid-template-columns: 264px minmax(0, 1fr) 296px;
+    /* An auto row would grow to the sidebar's content and get clipped by
+       body{overflow:hidden}, so the file tree never gets a scrollbar. */
+    grid-template-rows: minmax(0, 1fr);
     height: 100vh;
     background:
         radial-gradient(1200px 600px at 75% -10%, rgba(86, 203, 184, 0.06), transparent 60%),
@@ -66,6 +69,7 @@ body.no-panel #right-panel { display: none; }
     display: flex;
     flex-direction: column;
     min-width: 0;
+    min-height: 0;
 }
 
 .vault-bar {
@@ -514,18 +518,56 @@ kbd {
 .link-count { margin-left: auto; font-family: var(--font-mono); font-size: 10px; color: var(--dim); }
 .empty-note { font-size: 12px; color: var(--dim); padding: 4px 8px; }
 
-#panel-graph { position: relative; padding: 0; }
-#graph-canvas { width: 100%; height: 100%; display: block; }
+#graph-canvas {
+    grid-area: 1 / 1;
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: #0e1116;
+    outline: none;
+    touch-action: none;
+}
+#graph-canvas:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
 .graph-hint {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    grid-area: 1 / 1;
+    justify-self: center;
+    align-self: center;
     font-size: 12px;
     color: var(--dim);
     pointer-events: none;
 }
+
+.pane-tip {
+    grid-area: 1 / 1;
+    justify-self: end;
+    align-self: end;
+    margin: 0 10px 10px 0;
+    padding: 4px 9px;
+    font-size: 11px;
+    color: var(--muted);
+    background: rgba(14, 17, 22, 0.72);
+    border: 1px solid var(--line-soft);
+    border-radius: 6px;
+    pointer-events: none;
+    max-width: 66%;
+}
+.pane-tip kbd { font-size: 9.5px; }
+
+/* ---------- Canvas document ---------- */
+
+#drawing-canvas {
+    grid-area: 1 / 1;
+    width: 100%;
+    height: 100%;
+    display: block;
+    background: #0e1116;
+    outline: none;
+    touch-action: none;
+}
+#drawing-canvas:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+.tree-item.canvas .i { color: var(--accent-2); }
+.icon-btn:disabled { opacity: 0.35; cursor: default; }
+.icon-btn:disabled:hover { background: transparent; color: var(--muted); border-color: var(--line-soft); }
 
 .task-row {
     display: flex;

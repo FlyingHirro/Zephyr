@@ -21,6 +21,7 @@
             <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="17" r="2.5"/><path d="M7.5 8.5L11 14.5M16.5 7.5L13 14.5M8 7h7.5"/></symbol>
             <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6"/></symbol>
             <symbol id="i-template" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h6"/></symbol>
+            <symbol id="i-canvas" viewBox="0 0 24 24"><rect x="3" y="5" width="8" height="6" rx="1.5"/><rect x="14" y="14" width="8" height="6" rx="1.5"/><path d="M11 8l3 6"/></symbol>
             <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
         </defs>
     </svg>
@@ -31,6 +32,7 @@
                 <div class="brand"><svg class="i brand-mark"><use href="#i-wind"/></svg><span>Zephyr</span></div>
                 <button id="open-folder" class="ghost-btn" title="Open vault folder (Ctrl+O)"><svg class="i"><use href="#i-folder"/></svg><span>Vault</span></button>
                 <button id="new-note" class="ghost-btn" title="New note (Ctrl+N)"><svg class="i"><use href="#i-plus"/></svg></button>
+                <button id="new-canvas" class="ghost-btn" title="New canvas (Ctrl+D)"><svg class="i"><use href="#i-canvas"/></svg></button>
             </div>
 
             <div class="search-wrap">
@@ -57,6 +59,7 @@
                 <div class="editor-actions">
                     <button id="toggle-preview" class="icon-btn" title="Preview (Ctrl+P)"><svg class="i"><use href="#i-eye"/></svg></button>
                     <button id="toggle-split" class="icon-btn" title="Split view (Ctrl+E)"><svg class="i"><use href="#i-split"/></svg></button>
+                    <button id="toggle-graph" class="icon-btn" title="Graph view (Ctrl+G)"><svg class="i"><use href="#i-graph"/></svg></button>
                     <button id="templates" class="icon-btn" title="Templates (Ctrl+T)"><svg class="i"><use href="#i-template"/></svg></button>
                     <button id="rename-file" class="icon-btn" title="Rename (Ctrl+R)"><svg class="i"><use href="#i-pencil"/></svg></button>
                     <button id="delete-file" class="icon-btn danger" title="Delete note"><svg class="i"><use href="#i-trash"/></svg></button>
@@ -74,10 +77,17 @@
                         <span><kbd>Ctrl</kbd>+<kbd>N</kbd> new note</span>
                         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> switcher</span>
                         <span><kbd>Ctrl</kbd>+<kbd>P</kbd> preview</span>
+                        <span><kbd>Ctrl</kbd>+<kbd>D</kbd> canvas</span>
+                        <span><kbd>Ctrl</kbd>+<kbd>G</kbd> graph</span>
                     </div>
                 </div>
                 <textarea id="editor" spellcheck="false" placeholder="Start writing… Markdown, [[wiki-links]], tasks, $latex$, mermaid"></textarea>
                 <div id="preview" class="scroll hidden"></div>
+                <canvas id="drawing-canvas" class="hidden" tabindex="0"></canvas>
+                <div id="canvas-hint" class="pane-tip hidden">Double-click empty space: add node · Shift+drag a node: link them · drag its corner: resize · double-click a link: label it · <kbd>Del</kbd>: remove</div>
+                <canvas id="graph-canvas" class="hidden" tabindex="0"></canvas>
+                <div id="graph-tip" class="pane-tip hidden">Drag empty space: pan · wheel: zoom · double-click: fit · click a node: open</div>
+                <div id="graph-hint" class="graph-hint hidden">Open a vault to draw the graph</div>
             </div>
 
             <footer id="status-bar">
@@ -94,7 +104,6 @@
         <aside id="right-panel">
             <div class="panel-tabs">
                 <button data-tab="links" class="tab active"><svg class="i"><use href="#i-link"/></svg>Links</button>
-                <button data-tab="graph" class="tab"><svg class="i"><use href="#i-graph"/></svg>Graph</button>
                 <button data-tab="tasks" class="tab"><svg class="i"><use href="#i-check"/></svg>Tasks</button>
             </div>
             <div id="panel-links" class="panel scroll">
@@ -106,10 +115,6 @@
                     <div class="section-label">Backlinks</div>
                     <div id="backlinks-list"></div>
                 </div>
-            </div>
-            <div id="panel-graph" class="panel hidden">
-                <canvas id="graph-canvas"></canvas>
-                <div class="graph-hint" id="graph-hint">Open a vault to draw the graph</div>
             </div>
             <div id="panel-tasks" class="panel hidden scroll"></div>
         </aside>
@@ -144,6 +149,7 @@
 
     <script src="markdown.js"></script>
     <script src="graph.js"></script>
+    <script src="canvas.js"></script>
     <script src="app.js"></script>
 </body>
 </html>
