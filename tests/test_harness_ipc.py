@@ -66,6 +66,18 @@ class HarnessIPCTest(unittest.TestCase):
         except Exception as exc:
             self.fail(f"{cmd} did not answer within {REQUEST_TIMEOUT}s: {exc!r}")
 
+    def test_vault_index_collects_frontmatter_and_inline_tags(self):
+        (self.vault / "Gamma.md").write_text(
+            "---\ntags:\n  - Work\n  - idea\n---\n# Gamma\n\nAlso #work and #later, not `#code`.\n",
+            encoding="utf-8")
+        (self.vault / "Delta.md").write_text("Plain #work note.\n", encoding="utf-8")
+        index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        gamma = next(f for f in index["files"] if f["name"] == "Gamma.md")
+        self.assertEqual(gamma["tags"], ["idea", "later", "work"])
+        self.assertEqual(index["tags"][0], {"tag": "work", "count": 2})
+        self.assertEqual({t["tag"] for t in index["tags"]}, {"work", "idea", "later"})
+        self.assertEqual(index["stats"]["tags"], 3)
+
     def test_open_vault_returns_the_stubbed_vault(self):
         result = self.invoke("open_vault")
         self.assertTrue(result["ok"])

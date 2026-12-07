@@ -30,6 +30,50 @@
         return null;
     }
 
+    // ---------- Tags ----------
+    // Same rules as the backend index (lib.rs normalize_tag / inline_tags):
+    // letters, digits, _ - /, not all digits, compared lowercased.
+    function normalizeTag(raw) {
+        const tag = String(raw).trim().replace(/^["']+|["']+$/g, '').replace(/^#+/, '').replace(/^\/+|\/+$/g, '');
+        if (!tag || !/^[\p{L}\p{N}_\/-]+$/u.test(tag) || /^[\d\/]+$/.test(tag)) return null;
+        return tag.toLowerCase();
+    }
+    const tagChip = (tag, label) => `<span class="tag" data-tag="${esc(tag)}">#${esc(label || tag)}</span>`;
+
+    // Leading YAML frontmatter: `---` on the first line, closed by `---` or
+    // `...`. Returns the line after it and its top-level keys, with `- item`
+    // and indented lines folded into the key above them. Not a YAML parser.
+    function frontmatter(lines) {
+        const first = (lines[0] || '').replace(/^\ufeff/, '').replace(/\r$/, '');
+        if (first !== '---') return null;
+        const end = lines.findIndex((l, idx) => idx > 0 && /^(---|\.\.\.)\s*$/.test(l));
+        if (end < 0) return null;
+        const entries = [];
+        for (const raw of lines.slice(1, end)) {
+            const line = raw.replace(/\r$/, '');
+            if (!line.trim()) continue;
+            const item = line.trimStart();
+            const last = entries[entries.length - 1];
+            if (last && (item.startsWith('-') || /^\s/.test(line))) {
+                last.items.push(item.replace(/^-\s*/, ''));
+                continue;
+            }
+            const idx = line.indexOf(':');
+            if (idx < 0) continue;
+            entries.push({ key: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim(), items: [] });
+        }
+        return { next: end + 1, entries };
+    }
+
+    function frontmatterTags(entry) {
+        let parts = entry.items.slice();
+        if (entry.value) {
+            const v = entry.value.replace(/^\[(.*)\]$/, '$1');
+            parts = parts.concat(v.split(/[,\s]+/));
+        }
+        return parts.map(normalizeTag).filter(Boolean);
+    }
+
     // ---------- LaTeX subset ----------
 
     const SYMBOLS = {
@@ -378,7 +422,10 @@
         // (that turned [[A & B]] into the visible text "A &amp; B").
         s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) =>
             `<a class="wikilink" data-note="${name.trim()}">${alias || name}</a>`);
-        s = s.replace(/(^|[\s(])#([A-Za-z0-9_\/-]+)/g, (_, pre, tag) => `${pre}<span class="tag">#${tag}</span>`);
+        s = s.replace(/(^|[\s(])#([\p{L}\p{N}_\/-]+)/gu, (whole, pre, raw) => {
+            const tag = normalizeTag(raw);
+            return tag ? `${pre}<span class="tag" data-tag="${tag}">#${raw}</span>` : whole;
+        });
 
         s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)]);
         return s;
@@ -393,19 +440,19 @@
         let html = '';
         let i = 0;
 
-        // YAML-ish frontmatter as chips.
-        if (lines[0] && lines[0].trim() === '---') {
-            const end = lines.findIndex((l, idx) => idx > 0 && l.trim() === '---');
-            if (end > 0) {
-                const chips = lines.slice(1, end)
-                    .filter(l => l.includes(':'))
-                    .map(l => {
-                        const idx = l.indexOf(':');
-                        return `<span><b>${esc(l.slice(0, idx).trim())}</b> ${esc(l.slice(idx + 1).trim())}</span>`;
-                    });
-                if (chips.length) html += `<div class="frontmatter">${chips.join('')}</div>`;
-                i = end + 1;
-            }
+        // Frontmatter as chips; tags become clickable tag chips.
+        const fm = frontmatter(lines);
+        if (fm) {
+            const chips = fm.entries.map((e) => {
+                if (/^tags?$/i.test(e.key)) {
+                    const tags = frontmatterTags(e);
+                    return tags.length ? `<span class="fm-tags"><b>${esc(e.key)}</b> ${tags.map(t => tagChip(t)).join(' ')}</span>` : '';
+                }
+                const value = [e.value].concat(e.items).filter(Boolean).join(', ');
+                return `<span><b>${esc(e.key)}</b> ${esc(value)}</span>`;
+            }).filter(Boolean);
+            if (chips.length) html += `<div class="frontmatter">${chips.join('')}</div>`;
+            i = fm.next;
         }
 
         let inList = false, listType = '';
@@ -557,5 +604,5 @@
         return html;
     }
 
-    window.ZephyrMarkdown = { parse: parseMarkdown, latex, mermaid, highlight };
+    window.ZephyrMarkdown = { parse: parseMarkdown, latex, mermaid, highlight, normalizeTag };
 })();

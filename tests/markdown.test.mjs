@@ -105,6 +105,25 @@ check('javascript image dropped', !jsImg.includes('<img'), jsImg);
 check('quote cannot break out of href', !link('[x](a"onmouseover="alert(1))').includes('" onmouseover'));
 check('wikilink label escaped once', link('[[A & B]]').includes('>A &amp; B</a>'));
 
+// Tags: inline and in frontmatter, same rules as the backend index.
+const tagged = M.parse('A #Work note, (#paren), #nested/deep, #café, #123, mid#word, [[N#Sec]], `#code`');
+check('inline tag carries its normalized name', tagged.includes('<span class="tag" data-tag="work">#Work</span>'));
+check('tag after a paren', tagged.includes('data-tag="paren"'));
+check('nested tag', tagged.includes('data-tag="nested/deep"'));
+check('unicode tag', tagged.includes('data-tag="café"'));
+check('all-digit #123 is not a tag', !tagged.includes('data-tag="123"') && tagged.includes('#123'));
+check('mid-word # is not a tag', !tagged.includes('data-tag="word"'));
+check('wikilink heading is not a tag', !tagged.includes('data-tag="sec"'));
+check('code span is not a tag', !tagged.includes('data-tag="code"'));
+const fmList = M.parse('---\ntitle: Plan\ntags:\n  - Work\n  - "idea"\n---\n# Body');
+check('frontmatter list tags become chips', fmList.includes('data-tag="work"') && fmList.includes('data-tag="idea"'), fmList);
+check('frontmatter other keys still shown', fmList.includes('<b>title</b> Plan'));
+check('frontmatter is not rendered as a heading', !fmList.includes('<h2') && fmList.includes('<h1>Body</h1>'), fmList);
+const fmFlow = M.parse('---\ntags: [a, "#B", 2024]\n...\ntext');
+check('flow-list tags and ... closer', fmFlow.includes('data-tag="a"') && fmFlow.includes('data-tag="b"') && !fmFlow.includes('data-tag="2024"'), fmFlow);
+check('no frontmatter without a closer', M.parse('---\ntags: a\ntext').includes('<hr'));
+check('normalizeTag matches the backend', M.normalizeTag('#Project/Alpha/') === 'project/alpha' && M.normalizeTag('a!b') === null);
+
 // Empty input must not explode
 check('empty input', M.parse('') === '' || M.parse('').trim() === '');
 
