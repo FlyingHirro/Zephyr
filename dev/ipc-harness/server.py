@@ -6,7 +6,8 @@ link resolution, task toggling and cache freshness rules). Lets the real
 frontend be exercised in a browser without the native folder picker.
 
     python dev/ipc-harness/server.py    # http://127.0.0.1:8123/index.html
-Env: ZEPHYR_VAULT (vault returned by plugin:dialog|open), ZEPHYR_PORT.
+Env: ZEPHYR_VAULT (vault returned by open_vault), ZEPHYR_PORT.
+Like lib.rs, every path argument must lie inside that vault.
 """
 import json
 import math
@@ -227,6 +228,7 @@ def normalize_canvas(doc) -> dict:
 
 def build_index(root: Path) -> dict:
     started = time.perf_counter()
+    scan_started_ms = now_ms()
     scanned = [pair for pair in (scan_note(p) for p in collect_md_files(root)) if pair]
     scanned.sort(key=lambda pair: pair[0]["name"].lower())
 
@@ -261,7 +263,7 @@ def build_index(root: Path) -> dict:
         node["degree"] = degree.get(node["id"], 0)
 
     tasks = [t for _, ts in scanned for t in ts]
-    return {"root": str(root), "generated_ms": now_ms(),
+    return {"root": str(root), "generated_ms": now_ms(), "_scan_started_ms": scan_started_ms,
             "files": [m for m, _ in scanned], "nodes": nodes, "edges": edges,
             "backlinks": backlinks, "tasks": tasks,
             "stats": {"notes": len(scanned), "words": sum(m["words"] for m, _ in scanned),
@@ -277,7 +279,8 @@ def is_fresh(root: Path, cached: dict) -> bool:
     count = 0
     for path in collect_md_files(root):
         count += 1
-        if mtime_ms(path) > cached["generated_ms"]:
+        # Same rule as lib.rs: stamped at or after the scan start means stale.
+        if mtime_ms(path) >= cached["_scan_started_ms"]:
             return False
     return count == len(cached["files"])
 
@@ -376,7 +379,9 @@ def cmd_vault_index(args):
     root = Path(args["root"])
     if not root.is_dir():
         raise ValueError(f"Not a directory: {args['root']}")
-    return index_for(root, bool(args.get("force")))
+    index = index_for(root, bool(args.get("force")))
+    # lib.rs marks scan_started_ms #[serde(skip)]: keep it off the wire here too.
+    return {k: v for k, v in index.items() if not k.startswith("_")}
 
 
 def cmd_get_backlinks(args):
@@ -459,6 +464,35 @@ def cmd_toggle_task(args):
     return None
 
 
+def inside_vault(raw: str) -> None:
+    """Mirror of lib.rs inside_vault: absolute, no '..', and the deepest part
+    that exists resolves (symlinks included) to somewhere under the vault."""
+    path = Path(raw)
+    refused = ValueError(f"Refused: {raw} is outside the open vault")
+    if not path.is_absolute() or ".." in path.parts:
+        raise refused
+    existing = path
+    while not os.path.lexists(existing):
+        if existing.parent == existing:
+            raise refused
+        existing = existing.parent
+    try:
+        real = existing.resolve(strict=True)
+    except OSError:
+        raise refused
+    if not real.is_relative_to(Path(VAULT).resolve()):
+        raise refused
+
+
+def scoped(fn):
+    def run(args):
+        for key in ("path", "dir", "root"):
+            if key in args:
+                inside_vault(args[key])
+        return fn(args)
+    return run
+
+
 COMMANDS = {
     "list_dir": cmd_list_dir,
     "read_file": cmd_read_file,
@@ -473,8 +507,13 @@ COMMANDS = {
     "read_canvas": cmd_read_canvas,
     "write_canvas": cmd_write_canvas,
     "list_canvas": cmd_list_canvas,
-    "plugin:dialog|open": lambda args: str(VAULT),
 }
+COMMANDS = {name: scoped(fn) for name, fn in COMMANDS.items()}
+COMMANDS["open_vault"] = lambda args: str(VAULT)
+# The harness cannot open a browser; it only applies lib.rs's allowlist.
+COMMANDS["open_external"] = lambda args: (
+    None if str(args.get("url", "")).lower().startswith(("http://", "https://", "mailto:"))
+    else (_ for _ in ()).throw(ValueError(f"Refused to open {args.get('url')}")))
 
 STUB = """window.__TAURI__ = {
   core: {
@@ -492,6 +531,16 @@ STUB = """window.__TAURI__ = {
 };
 """
 
+def app_csp() -> str:
+    """The app's CSP from tauri.conf.json, so a browser probe trips over the
+    same policy the app enforces. IPC here is fetch() to this server instead
+    of Tauri's ipc: protocol, so connect-src points at 'self'."""
+    conf = json.loads((SRC.parent / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+    csp = dict(conf["app"]["security"]["csp"])
+    csp["connect-src"] = "'self'"
+    return "; ".join(f"{k} {v}" for k, v in csp.items())
+
+
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 
 
@@ -502,6 +551,8 @@ class Handler(BaseHTTPRequestHandler):
     def _send(self, code, data, mime):
         self.send_response(code)
         self.send_header("Content-Type", mime)
+        if mime.startswith("text/html"):
+            self.send_header("Content-Security-Policy", app_csp())
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

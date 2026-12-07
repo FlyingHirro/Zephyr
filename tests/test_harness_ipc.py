@@ -66,8 +66,8 @@ class HarnessIPCTest(unittest.TestCase):
         except Exception as exc:
             self.fail(f"{cmd} did not answer within {REQUEST_TIMEOUT}s: {exc!r}")
 
-    def test_dialog_open_returns_the_stubbed_vault(self):
-        result = self.invoke("plugin:dialog|open")
+    def test_open_vault_returns_the_stubbed_vault(self):
+        result = self.invoke("open_vault")
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"], str(self.vault))
 
@@ -258,11 +258,50 @@ class HarnessIPCTest(unittest.TestCase):
             html = response.read().decode("utf-8")
         self.assertIn("harness-stub.js", html)
 
-    def test_stub_answers_percent_encoded_plugin_commands(self):
-        # plugin:dialog|open reaches the server as plugin%3Adialog%7Copen.
+    def test_index_html_carries_the_app_csp(self):
+        url = f"http://127.0.0.1:{self.port}/index.html"
+        with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
+            csp = response.headers.get("Content-Security-Policy", "")
+        self.assertIn("script-src 'self'", csp)
+        self.assertIn("object-src 'none'", csp)
+
+    def test_stub_decodes_percent_encoded_command_names(self):
+        # A plugin-style name reaches the server as plugin%3Adialog%7Copen and
+        # must be decoded back. The page no longer has the dialog permission
+        # (open_vault replaced it), so it is reported as unknown — by name.
         encoded = quote("plugin:dialog|open")
         self.assertEqual(encoded, "plugin%3Adialog%7Copen")
-        self.assertTrue(self.invoke("plugin:dialog|open")["ok"])
+        result = self.invoke("plugin:dialog|open")
+        self.assertFalse(result["ok"])
+        self.assertIn("Unknown command: plugin:dialog|open", result["error"])
+
+    def test_file_commands_refuse_paths_outside_the_vault(self):
+        outside = Path(tempfile.mkdtemp(prefix="zephyr-outside-"))
+        (outside / "secret.md").write_text("secret", encoding="utf-8")
+        attempts = [
+            ("read_file", {"path": str(outside / "secret.md")}),
+            ("write_file", {"path": str(outside / "x.md"), "content": "x"}),
+            ("delete_file", {"path": str(outside / "secret.md")}),
+            ("read_file", {"path": str(self.vault / ".." / outside.name / "secret.md")}),
+            ("list_dir", {"dir": str(outside)}),
+            ("vault_index", {"root": str(outside)}),
+            ("read_file", {"path": "Alpha.md"}),
+        ]
+        for cmd, args in attempts:
+            result = self.invoke(cmd, args)
+            self.assertFalse(result["ok"], f"{cmd} {args} was allowed")
+            self.assertIn("outside the open vault", result["error"])
+        self.assertTrue((outside / "secret.md").exists())
+        self.assertFalse((outside / "x.md").exists())
+        # A brand-new folder inside the vault is still fine.
+        made = self.invoke("create_file", {"path": str(self.vault / "New" / "Deep" / "n.md"), "content": "hi"})
+        self.assertTrue(made["ok"], made)
+
+    def test_open_external_only_accepts_web_and_mail(self):
+        self.assertTrue(self.invoke("open_external", {"url": "https://example.com"})["ok"])
+        self.assertTrue(self.invoke("open_external", {"url": "mailto:a@example.com"})["ok"])
+        for url in ("javascript:alert(1)", "file:///etc/passwd", "/usr/bin/xterm"):
+            self.assertFalse(self.invoke("open_external", {"url": url})["ok"], url)
 
 
 if __name__ == "__main__":

@@ -49,6 +49,8 @@ The right panel has two tabs: **Links** (outgoing + backlinks) and **Tasks**. Th
 - **Zero runtime dependencies** in the frontend; Mermaid and LaTeX are home-grown subsets.
 - **No Electron.** Node appears only in `tests/*.mjs`, dev-side probes of `src/markdown.js`; nothing from Node ships in the app.
 
+**Safety**: notes are treated as untrusted. Markdown links and images may only point at `http(s)`, `mailto` or a relative path (`javascript:`, `file:` and other schemes render as plain text); web links open in your system browser; a strict Content Security Policy blocks injected scripts; and the backend refuses any file path outside the vault you picked in the folder dialog.
+
 Philosophy: *if a feature can't be implemented without significantly increasing memory footprint or adding a massive dependency, it gets the axe.* Built-in features only — no plugin ecosystem.
 
 ## Development

@@ -4,10 +4,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
 const IGNORED_DIRS: [&str; 4] = ["node_modules", ".git", ".obsidian", ".trash"];
@@ -151,6 +152,11 @@ pub struct CanvasEntry {
 pub struct VaultIndex {
     pub root: String,
     pub generated_ms: u64,
+    /// Wall clock when the scan began, before any file was read. A file whose
+    /// mtime is at or after this may have changed mid-scan, so it marks the
+    /// index stale. Backend-only: the frontend never sees it.
+    #[serde(skip)]
+    pub scan_started_ms: u64,
     pub files: Vec<NoteMeta>,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
@@ -166,6 +172,46 @@ pub struct AppState {
     // 1200 notes, their links and the backlink maps on every refresh.
     cache: Mutex<Option<Arc<VaultIndex>>>,
     dirty: Mutex<bool>,
+    /// The folder picked in the native dialog, canonicalized. Only `open_vault`
+    /// sets it, and every file command refuses paths outside it, so a script
+    /// that got into the webview still cannot touch the rest of the disk.
+    vault: Mutex<Option<PathBuf>>,
+}
+
+fn outside_vault(path: &Path) -> String {
+    format!("Refused: {} is outside the open vault", path.display())
+}
+
+/// `path`, if it lies inside `vault` (already canonical). The path may not
+/// exist yet (a new note in a new folder): the deepest part that does exist is
+/// resolved, symlinks included, so a link cannot lead outside. `..` is refused
+/// outright rather than reasoned about.
+fn inside_vault(vault: &Path, path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(outside_vault(path));
+    }
+    let mut existing = path;
+    // symlink_metadata, not exists(): a dangling symlink must be resolved
+    // (and fail), not skipped, or a write would follow it out of the vault.
+    while existing.symlink_metadata().is_err() {
+        existing = existing.parent().ok_or_else(|| outside_vault(path))?;
+    }
+    let real = existing.canonicalize().map_err(|_| outside_vault(path))?;
+    if real.starts_with(vault) {
+        Ok(path.to_path_buf())
+    } else {
+        Err(outside_vault(path))
+    }
+}
+
+fn vault_path(state: &AppState, path: &str) -> Result<PathBuf, String> {
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "No vault is open".to_string())?;
+    inside_vault(&vault, Path::new(path))
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -327,13 +373,13 @@ fn relative_key(root: &Path, path: &str) -> String {
 
 fn build_index(root: &Path) -> VaultIndex {
     let started = Instant::now();
+    let scan_started_ms = now_ms();
     let paths = collect_md_files(root);
 
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
     let chunk = paths.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
@@ -352,7 +398,7 @@ fn build_index(root: &Path) -> VaultIndex {
             scanned.extend(part);
         }
     }
-    scanned.sort_by(|a, b| a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()));
+    scanned.sort_by_key(|a| a.0.name.to_lowercase());
 
     // Wiki-link resolution: vault-relative path first, then bare basename.
     let mut by_rel: HashMap<String, String> = HashMap::new();
@@ -432,6 +478,7 @@ fn build_index(root: &Path) -> VaultIndex {
     VaultIndex {
         root: root.to_string_lossy().to_string(),
         generated_ms: now_ms(),
+        scan_started_ms,
         files: scanned.iter().map(|(m, _)| m.clone()).collect(),
         nodes,
         edges,
@@ -461,14 +508,16 @@ fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
     }
     // Stat-only, and split across threads like the index build: serially this
     // probe cost more than the rebuild it was supposed to skip.
-    let generated = cached.generated_ms;
+    // Strictly before the scan began: a file stamped in the same millisecond
+    // the scan started may have been written after it was read.
+    let started = cached.scan_started_ms;
     let threads = paths.len().div_ceil(200).clamp(1, 8);
     let chunk = paths.len().div_ceil(threads).max(1);
     let mut handles = Vec::new();
     for group in paths.chunks(chunk) {
         let group = group.to_vec();
         handles.push(thread::spawn(move || {
-            group.iter().all(|p| mtime_ms(p) <= generated)
+            group.iter().all(|p| mtime_ms(p) < started)
         }));
     }
     handles.into_iter().all(|h| h.join().unwrap_or(false))
@@ -489,9 +538,62 @@ fn index_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<VaultInde
 }
 
 
+/// Shows the native folder picker and makes the chosen folder the vault.
+/// The picker runs here, not in the page, so the page cannot name a vault
+/// the user never chose. Async so the blocking dialog stays off the main thread.
 #[tauri::command]
-fn list_dir(dir: String) -> Result<Vec<FileEntry>, String> {
-    let root = Path::new(&dir);
+async fn open_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .set_title("Choose your notes folder")
+        .blocking_pick_folder()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|e| e.to_string())?;
+    let real = path.canonicalize().map_err(|e| e.to_string())?;
+    *state.vault.lock().map_err(|e| e.to_string())? = Some(real);
+    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    // The path as picked, not canonical: on Windows canonicalize() yields
+    // \\?\C:\... paths the frontend's path helpers do not expect.
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// Opens a web or mail link in the system's default handler. Only http(s)
+/// and mailto are accepted, whatever the page asks for.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    let allowed = ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p));
+    if !allowed || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Refused to open {url}"));
+    }
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", &url]);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&url);
+        c
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
+}
+
+#[tauri::command]
+fn list_dir(dir: String, state: tauri::State<'_, AppState>) -> Result<Vec<FileEntry>, String> {
+    let root = vault_path(&state, &dir)?;
+    let root = root.as_path();
     if !root.is_dir() {
         return Err(format!("Not a directory: {dir}"));
     }
@@ -522,13 +624,15 @@ fn list_dir(dir: String) -> Result<Vec<FileEntry>, String> {
 }
 
 #[tauri::command]
-fn read_file(path: String) -> Result<String, String> {
+fn read_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let path = vault_path(&state, &path)?;
     fs::read_to_string(&path).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn write_file(path: String, content: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    if let Some(parent) = Path::new(&path).parent() {
+    let path = vault_path(&state, &path)?;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     fs::write(&path, content).map_err(|e| e.to_string())?;
@@ -538,6 +642,7 @@ fn write_file(path: String, content: String, state: tauri::State<'_, AppState>) 
 
 #[tauri::command]
 fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let path = vault_path(&state, &path)?;
     fs::remove_file(&path).map_err(|e| e.to_string())?;
     *state.dirty.lock().map_err(|e| e.to_string())? = true;
     Ok(())
@@ -545,10 +650,11 @@ fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<(), St
 
 #[tauri::command]
 fn create_file(path: String, content: Option<String>, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    if let Some(parent) = Path::new(&path).parent() {
+    let path = vault_path(&state, &path)?;
+    if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    if Path::new(&path).exists() {
+    if path.exists() {
         return Err("File already exists".to_string());
     }
     fs::write(&path, content.unwrap_or_default()).map_err(|e| e.to_string())?;
@@ -557,8 +663,11 @@ fn create_file(path: String, content: Option<String>, state: tauri::State<'_, Ap
 }
 
 #[tauri::command]
-fn search_files(root: String, query: String) -> Result<Vec<SearchResult>, String> {
-    let root = Path::new(&root);
+fn search_files(root: String, query: String, state: tauri::State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
+    search_in(&vault_path(&state, &root)?, &query)
+}
+
+fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {root:?}"));
     }
@@ -567,8 +676,7 @@ fn search_files(root: String, query: String) -> Result<Vec<SearchResult>, String
     let workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8)
-        .max(1);
+        .clamp(1, 8);
     let chunk = files.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
@@ -631,7 +739,8 @@ fn vault_index(
     force: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Arc<VaultIndex>, String> {
-    let path = Path::new(&root);
+    let path = vault_path(&state, &root)?;
+    let path = path.as_path();
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
     }
@@ -644,7 +753,8 @@ fn get_backlinks(
     filename: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<String>, String> {
-    let path = Path::new(&root);
+    let path = vault_path(&state, &root)?;
+    let path = path.as_path();
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
     }
@@ -657,6 +767,7 @@ fn get_backlinks(
 
 #[tauri::command]
 fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    vault_path(&state, &path)?;
     rename_note_at(path, new_name, &state.dirty)
 }
 
@@ -674,6 +785,9 @@ fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result
     };
     if name.contains(['/', '\\']) {
         return Err("Name must not contain path separators".to_string());
+    }
+    if name.trim_matches('.').is_empty() {
+        return Err("Name must not be only dots".to_string());
     }
     let old = PathBuf::from(&path);
     let parent = old
@@ -693,6 +807,7 @@ fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result
 
 #[tauri::command]
 fn toggle_task(path: String, line: usize, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let path = vault_path(&state, &path)?;
     let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
     let Some(target) = lines.get_mut(line.saturating_sub(1)) else {
@@ -814,7 +929,12 @@ fn normalize_canvas(doc: CanvasDoc) -> Result<CanvasDoc, String> {
 }
 
 #[tauri::command]
-fn read_canvas(path: String) -> Result<CanvasDoc, String> {
+fn read_canvas(path: String, state: tauri::State<'_, AppState>) -> Result<CanvasDoc, String> {
+    vault_path(&state, &path)?;
+    read_canvas_at(path)
+}
+
+fn read_canvas_at(path: String) -> Result<CanvasDoc, String> {
     let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     if content.len() > MAX_CANVAS_BYTES {
         return Err(format!("Canvas file is too large ({} bytes, max {MAX_CANVAS_BYTES})", content.len()));
@@ -826,6 +946,7 @@ fn read_canvas(path: String) -> Result<CanvasDoc, String> {
 
 #[tauri::command]
 fn write_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    vault_path(&state, &path)?;
     write_canvas_doc(&path, doc, &state.dirty)
 }
 
@@ -841,8 +962,11 @@ fn write_canvas_doc(path: &str, doc: CanvasDoc, dirty: &Mutex<bool>) -> Result<(
 }
 
 #[tauri::command]
-fn list_canvas(root: String) -> Result<Vec<CanvasEntry>, String> {
-    let root = Path::new(&root);
+fn list_canvas(root: String, state: tauri::State<'_, AppState>) -> Result<Vec<CanvasEntry>, String> {
+    list_canvas_in(&vault_path(&state, &root)?)
+}
+
+fn list_canvas_in(root: &Path) -> Result<Vec<CanvasEntry>, String> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {}", root.display()));
     }
@@ -855,7 +979,7 @@ fn list_canvas(root: String) -> Result<Vec<CanvasEntry>, String> {
             mtime_ms: mtime_ms(&path),
         });
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     Ok(out)
 }
 
@@ -863,6 +987,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            open_vault,
+            open_external,
             list_dir,
             read_file,
             write_file,
@@ -893,9 +1019,13 @@ mod tests {
         dir
     }
 
+    /// Writes a note stamped a minute in the past, so a scan that starts right
+    /// after sees it as settled (a same-millisecond stamp counts as stale).
     fn write(path: &Path, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, content).unwrap();
+        let past = SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options().write(true).open(path).unwrap().set_modified(past).unwrap();
     }
 
     #[test]
@@ -1017,7 +1147,80 @@ mod tests {
         *state.dirty.lock().unwrap() = true;
         let third = index_for(&root, &state, false).unwrap();
         assert_eq!(third.stats.notes, 2);
-        assert!(third.generated_ms > first.generated_ms);
+        // A rebuild hands out a new index. (Comparing generated_ms here was
+        // flaky: a fast rebuild lands in the same millisecond.)
+        assert!(!Arc::ptr_eq(&first, &third), "dirty vault was not rebuilt");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn vault_scope_allows_inside_and_refuses_outside() {
+        let root = temp_vault("scope");
+        write(&root.join("a.md"), "one");
+        let vault = root.canonicalize().unwrap();
+        // Existing note, the vault itself, and a note in a folder not yet made.
+        assert!(inside_vault(&vault, &root.join("a.md")).is_ok());
+        assert!(inside_vault(&vault, &root).is_ok());
+        assert!(inside_vault(&vault, &root.join("New/Folder/b.md")).is_ok());
+        // Escapes: parent segments, a sibling folder, relative paths.
+        assert!(inside_vault(&vault, &root.join("../x.md")).is_err());
+        assert!(inside_vault(&vault, &root.join("sub/../../x.md")).is_err());
+        assert!(inside_vault(&vault, &std::env::temp_dir().join("elsewhere.md")).is_err());
+        assert!(inside_vault(&vault, Path::new("a.md")).is_err());
+        let sibling = PathBuf::from(format!("{}-sibling", root.display()));
+        assert!(inside_vault(&vault, &sibling.join("x.md")).is_err(), "prefix match is not containment");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vault_scope_refuses_symlinks_that_lead_outside() {
+        let root = temp_vault("symlink");
+        let outside = temp_vault("symlink-outside");
+        let vault = root.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("missing.md"), root.join("dangling.md")).unwrap();
+        assert!(inside_vault(&vault, &root.join("out/x.md")).is_err());
+        assert!(inside_vault(&vault, &root.join("dangling.md")).is_err());
+        fs::remove_dir_all(&root).ok();
+        fs::remove_dir_all(&outside).ok();
+    }
+
+    #[test]
+    fn open_external_refuses_non_web_links() {
+        for url in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/usr/bin/xterm",
+                    "https://example.com/ --flag", "https://example.com/\nx", "-https://x"] {
+            assert!(open_external(url.to_string()).is_err(), "{url:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn rename_refuses_dot_only_names() {
+        let root = temp_vault("dots");
+        write(&root.join("a.md"), "one");
+        let dirty = Mutex::new(false);
+        let path = root.join("a.md").to_string_lossy().to_string();
+        assert!(rename_note_at(path.clone(), "..".into(), &dirty).is_err());
+        assert!(rename_note_at(path, "...".into(), &dirty).is_err());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn edit_stamped_at_scan_start_marks_the_index_stale() {
+        let root = temp_vault("race");
+        write(&root.join("a.md"), "one");
+        let index = build_index(&root);
+        assert!(is_fresh(&root, &index));
+        // An edit landing in the same millisecond the scan began may have been
+        // written after the scan read the file: it must not count as fresh.
+        let stamp = UNIX_EPOCH + std::time::Duration::from_millis(index.scan_started_ms);
+        fs::File::options()
+            .write(true)
+            .open(root.join("a.md"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(!is_fresh(&root, &index), "same-millisecond edit was treated as fresh");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1071,7 +1274,7 @@ mod tests {
         let mut search = Vec::new();
         for _ in 0..3 {
             let started = Instant::now();
-            let hits = search_files(root.to_string_lossy().to_string(), "zephyr".to_string())
+            let hits = search_in(&root, "zephyr")
                 .unwrap_or_else(|e| panic!("search failed: {e}"));
             assert_eq!(hits.len(), MAX_SEARCH_FILES);
             assert!(hits.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
@@ -1101,7 +1304,7 @@ mod tests {
             r#"{"nodes":[{"id":"a","type":"shape","shape":"hexagon","x":1e9,"y":-1e9,"width":5000,"height":4,"text":"decide","color":"2"},{"id":"b","type":"link","x":10,"y":20,"width":160,"height":50,"link":"welcome.md"}],"edges":[{"id":"","fromId":"a","toId":"b","label":"go"}]}"#,
         )
         .unwrap();
-        let doc = read_canvas(path.to_string_lossy().to_string()).unwrap();
+        let doc = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
         assert_eq!(doc.nodes.len(), 2);
         assert_eq!(doc.nodes[0].x, 8000.0);
         assert_eq!(doc.nodes[0].y, -8000.0);
@@ -1115,8 +1318,8 @@ mod tests {
         assert_eq!(doc.edges[0].to_id, "b");
 
         let state = AppState::default();
-        write_canvas_doc(&path.to_string_lossy().to_string(), doc.clone(), &state.dirty).unwrap();
-        let again = read_canvas(path.to_string_lossy().to_string()).unwrap();
+        write_canvas_doc(path.to_string_lossy().as_ref(), doc.clone(), &state.dirty).unwrap();
+        let again = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
         assert_eq!(again.nodes.len(), 2);
         assert_eq!(again.edges.len(), 1);
         assert_eq!(again.nodes[0].text, "decide");
@@ -1128,20 +1331,20 @@ mod tests {
         let root = temp_vault("canvas-bad");
         let dup = root.join("dup.canvas");
         fs::write(&dup, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"a","x":1,"y":1}]}"#).unwrap();
-        assert!(read_canvas(dup.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas node id"));
+        assert!(read_canvas_at(dup.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas node id"));
 
         let dangling = root.join("bad.canvas");
         fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#).unwrap();
-        assert!(read_canvas(dangling.to_string_lossy().to_string()).unwrap_err().contains("not on the canvas"));
+        assert!(read_canvas_at(dangling.to_string_lossy().to_string()).unwrap_err().contains("not on the canvas"));
 
         let linkless = root.join("linkless.canvas");
         fs::write(&linkless, r#"{"nodes":[{"id":"a","type":"link","x":0,"y":0,"link":"   "}]}"#).unwrap();
-        assert!(read_canvas(linkless.to_string_lossy().to_string()).unwrap_err().contains("has no target"));
+        assert!(read_canvas_at(linkless.to_string_lossy().to_string()).unwrap_err().contains("has no target"));
 
         let huge = root.join("huge.canvas");
         let junk = "x".repeat(MAX_CANVAS_BYTES + 1);
         fs::write(&huge, format!("{{\"nodes\":[],\"junk\":\"{junk}\"}}")).unwrap();
-        assert!(read_canvas(huge.to_string_lossy().to_string()).unwrap_err().contains("too large"));
+        assert!(read_canvas_at(huge.to_string_lossy().to_string()).unwrap_err().contains("too large"));
 
         let many = root.join("many.canvas");
         let mut node_json = String::new();
@@ -1152,7 +1355,7 @@ mod tests {
             node_json.push_str(&format!("{{\"id\":\"n{i}\",\"x\":0,\"y\":0}}"));
         }
         fs::write(&many, format!("{{\"nodes\":[{node_json}],\"edges\":[]}}")).unwrap();
-        assert!(read_canvas(many.to_string_lossy().to_string()).unwrap_err().contains("max"));
+        assert!(read_canvas_at(many.to_string_lossy().to_string()).unwrap_err().contains("max"));
         fs::remove_dir_all(&root).ok();
     }
 
@@ -1164,7 +1367,7 @@ mod tests {
         write(&root.join(".trash").join("Junk.canvas"), r#"{"nodes":[],"edges":[]}"#);
         write(&root.join("UPPER.CANVAS"), r#"{"nodes":[],"edges":[]}"#);
         write(&root.join("note.md"), "not a canvas");
-        let entries = list_canvas(root.to_string_lossy().to_string()).unwrap();
+        let entries = list_canvas_in(&root).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Board.canvas", "other.canvas", "UPPER.CANVAS"]);
         fs::remove_dir_all(&root).ok();

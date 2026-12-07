@@ -123,9 +123,11 @@
     async function pickVault() {
         let chosen = null;
         try {
-            chosen = await invoke('plugin:dialog|open', { options: { directory: true, title: 'Choose your notes folder' } });
+            // The backend shows the picker and remembers the folder: every
+            // file command is then confined to it.
+            chosen = await invoke('open_vault');
         } catch (e) {
-          fail('Folder picker needs the dialog plugin: ' + (e && e.message ? e.message : e));
+          fail('Could not open the folder picker: ' + (e && e.message ? e.message : e));
             return;
         }
         if (!chosen) return;
@@ -269,6 +271,41 @@
                 else createNote(a.dataset.note);
             };
         });
+        // Ordinary Markdown links must never navigate the app window itself:
+        // web and mail links go to the system browser, #anchors scroll the
+        // preview, and relative paths open the note they name.
+        preview.querySelectorAll('a[href]').forEach((a) => {
+            a.onclick = (ev) => {
+                ev.preventDefault();
+                followLink(a.getAttribute('href'));
+            };
+        });
+    }
+
+    function followLink(href) {
+        if (/^(https?:|mailto:)/i.test(href)) {
+            invoke('open_external', { url: href }).catch(fail);
+            return;
+        }
+        if (href.startsWith('#')) {
+            const target = document.getElementById(href.slice(1));
+            if (target && preview.contains(target)) target.scrollIntoView({ block: 'start' });
+            return;
+        }
+        let rel = href.split('#')[0];
+        try { rel = decodeURIComponent(rel); } catch (_) { /* keep it as written */ }
+        rel = rel.replace(/\\/g, '/').replace(/\.md$/i, '');
+        if (!rel) return;
+        // Relative to the open note's folder first, then as a vault path or name.
+        const here = state.file ? relPath(state.file).split('/').slice(0, -1) : [];
+        const parts = [];
+        for (const seg of here.concat(rel.split('/'))) {
+            if (seg === '..') parts.pop();
+            else if (seg && seg !== '.') parts.push(seg);
+        }
+        const hit = findNote(parts.join('/')) || findNote(rel);
+        if (hit) openFile(hit.path);
+        else fail('No note matches the link: ' + href);
     }
 
     function findNote(name) {

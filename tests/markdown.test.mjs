@@ -85,6 +85,26 @@ check('latex sum symbol', tex.includes('∑'));
 check('latex le symbol', M.latex('a \\le b').includes('≤'));
 check('latex ge/ne symbols', M.latex('a \\ge b').includes('≥') && M.latex('c \\ne d').includes('≠'));
 
+// Links and images: only web, mail and relative targets survive.
+const link = (md) => M.parse(md);
+check('http link kept', link('[site](https://example.com/a?b=1&c=2)').includes('<a href="https://example.com/a?b=1&amp;c=2">site</a>'));
+check('mailto link kept', link('[mail](mailto:me@example.com)').includes('href="mailto:me@example.com"'));
+check('relative link kept', link('[other](Projects/Alpha.md)').includes('href="Projects/Alpha.md"'));
+check('anchor link kept', link('[up](#top)').includes('href="#top"'));
+for (const bad of ['javascript:alert(1)', 'JavaScript:alert(1)', ' javascript:alert(1)', 'java\tscript:alert(1)',
+                   'data:text/html,<script>alert(1)</script>', 'vbscript:msgbox', 'file:///etc/passwd']) {
+  const out = link(`[x](${bad})`);
+  check(`unsafe link dropped: ${JSON.stringify(bad)}`, !out.includes('<a ') && out.includes('x'), out);
+}
+check('https image kept', link('![cat](https://example.com/cat.png)').includes('<img src="https://example.com/cat.png" alt="cat" />'));
+check('data png image kept', link('![dot](data:image/png;base64,AAAA)').includes('<img src="data:image/png;base64,AAAA"'));
+const svgImg = link('![s](data:image/svg+xml;base64,AAAA)');
+check('data svg image dropped', !svgImg.includes('<img') && svgImg.includes('s'), svgImg);
+const jsImg = link('![pic](javascript:alert(1))');
+check('javascript image dropped', !jsImg.includes('<img'), jsImg);
+check('quote cannot break out of href', !link('[x](a"onmouseover="alert(1))').includes('" onmouseover'));
+check('wikilink label escaped once', link('[[A & B]]').includes('>A &amp; B</a>'));
+
 // Empty input must not explode
 check('empty input', M.parse('') === '' || M.parse('').trim() === '');
 
