@@ -127,6 +127,111 @@ def extract_tasks(content: str, file: str, file_name: str) -> list[dict]:
     return out
 
 
+def _lines(text: str) -> list[str]:
+    # Rust's str::lines(): split on \n, drop one trailing \r, no final empty line.
+    parts = text.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    return [p[:-1] if p.endswith("\r") else p for p in parts]
+
+
+def split_frontmatter(content: str):
+    """Mirror of lib.rs split_frontmatter: (frontmatter or None, body)."""
+    text = content[1:] if content.startswith("\ufeff") else content
+    if text.startswith("---\n"):
+        after = text[4:]
+    elif text.startswith("---\r\n"):
+        after = text[5:]
+    else:
+        return None, content
+    # Like Rust's split_inclusive('\n'): every line keeps its newline.
+    pieces = after.split("\n")
+    lines = [p + "\n" for p in pieces[:-1]] + ([pieces[-1]] if pieces[-1] else [])
+    offset = 0
+    for line in lines:
+        if line.rstrip() in ("---", "..."):
+            return after[:offset], after[offset + len(line):]
+        offset += len(line)
+    return None, content
+
+
+def _tag_char(c: str) -> bool:
+    return c.isalnum() or c in "_-/"
+
+
+def normalize_tag(raw: str):
+    tag = raw.strip().strip("\"'").lstrip("#").strip("/")
+    if not tag or not all(_tag_char(c) for c in tag):
+        return None
+    if all(c.isdigit() or c == "/" for c in tag):
+        return None
+    return tag.lower()
+
+
+def frontmatter_tags(frontmatter: str) -> list[str]:
+    out, in_list = [], False
+    for line in _lines(frontmatter):
+        if in_list:
+            item = line.lstrip()
+            if item.startswith("-"):
+                tag = normalize_tag(item[1:])
+                if tag:
+                    out.append(tag)
+                continue
+            if not item:
+                continue
+            in_list = False
+        if line.startswith((" ", "\t")) or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip().lower() not in ("tags", "tag"):
+            continue
+        value = value.strip()
+        if not value:
+            in_list = True
+            continue
+        if value.startswith("[") and value.endswith("]"):
+            value = value[1:-1]
+        for part in value.replace(",", " ").replace("\t", " ").split(" "):
+            tag = normalize_tag(part)
+            if tag:
+                out.append(tag)
+    return out
+
+
+def inline_tags(body: str) -> list[str]:
+    out, fence = [], None
+    for line in _lines(body):
+        trimmed = line.lstrip()
+        if fence:
+            if trimmed.startswith(fence):
+                fence = None
+            continue
+        if trimmed.startswith(("```", "~~~")):
+            fence = trimmed[:3]
+            continue
+        in_code, prev = False, None
+        for i, c in enumerate(line):
+            if c == "`":
+                in_code = not in_code
+            elif c == "#" and not in_code and (prev is None or prev.isspace() or prev == "("):
+                j = i + 1
+                while j < len(line) and _tag_char(line[j]):
+                    j += 1
+                tag = normalize_tag(line[i + 1:j])
+                if tag:
+                    out.append(tag)
+            prev = c
+    return out
+
+
+def extract_tags(content: str) -> list[str]:
+    frontmatter, body = split_frontmatter(content)
+    tags = frontmatter_tags(frontmatter) if frontmatter is not None else []
+    tags += inline_tags(body)
+    return sorted(set(tags))
+
+
 def scan_note(path: Path):
     try:
         content = path.read_text(encoding="utf-8")
@@ -135,7 +240,7 @@ def scan_note(path: Path):
     meta = {"path": str(path), "name": path.name,
             "size": len(content.encode("utf-8")), "mtime_ms": mtime_ms(path),
             "words": len(content.split()), "links": extract_links(content),
-            "headings": extract_headings(content)}
+            "headings": extract_headings(content), "tags": extract_tags(content)}
     return meta, extract_tasks(content, meta["path"], meta["name"])
 
 
@@ -263,13 +368,19 @@ def build_index(root: Path) -> dict:
         node["degree"] = degree.get(node["id"], 0)
 
     tasks = [t for _, ts in scanned for t in ts]
+    tag_counts: dict[str, int] = {}
+    for meta, _ in scanned:
+        for tag in meta["tags"]:
+            tag_counts[tag] = tag_counts.get(tag, 0) + 1
+    tags = [{"tag": t, "count": c} for t, c in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     return {"root": str(root), "generated_ms": now_ms(), "_scan_started_ms": scan_started_ms,
             "files": [m for m, _ in scanned], "nodes": nodes, "edges": edges,
-            "backlinks": backlinks, "tasks": tasks,
+            "backlinks": backlinks, "tasks": tasks, "tags": tags,
             "stats": {"notes": len(scanned), "words": sum(m["words"] for m, _ in scanned),
                       "bytes": sum(m["size"] for m, _ in scanned), "edges": len(edges),
                       "unresolved": len(unresolved), "tasks": len(tasks),
                       "done_tasks": sum(1 for t in tasks if t["done"]),
+                      "tags": len(tags),
                       "rebuild_ms": int((time.perf_counter() - started) * 1000)}}
 
 
@@ -299,8 +410,12 @@ def index_for(root: Path, force: bool) -> dict:
 def resolve_note(index: dict, root: Path, ident: str):
     rel = trim_md(ident.replace("\\", "/")).lower()
     stem = trim_md(ident).lower()
+    # Like lib.rs: an exact vault path or full path wins over a bare name.
     for f in index["files"]:
-        if relative_key(root, f["path"]) == rel or trim_md(f["name"].lower()) == stem or f["path"].lower() == ident.lower():
+        if relative_key(root, f["path"]) == rel or f["path"].lower() == ident.lower():
+            return f["path"]
+    for f in index["files"]:
+        if trim_md(f["name"].lower()) == stem:
             return f["path"]
     return None
 

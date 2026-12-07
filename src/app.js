@@ -23,6 +23,9 @@
     const graphTip = $('graph-tip');
     const drawingCanvas = $('drawing-canvas');
     const canvasHint = $('canvas-hint');
+    const canvasName = $('canvas-name');
+    const canvasNameBtn = $('canvas-name-btn');
+    const canvasNameInput = $('canvas-name-input');
 
     const state = {
         root: null,
@@ -33,8 +36,11 @@
         tab: 'links',
         index: null,
         canvas: null,      // CanvasDoc while a .canvas file is open, else null
-        canvases: []       // canvas files in the vault, from list_canvas
+        canvases: [],      // canvas files in the vault, from list_canvas
+        tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
+        panelPeek: false   // right panel shown in full preview after a #tag click
     };
+    let appliedView = null;
 
     let saveTimer = 0, searchTimer = 0, previewTimer = 0, indexTimer = 0, canvasTimer = 0;
     let graph = null;
@@ -152,6 +158,7 @@
         renderTree();
         renderLinks();
         renderTasks();
+        renderTags();
         renderGraph();
         updateEditorStats();
     }
@@ -160,7 +167,7 @@
         const s = state.index && state.index.stats;
         const vaultStats = $('vault-stats');
         if (!s) { vaultStats.textContent = 'No vault open'; $('stat-index').textContent = ''; return; }
-        vaultStats.textContent = `${s.notes} notes · ${s.words} words · ${s.tasks - s.done_tasks}/${s.tasks} tasks`;
+        vaultStats.textContent = `${s.notes} notes · ${s.words} words · ${s.tasks - s.done_tasks}/${s.tasks} tasks · ${s.tags} tags`;
         $('stat-index').textContent = `${s.edges} links · ${s.unresolved} unresolved · index ${s.rebuild_ms}ms`;
     }
 
@@ -213,6 +220,7 @@
         applyView();
         renderTree();
         renderLinks();
+        renderTags();
         renderGraph();
         updateEditorStats();
         if (state.view !== 'edit') renderPreview();
@@ -271,6 +279,10 @@
                 else createNote(a.dataset.note);
             };
         });
+        // #tags (inline or frontmatter chips) open the Tags panel on that tag.
+        preview.querySelectorAll('.tag[data-tag]').forEach((t) => {
+            t.onclick = () => selectTag(t.dataset.tag);
+        });
         // Ordinary Markdown links must never navigate the app window itself:
         // web and mail links go to the system browser, #anchors scroll the
         // preview, and relative paths open the note they name.
@@ -318,6 +330,8 @@
     // One place decides what the middle panel shows: editor, preview, split,
     // a .canvas document, or the graph.
     function applyView() {
+        // Any view change ends a panel peek.
+        if (state.view !== appliedView) { state.panelPeek = false; appliedView = state.view; }
         const graphOn = state.view === 'graph';
         const canvasOn = !!state.canvas && !graphOn;
         graphCanvas.classList.toggle('hidden', !graphOn);
@@ -325,6 +339,7 @@
         graphHint.classList.toggle('hidden', !graphOn || !!(state.index && state.index.nodes.length));
         drawingCanvas.classList.toggle('hidden', !canvasOn);
         canvasHint.classList.toggle('hidden', !canvasOn);
+        canvasName.classList.toggle('hidden', !canvasOn);
         editor.classList.toggle('hidden', graphOn || canvasOn || state.view === 'preview');
         preview.classList.toggle('hidden', graphOn || canvasOn || state.view === 'edit');
         emptyState.classList.toggle('hidden', !!state.root || graphOn || canvasOn);
@@ -334,7 +349,7 @@
         $('toggle-graph').classList.toggle('active', graphOn);
         $('toggle-preview').disabled = graphOn || canvasOn;
         $('toggle-split').disabled = graphOn || canvasOn;
-        document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn);
+        document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn && !state.panelPeek);
         if (graphOn) requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
         if (!graphOn && !canvasOn && state.view !== 'edit') renderPreview();
     }
@@ -503,6 +518,7 @@
         state.view = state.view === 'graph' ? 'edit' : state.view;
         clearTimeout(saveTimer);
         fileTitle.textContent = baseName(path);
+        canvasNameBtn.textContent = baseName(path);
         markSaved('Opened');
         const view = ensureDrawing();
         view.setData(doc);
@@ -510,6 +526,7 @@
         applyView();
         renderTree();
         renderLinks();
+        renderTags();
         renderGraph();
         updateEditorStats();
     }
@@ -546,7 +563,85 @@
         document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
         $('panel-links').classList.toggle('hidden', tab !== 'links');
         $('panel-tasks').classList.toggle('hidden', tab !== 'tasks');
+        $('panel-tags').classList.toggle('hidden', tab !== 'tags');
         if (tab === 'tasks') renderTasks();
+        if (tab === 'tags') renderTags();
+    }
+
+    // ---------- tags ----------
+
+    // A tag matches itself and everything nested under it: #project shows
+    // notes tagged #project/alpha too.
+    const tagMatches = (noteTag, wanted) => noteTag === wanted || noteTag.startsWith(wanted + '/');
+
+    function selectTag(tag) {
+        state.tagFilter = tag;
+        // Full preview hides the right panel; show it until the view changes.
+        if (document.body.classList.contains('no-panel')) {
+            state.panelPeek = true;
+            document.body.classList.remove('no-panel');
+        }
+        switchTab('tags');
+    }
+
+    function tagRow(tag, count, active) {
+        const row = el('div', 'link-item tag-item' + (active ? ' active' : ''));
+        row.appendChild(el('span', 'tag', '#' + tag));
+        if (count !== undefined) row.appendChild(el('span', 'link-count', String(count)));
+        row.onclick = () => { state.tagFilter = active ? null : tag; renderTags(); };
+        return row;
+    }
+
+    function renderTags() {
+        const panel = $('panel-tags');
+        panel.textContent = '';
+        if (!state.index) { panel.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
+        const all = state.index.tags || [];
+        if (state.tagFilter && !all.some(t => tagMatches(t.tag, state.tagFilter))) state.tagFilter = null;
+
+        const current = state.file && !state.canvas && state.index.files.find(f => f.path === state.file);
+        const here = el('div', 'panel-section');
+        here.appendChild(el('div', 'section-label', 'Tags in this note'));
+        if (!current || !current.tags.length) {
+            const why = state.canvas ? 'Canvas files are not indexed' : current ? 'No tags — add #tag or tags: in frontmatter' : 'No note open';
+            here.appendChild(el('div', 'empty-note', why));
+        } else {
+            const chips = el('div', 'tag-chips');
+            for (const tag of current.tags) {
+                const chip = el('span', 'tag tag-chip' + (tag === state.tagFilter ? ' active' : ''), '#' + tag);
+                chip.onclick = () => { state.tagFilter = tag; renderTags(); };
+                chips.appendChild(chip);
+            }
+            here.appendChild(chips);
+        }
+        panel.appendChild(here);
+
+        if (state.tagFilter) {
+            const wanted = state.tagFilter;
+            const notes = state.index.files.filter(f => f.tags.some(t => tagMatches(t, wanted)));
+            const sec = el('div', 'panel-section');
+            const head = el('div', 'section-label tag-filter-head');
+            head.appendChild(el('span', undefined, `Notes tagged #${wanted} · ${notes.length}`));
+            const clear = el('button', 'tag-clear', '×');
+            clear.title = 'Clear tag filter';
+            clear.onclick = () => { state.tagFilter = null; renderTags(); };
+            head.appendChild(clear);
+            sec.appendChild(head);
+            for (const f of notes) {
+                const row = el('div', 'link-item' + (f.path === state.file ? ' active' : ''));
+                row.appendChild(icon('i-link'));
+                row.appendChild(el('span', undefined, baseName(f.path)));
+                row.onclick = () => openFile(f.path);
+                sec.appendChild(row);
+            }
+            panel.appendChild(sec);
+        }
+
+        const sec = el('div', 'panel-section');
+        sec.appendChild(el('div', 'section-label', `All tags · ${all.length}`));
+        if (!all.length) sec.appendChild(el('div', 'empty-note', 'No tags in this vault yet'));
+        for (const t of all) sec.appendChild(tagRow(t.tag, t.count, t.tag === state.tagFilter));
+        panel.appendChild(sec);
     }
 
     // ---------- tasks ----------
@@ -621,17 +716,51 @@
     }
 
     async function commitRename() {
-        const name = renameInput.value.trim();
         renameInput.classList.add('hidden');
         fileTitle.classList.remove('hidden');
-        if (!name || !state.file) return;
+        await renameCurrent(renameInput.value);
+    }
+
+    // A pending autosave must land before the rename: a debounced write firing
+    // mid-rename would recreate the old file beside the renamed one.
+    async function flushPendingSave() {
+        const pending = saveState.classList.contains('dirty');
+        clearTimeout(saveTimer);
+        clearTimeout(canvasTimer);
+        if (pending) await saveNow();
+    }
+
+    // One rename path for the header (Ctrl+R, double-click the title) and the
+    // canvas view's own name chip.
+    async function renameCurrent(raw) {
+        const name = String(raw || '').trim();
+        if (!name || !state.file || name === baseName(state.file)) return;
         try {
+            await flushPendingSave();
             const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
             const path = await invoke('rename_note', { path: state.file, newName: withExt });
             state.file = path;
             fileTitle.textContent = baseName(path);
+            canvasNameBtn.textContent = baseName(path);
             await refresh(true);
         } catch (e) { fail(e); }
+    }
+
+    function startCanvasRename() {
+        if (!state.canvas || !state.file) return;
+        canvasNameInput.value = baseName(state.file);
+        canvasNameBtn.classList.add('hidden');
+        canvasNameInput.classList.remove('hidden');
+        canvasNameInput.focus();
+        canvasNameInput.select();
+    }
+
+    async function commitCanvasRename(keep) {
+        if (canvasNameInput.classList.contains('hidden')) return;
+        canvasNameInput.classList.add('hidden');
+        canvasNameBtn.classList.remove('hidden');
+        if (keep) await renameCurrent(canvasNameInput.value);
+        if (drawingCanvas && !drawingCanvas.classList.contains('hidden')) drawingCanvas.focus();
     }
 
     async function deleteFlow() {
@@ -876,6 +1005,15 @@
         if (ev.key === 'Escape') { renameInput.classList.add('hidden'); fileTitle.classList.remove('hidden'); }
     });
     renameInput.addEventListener('blur', () => { if (!renameInput.classList.contains('hidden')) commitRename(); });
+    fileTitle.addEventListener('dblclick', startRename);
+    canvasNameBtn.onclick = startCanvasRename;
+    canvasNameInput.addEventListener('keydown', (ev) => {
+        // Keep Delete/Backspace/Enter away from the canvas's own shortcuts.
+        ev.stopPropagation();
+        if (ev.key === 'Enter') { ev.preventDefault(); commitCanvasRename(true); }
+        if (ev.key === 'Escape') { ev.preventDefault(); commitCanvasRename(false); }
+    });
+    canvasNameInput.addEventListener('blur', () => commitCanvasRename(true));
 
     searchInput.addEventListener('input', () => {
         clearTimeout(searchTimer);

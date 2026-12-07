@@ -11,6 +11,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
+pub mod cli;
+
 const IGNORED_DIRS: [&str; 4] = ["node_modules", ".git", ".obsidian", ".trash"];
 const MAX_SEARCH_FILES: usize = 60;
 const MAX_MATCHES_PER_FILE: usize = 6;
@@ -41,6 +43,15 @@ pub struct NoteMeta {
     /// Wiki-link targets exactly as written (may be unresolved).
     pub links: Vec<String>,
     pub headings: Vec<String>,
+    /// Lowercased, sorted, deduplicated: frontmatter `tags:` plus inline #tags.
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct TagCount {
+    pub tag: String,
+    /// Number of notes carrying the tag (not occurrences).
+    pub count: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -76,6 +87,7 @@ pub struct VaultStats {
     pub unresolved: usize,
     pub tasks: usize,
     pub done_tasks: usize,
+    pub tags: usize,
     pub rebuild_ms: u64,
 }
 
@@ -163,6 +175,8 @@ pub struct VaultIndex {
     /// target file path -> files that link to it
     pub backlinks: HashMap<String, Vec<String>>,
     pub tasks: Vec<TaskItem>,
+    /// Every tag in the vault, busiest first.
+    pub tags: Vec<TagCount>,
     pub stats: VaultStats,
 }
 
@@ -290,6 +304,130 @@ fn extract_headings(content: &str) -> Vec<String> {
         .collect()
 }
 
+/// Splits leading YAML frontmatter from a note: `(Some(frontmatter), body)`.
+/// It must open on the very first line with `---` and close with a `---` or
+/// `...` line; anything else is ordinary Markdown and `(None, content)`.
+fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+    let text = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let Some(after_open) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
+        return (None, content);
+    };
+    let mut offset = 0usize;
+    for line in after_open.split_inclusive('\n') {
+        let bare = line.trim_end();
+        if bare == "---" || bare == "..." {
+            return (Some(&after_open[..offset]), &after_open[offset + line.len()..]);
+        }
+        offset += line.len();
+    }
+    (None, content)
+}
+
+/// One tag as written (`#Project/Alpha`, `"draft"`) to its index form
+/// (`project/alpha`), or None when it is not a usable tag. Letters, digits,
+/// `_`, `-` and `/` only, and not all digits, so `#123` stays an issue number.
+fn normalize_tag(raw: &str) -> Option<String> {
+    let tag = raw
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim_start_matches('#')
+        .trim_matches('/');
+    let valid = !tag.is_empty()
+        && tag.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+        && !tag.chars().all(|c| c.is_ascii_digit() || c == '/');
+    valid.then(|| tag.to_lowercase())
+}
+
+/// Tags from frontmatter, in the shapes notes actually use:
+/// `tags: a, b` · `tags: a b` · `tags: [a, "b"]` · a `- item` list on the
+/// following lines. `tag:` is accepted as a synonym. Not a YAML parser.
+fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_list = false;
+    for line in frontmatter.lines() {
+        if in_list {
+            let item = line.trim_start();
+            if let Some(rest) = item.strip_prefix('-') {
+                out.extend(normalize_tag(rest));
+                continue;
+            }
+            if item.is_empty() {
+                continue;
+            }
+            in_list = false;
+        }
+        // Top-level keys only: an indented `tags:` belongs to something else.
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if !matches!(key.trim().to_lowercase().as_str(), "tags" | "tag") {
+            continue;
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            in_list = true;
+            continue;
+        }
+        let value = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
+        out.extend(value.split([',', ' ', '\t']).filter_map(normalize_tag));
+    }
+    out
+}
+
+/// Inline `#tags` in a note body. The same rule as the preview: the `#`
+/// starts the text or follows whitespace or `(`, so headings (`# Title`),
+/// URL fragments and `[[Note#Heading]]` are not tags. Fenced code blocks and
+/// inline code spans are skipped.
+fn inline_tags(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some(open) = fence {
+            if trimmed.starts_with(open) {
+                fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = Some(&trimmed[..3]);
+            continue;
+        }
+        let mut in_code = false;
+        let mut prev: Option<char> = None;
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '`' {
+                in_code = !in_code;
+            } else if c == '#' && !in_code && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
+                let tag: String = chars[i + 1..]
+                    .iter()
+                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
+                    .collect();
+                if let Some(tag) = normalize_tag(&tag) {
+                    out.push(tag);
+                }
+            }
+            prev = Some(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// All tags of a note, lowercased, sorted and deduplicated.
+fn extract_tags(content: &str) -> Vec<String> {
+    let (frontmatter, body) = split_frontmatter(content);
+    let mut tags = frontmatter.map(frontmatter_tags).unwrap_or_default();
+    tags.extend(inline_tags(body));
+    tags.sort();
+    tags.dedup();
+    tags
+}
+
 fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
     let mut out = Vec::new();
     for (i, line) in content.lines().enumerate() {
@@ -336,6 +474,7 @@ fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
         words: content.split_whitespace().count(),
         links: extract_links(&content),
         headings: extract_headings(&content),
+        tags: extract_tags(&content),
     };
     let tasks = extract_tasks(&content, &meta.path, &name);
     Some((meta, tasks))
@@ -346,14 +485,14 @@ fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
 fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
     let rel = ident.replace('\\', "/").trim_end_matches(".md").to_lowercase();
     let stem = ident.trim_end_matches(".md").to_lowercase();
-    index
-        .files
+    // Most specific first: a vault-relative path or full path beats a bare
+    // name, so "Beta" means the root Beta.md even when Projects/Beta.md
+    // happens to sort earlier.
+    let files = &index.files;
+    files
         .iter()
-        .find(|f| {
-            relative_key(root, &f.path) == rel
-                || f.name.to_lowercase().trim_end_matches(".md") == stem
-                || f.path.to_lowercase() == ident.to_lowercase()
-        })
+        .find(|f| relative_key(root, &f.path) == rel || f.path.to_lowercase() == ident.to_lowercase())
+        .or_else(|| files.iter().find(|f| f.name.to_lowercase().trim_end_matches(".md") == stem))
         .map(|f| f.path.clone())
 }
 
@@ -468,6 +607,18 @@ fn build_index(root: &Path) -> VaultIndex {
     }
 
     let tasks: Vec<TaskItem> = scanned.iter().flat_map(|(_, t)| t.clone()).collect();
+    let mut tag_counts: HashMap<&str, usize> = HashMap::new();
+    for (meta, _) in &scanned {
+        for tag in &meta.tags {
+            *tag_counts.entry(tag.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut tags: Vec<TagCount> = tag_counts
+        .into_iter()
+        .map(|(tag, count)| TagCount { tag: tag.to_string(), count })
+        .collect();
+    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+    let tag_total = tags.len();
     let notes = scanned.len();
     let words = scanned.iter().map(|(m, _)| m.words).sum();
     let bytes = scanned.iter().map(|(m, _)| m.size).sum();
@@ -485,6 +636,7 @@ fn build_index(root: &Path) -> VaultIndex {
         backlinks,
         tasks,
         stats: VaultStats {
+            tags: tag_total,
             notes,
             words,
             bytes,
@@ -494,6 +646,7 @@ fn build_index(root: &Path) -> VaultIndex {
             done_tasks,
             rebuild_ms: started.elapsed().as_millis() as u64,
         },
+        tags,
     }
 }
 
@@ -986,6 +1139,15 @@ fn list_canvas_in(root: &Path) -> Result<Vec<CanvasEntry>, String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        // Dev measurement hook (dev/measure-startup.sh): with ZEPHYR_STARTUP_PROBE
+        // set, report when the page has finished loading. Silent otherwise.
+        .on_page_load(|_webview, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished
+                && std::env::var_os("ZEPHYR_STARTUP_PROBE").is_some()
+            {
+                eprintln!("zephyr-startup-probe: page loaded");
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             open_vault,
             open_external,
@@ -1150,6 +1312,60 @@ mod tests {
         // A rebuild hands out a new index. (Comparing generated_ms here was
         // flaky: a fast rebuild lands in the same millisecond.)
         assert!(!Arc::ptr_eq(&first, &third), "dirty vault was not rebuilt");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn frontmatter_is_split_only_when_it_opens_the_note() {
+        let (fm, body) = split_frontmatter("---\ntags: a\n---\n# Title\n");
+        assert_eq!(fm, Some("tags: a\n"));
+        assert_eq!(body, "# Title\n");
+        let (fm, body) = split_frontmatter("\u{feff}---\r\ntitle: x\r\n...\r\nbody");
+        assert_eq!(fm, Some("title: x\r\n"));
+        assert_eq!(body, "body");
+        // Not at the top, or never closed: ordinary Markdown.
+        assert_eq!(split_frontmatter("text\n---\ntags: a\n---\n").0, None);
+        assert_eq!(split_frontmatter("---\ntags: a\nno end\n").0, None);
+        assert_eq!(split_frontmatter("--- \n").0, None);
+    }
+
+    #[test]
+    fn frontmatter_tags_in_every_common_shape() {
+        assert_eq!(frontmatter_tags("tags: daily"), vec!["daily"]);
+        assert_eq!(frontmatter_tags("tags: a, b c"), vec!["a", "b", "c"]);
+        assert_eq!(frontmatter_tags("tags: [Work, \"#Project/Alpha\", 'x']"), vec!["work", "project/alpha", "x"]);
+        assert_eq!(frontmatter_tags("title: t\ntags:\n  - one\n  - \"two\"\n\n- three\nauthor: me"), vec!["one", "two", "three"]);
+        assert_eq!(frontmatter_tags("Tag: solo"), vec!["solo"]);
+        // Nested keys, other keys, numbers and junk are not tags.
+        assert!(frontmatter_tags("meta:\n  tags: nested").is_empty());
+        assert!(frontmatter_tags("title: tags are here").is_empty());
+        assert_eq!(frontmatter_tags("tags: [2024, ok, \"two words\"]"), vec!["ok", "two", "words"]);
+        assert_eq!(frontmatter_tags("tags: a!b, c"), vec!["c"]);
+    }
+
+    #[test]
+    fn inline_tags_follow_the_preview_rule() {
+        let body = "# Heading\nA #Tag and (#paren) and #nested/deep-tag_1.\n\
+                    url https://x.com/#frag, [[Note#Section]], #123 issue, mid#word\n\
+                    `#code` but #after-code\n```\n#in-fence\n```\n~~~\n#also-fenced\n~~~\n#back";
+        assert_eq!(inline_tags(body), vec!["tag", "paren", "nested/deep-tag_1", "after-code", "back"]);
+        assert_eq!(inline_tags("#café #日本"), vec!["café", "日本"]);
+    }
+
+    #[test]
+    fn note_tags_merge_frontmatter_and_body_and_the_index_counts_notes() {
+        let root = temp_vault("tags");
+        write(&root.join("a.md"), "---\ntags: [work, idea]\n---\nBody #Idea #idea #later\n");
+        write(&root.join("b.md"), "Just #work here, and #work again.\n");
+        write(&root.join("c.md"), "---\ntitle: no tags\n---\n# Plain\n");
+        let index = build_index(&root);
+        let a = index.files.iter().find(|f| f.name == "a.md").unwrap();
+        assert_eq!(a.tags, vec!["idea", "later", "work"]);
+        let c = index.files.iter().find(|f| f.name == "c.md").unwrap();
+        assert!(c.tags.is_empty());
+        let counts: Vec<(&str, usize)> = index.tags.iter().map(|t| (t.tag.as_str(), t.count)).collect();
+        assert_eq!(counts, vec![("work", 2), ("idea", 1), ("later", 1)]);
+        assert_eq!(index.stats.tags, 3);
         fs::remove_dir_all(&root).ok();
     }
 

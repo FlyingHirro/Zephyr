@@ -19,6 +19,7 @@
             <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h11l1-13"/></symbol>
             <symbol id="i-link" viewBox="0 0 24 24"><path d="M9 15l6-6M8 12l-2 2a3 3 0 0 0 4 4l2-2M16 12l2-2a3 3 0 0 0-4-4l-2 2"/></symbol>
             <symbol id="i-graph" viewBox="0 0 24 24"><circle cx="6" cy="7" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="17" r="2.5"/><path d="M7.5 8.5L11 14.5M16.5 7.5L13 14.5M8 7h7.5"/></symbol>
+            <symbol id="i-tag" viewBox="0 0 24 24"><path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1.5"/></symbol>
             <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12.5l5 5L20 6"/></symbol>
             <symbol id="i-template" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h6"/></symbol>
             <symbol id="i-canvas" viewBox="0 0 24 24"><rect x="3" y="5" width="8" height="6" rx="1.5"/><rect x="14" y="14" width="8" height="6" rx="1.5"/><path d="M11 8l3 6"/></symbol>
@@ -84,6 +85,10 @@
                 <textarea id="editor" spellcheck="false" placeholder="Start writing… Markdown, [[wiki-links]], tasks, $latex$, mermaid"></textarea>
                 <div id="preview" class="scroll hidden"></div>
                 <canvas id="drawing-canvas" class="hidden" tabindex="0"></canvas>
+                <div id="canvas-name" class="canvas-name hidden">
+                    <button id="canvas-name-btn" type="button" title="Click to rename this canvas"></button>
+                    <input id="canvas-name-input" class="hidden" type="text" spellcheck="false" aria-label="Canvas name" />
+                </div>
                 <div id="canvas-hint" class="pane-tip hidden">Double-click empty space: add node · Shift+drag a node: link them · drag its corner: resize · double-click a link: label it · <kbd>Del</kbd>: remove</div>
                 <canvas id="graph-canvas" class="hidden" tabindex="0"></canvas>
                 <div id="graph-tip" class="pane-tip hidden">Drag empty space: pan · wheel: zoom · double-click: fit · click a node: open</div>
@@ -105,6 +110,7 @@
             <div class="panel-tabs">
                 <button data-tab="links" class="tab active"><svg class="i"><use href="#i-link"/></svg>Links</button>
                 <button data-tab="tasks" class="tab"><svg class="i"><use href="#i-check"/></svg>Tasks</button>
+                <button data-tab="tags" class="tab"><svg class="i"><use href="#i-tag"/></svg>Tags</button>
             </div>
             <div id="panel-links" class="panel scroll">
                 <div class="panel-section">
@@ -117,6 +123,7 @@
                 </div>
             </div>
             <div id="panel-tasks" class="panel hidden scroll"></div>
+            <div id="panel-tags" class="panel hidden scroll"></div>
         </aside>
     </div>
 
