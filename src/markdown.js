@@ -9,6 +9,27 @@
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;');
 
+    // ---------- URL safety ----------
+    // Notes can come from anywhere (a shared vault, a download), so a link or
+    // image may only point at the web, at mail, or at a relative path inside
+    // the vault. javascript:, data:, file: and every other scheme are dropped.
+    // Input arrives already HTML-escaped; it is decoded only for the check.
+    const LINK_SCHEMES = ['http', 'https', 'mailto'];
+    const IMAGE_SCHEMES = ['http', 'https'];
+    function safeUrl(escaped, schemes, allowDataImage) {
+        const raw = escaped
+            .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+        // Browsers ignore control characters and whitespace inside a scheme
+        // ("java\tscript:"), so strip them before looking at it.
+        const probe = raw.replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
+        if (!probe) return null;
+        const scheme = /^([a-z][a-z0-9+.-]*):/.exec(probe);
+        if (!scheme) return escaped;
+        if (schemes.includes(scheme[1])) return escaped;
+        if (allowDataImage && /^data:image\/(png|jpe?g|gif|webp);/.test(probe)) return escaped;
+        return null;
+    }
+
     // ---------- LaTeX subset ----------
 
     const SYMBOLS = {
@@ -345,10 +366,18 @@
         s = s.replace(/(?<![\w])_([^_]+?)_(?![\w])/g, '<em>$1</em>');
         s = s.replace(/~~(.+?)~~/g, '<del>$1</del>');
         s = s.replace(/==(.+?)==/g, '<mark style="background:var(--accent-soft);color:var(--accent);border-radius:3px;padding:1px 4px">$1</mark>');
-        s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '<img src="$2" alt="$1" />');
-        s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+        s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => {
+            const src = safeUrl(url, IMAGE_SCHEMES, true);
+            return src ? `<img src="${src}" alt="${alt}" />` : alt;
+        });
+        s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+            const href = safeUrl(url, LINK_SCHEMES, false);
+            return href ? `<a href="${href}">${label}</a>` : label;
+        });
+        // s is already escaped here, so the label must not be escaped again
+        // (that turned [[A & B]] into the visible text "A &amp; B").
         s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) =>
-            `<a class="wikilink" data-note="${name.trim()}">${esc(alias || name)}</a>`);
+            `<a class="wikilink" data-note="${name.trim()}">${alias || name}</a>`);
         s = s.replace(/(^|[\s(])#([A-Za-z0-9_\/-]+)/g, (_, pre, tag) => `${pre}<span class="tag">#${tag}</span>`);
 
         s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)]);

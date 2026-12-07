@@ -1,6 +1,5 @@
-# Rust
+# Rust (Cargo.lock is committed: Zephyr is an app, so builds should be reproducible)
 src-tauri/target/
-src-tauri/Cargo.lock
 
 # Node (if any frontend tooling is added later)
 node_modules/
