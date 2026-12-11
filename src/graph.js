@@ -5,18 +5,43 @@
 (function () {
     'use strict';
 
-    const MAX_NODES = 380;
+    // With the Rust layout there is no canvas budget; the ceiling is Rust's.
+    // The local fallback keeps the old limit so a tab without IPC stays smooth.
+    const LOCAL_MAX_NODES = 380;
+    const SIM_MAX_NODES = 4000;
     const MIN_SCALE = 0.2, MAX_SCALE = 4;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-    function create(canvas, onSelect) {
+    // Colours live here so a light theme can repaint the graph without touching
+    // the layout: setTheme merges overrides onto these dark defaults.
+    const DARK_THEME = {
+        bg: '#0e1116',
+        edge: 'rgba(139, 154, 171, 0.22)', edgeLit: 'rgba(86, 203, 184, 0.75)',
+        node: 'rgba(139, 154, 171, 0.55)', nodeLit: '#9ad6cf', active: '#56cbb8',
+        unresolved: 'rgba(240, 181, 100, 0.45)', unresolvedEdge: 'rgba(240, 181, 100, 0.6)',
+        text: 'rgba(219, 227, 234, 0.75)', textLit: '#56cbb8',
+        tip: 'rgba(20, 26, 33, 0.9)', tipText: '#dbe3ea', tipMuted: 'rgba(219, 227, 234, 0.6)'
+    };
+
+    // `sim` is the Rust-backed layout ({seed, tick}); without it the canvas runs
+    // its own step() with the same constants.
+    function create(canvas, onSelect, sim) {
         const ctx = canvas.getContext('2d');
-        let nodes = [], edges = [], active = null, hover = null;
+        let nodes = [], edges = [], byId = new Map(), active = null, hover = null;
+        let order = [], simEdges = [], indexById = new Map(), needsSeed = false, inflight = false;
+        // A backend that refuses, or answers with nothing, hands the physics back
+        // to this canvas instead of waiting on a frame that never lands.
+        let backendLive = !!sim;
         let alpha = 0, raf = 0, drag = null, pan = null, mouse = { x: -1e4, y: -1e4 };
         let W = 0, H = 0, dpr = 1;
         // cam.x/y is the world point sitting at the screen origin.
         let cam = { x: 0, y: 0, scale: 1 };
         let anchor = { x: 0, y: 0 };   // gravity target; panning does not move it
+        let theme = { ...DARK_THEME };
+        // labels: name every node instead of only the interesting ones;
+        // tooltip: a hover card with degree and word count;
+        // folderColors: paint each node in its folder's colour, with a legend.
+        let opts = { labels: false, tooltip: true, folderColors: false, legend: true };
 
         const toScreen = (x, y) => ({ x: (x - cam.x) * cam.scale, y: (y - cam.y) * cam.scale });
         const toWorld = (sx, sy) => ({ x: sx / cam.scale + cam.x, y: sy / cam.scale + cam.y });
@@ -38,10 +63,11 @@
 
         function setData(rawNodes, rawEdges, activePath) {
             active = activePath || null;
+            const cap = sim ? SIM_MAX_NODES : LOCAL_MAX_NODES;
             let list = rawNodes.slice();
-            if (list.length > MAX_NODES) {
+            if (list.length > cap) {
                 list.sort((a, b) => b.degree - a.degree);
-                const keep = new Set(list.slice(0, MAX_NODES).map(n => n.id));
+                const keep = new Set(list.slice(0, cap).map(n => n.id));
                 list = list.filter(n => keep.has(n.id));
             }
             const ids = new Set(list.map(n => n.id));
@@ -56,6 +82,15 @@
                 r: Math.min(13, 3.5 + Math.sqrt(n.degree) * 2.4)
             }));
             edges = rawEdges.filter(e => ids.has(e.from) && ids.has(e.to));
+            // Rebuilt once per data change, not once per frame: step() and draw()
+            // both look nodes up by id, and 380 allocations per frame is a stutter.
+            byId = new Map(nodes.map(x => [x.id, x]));
+            // The Rust layout runs in the order we draw: ids, flat index pairs, and
+            // the positions it already has, so a refresh nudges instead of scattering.
+            order = nodes.map(n => n.id);
+            indexById = new Map(order.map((id, i) => [id, i]));
+            simEdges = edges.flatMap(e => [indexById.get(e.from), indexById.get(e.to)]);
+            needsSeed = true;
             // New nodes need a real settle; a plain refresh only nudges.
             const fresh = prev.size && list.every(n => prev.has(n.id));
             alpha = fresh ? Math.max(alpha, 0.15) : 1;
@@ -122,7 +157,6 @@
                 }
             }
             // Springs
-            const byId = new Map(nodes.map(x => [x.id, x]));
             for (const e of edges) {
                 const a = byId.get(e.from), b = byId.get(e.to);
                 if (!a || !b) continue;
@@ -141,16 +175,64 @@
                 p.y += Math.max(-14, Math.min(14, p.vy));
                 p.vx *= 0.55; p.vy *= 0.55;
             }
-            alpha *= 0.94;
+            // While a node is held, the layout stays awake at a gentle energy:
+            // neighbours follow it smoothly instead of pulsing kick → settle → kick.
+            alpha = drag ? Math.max(alpha * 0.94, 0.12) : alpha * 0.94;
+        }
+
+        // Folder → label, colour and node count, busiest folder first. Links to
+        // notes nobody has written get a row of their own in the ghost colour.
+        function legendRows() {
+            if (!opts.folderColors || !opts.legend) return [];
+            const byFolder = new Map();
+            let ghosts = 0;
+            for (const p of nodes) {
+                if (p.unresolved) { ghosts++; continue; }
+                if (!p.color) continue;
+                const key = p.folder || '';
+                if (!byFolder.has(key)) {
+                    byFolder.set(key, {
+                        label: key ? key.replace(/\//g, ' / ') : 'vault root', color: p.color, count: 0
+                    });
+                }
+                byFolder.get(key).count++;
+            }
+            const rows = [...byFolder.values()].sort(
+                (a, b) => b.count - a.count || a.label.localeCompare(b.label));
+            if (ghosts) rows.push({ label: '(outside the vault)', color: theme.unresolved, count: ghosts });
+            return rows;
+        }
+
+        function drawLegend() {
+            const rows = legendRows().slice(0, 14);
+            if (rows.length < 2) return;
+            const fontPx = Math.round(10.5 * clamp(cam.scale, 0.8, 1.3));
+            ctx.font = `${fontPx}px "Segoe UI", system-ui, sans-serif`;
+            ctx.textAlign = 'left';
+            let w = 0;
+            for (const row of rows) w = Math.max(w, ctx.measureText(row.label).width);
+            const rowH = fontPx + 5;
+            const bw = w + 30, bh = rows.length * rowH + 10;
+            const x = W - bw - 8, y = 8;
+            ctx.fillStyle = theme.tip;
+            ctx.fillRect(x, y, bw, bh);
+            rows.forEach((row, i) => {
+                const baseline = y + 8 + rowH * i + fontPx - 1;
+                ctx.fillStyle = row.color;
+                ctx.fillRect(x + 8, baseline - fontPx + 2, 9, 9);
+                ctx.fillStyle = theme.tipText;
+                ctx.fillText(row.label, x + 22, baseline);
+                ctx.fillStyle = theme.tipMuted;
+                ctx.fillText(String(row.count), x + bw - 10, baseline);
+            });
         }
 
         function draw() {
             ctx.clearRect(0, 0, W, H);
-            ctx.fillStyle = '#0e1116';
+            ctx.fillStyle = theme.bg;
             ctx.fillRect(0, 0, W, H);
             const focusId = hover ? hover.id : active;
             const focusSet = focusId ? neighborsOf(focusId) : null;
-            const byId = new Map(nodes.map(x => [x.id, x]));
 
             ctx.lineWidth = 1;
             for (const e of edges) {
@@ -158,7 +240,7 @@
                 if (!a || !b) continue;
                 const p1 = toScreen(a.x, a.y), p2 = toScreen(b.x, b.y);
                 const lit = focusId && (e.from === focusId || e.to === focusId);
-                ctx.strokeStyle = lit ? 'rgba(86, 203, 184, 0.75)' : 'rgba(139, 154, 171, 0.22)';
+                ctx.strokeStyle = lit ? theme.edgeLit : theme.edge;
                 ctx.beginPath();
                 ctx.moveTo(p1.x, p1.y);
                 ctx.lineTo(p2.x, p2.y);
@@ -176,31 +258,117 @@
                 if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
                 ctx.beginPath();
                 ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
-                if (isActive) ctx.fillStyle = '#56cbb8';
-                else if (p.unresolved) ctx.fillStyle = 'rgba(240, 181, 100, 0.45)';
-                else if (lit) ctx.fillStyle = '#9ad6cf';
-                else ctx.fillStyle = 'rgba(139, 154, 171, 0.55)';
+                // A folder colour keeps its identity when hovered; the lit ring says
+                // "this one is under the cursor" instead of repainting it teal.
+                ctx.fillStyle = isActive ? theme.active
+                    : p.unresolved ? theme.unresolved
+                    : (opts.folderColors && p.color) ? p.color
+                    : lit ? theme.nodeLit : theme.node;
                 ctx.fill();
+                if (lit && !isActive) {
+                    ctx.strokeStyle = theme.edgeLit;
+                    ctx.lineWidth = 1.5;
+                    ctx.stroke();
+                    ctx.lineWidth = 1;
+                }
                 if (p.unresolved) {
-                    ctx.strokeStyle = 'rgba(240, 181, 100, 0.6)';
+                    ctx.strokeStyle = theme.unresolvedEdge;
                     ctx.setLineDash([3, 3]);
                     ctx.stroke();
                     ctx.setLineDash([]);
                 }
-                if (isActive || lit || p.degree >= 6) {
-                    ctx.fillStyle = isActive ? '#56cbb8' : 'rgba(219, 227, 234, 0.75)';
+                // Labels are opt-in: every node, or just the ones you are looking at.
+                if (opts.labels ? cam.scale > 0.45 : isActive || lit || p.degree >= 6) {
+                    ctx.fillStyle = isActive ? theme.textLit : theme.text;
                     const label = p.name.length > 18 ? p.name.slice(0, 17) + '…' : p.name;
                     ctx.fillText(label, s.x, s.y + r + fontPx);
                 }
             }
+
+            drawLegend();
+
+            if (opts.tooltip && hover) {
+                const detail = `${hover.degree} link${hover.degree === 1 ? '' : 's'}` +
+                    (hover.words ? ` · ${hover.words} words` : '') +
+                    (hover.folder ? ` · ${hover.folder.replace(/\//g, ' / ')}` : '');
+                ctx.font = `${Math.round(11 * clamp(cam.scale, 0.8, 1.4))}px "Segoe UI", system-ui, sans-serif`;
+                ctx.textAlign = 'left';
+                const w = Math.max(ctx.measureText(hover.name).width, ctx.measureText(detail).width) + 14;
+                const x = clamp(mouse.x + 12, 4, Math.max(4, W - w));
+                const y = clamp(mouse.y - 36, 4, Math.max(4, H - 44));
+                ctx.fillStyle = theme.tip;
+                ctx.fillRect(x, y, w, 42);
+                ctx.fillStyle = theme.tipText;
+                ctx.fillText(hover.name.length > 26 ? hover.name.slice(0, 25) + '…' : hover.name, x + 7, y + 17);
+                ctx.fillStyle = theme.tipMuted;
+                ctx.fillText(detail, x + 7, y + 32);
+            }
+        }
+
+        // A pointer event can arrive faster than the screen refreshes. The handler
+        // only records where the pointer went; the frame applies it once per frame,
+        // so a drag lands on the display's rhythm instead of jittering between events.
+        function applyDrag() {
+            if (!drag) return;
+            drag.node.x = drag.tx;
+            drag.node.y = drag.ty;
+        }
+
+        function applyPan() {
+            if (!pan) return;
+            cam.x = pan.cx - (pan.px - pan.sx) / cam.scale;
+            cam.y = pan.cy - (pan.py - pan.sy) / cam.scale;
+        }
+
+        // false means the backend has nothing to say, which is how the canvas
+        // learns it is on its own again.
+        function applyTick(tick) {
+            if (!tick || !Array.isArray(tick.positions)) return false;
+            for (let i = 0; i < nodes.length; i++) {
+                nodes[i].x = tick.positions[2 * i];
+                nodes[i].y = tick.positions[2 * i + 1];
+            }
+            alpha = tick.alpha ?? 0;
+            return true;
+        }
+
+        // One frame per call: the answer repaints, and while there is still energy
+        // (or a drag pinning a node) the next frame is asked for.
+        function tickBackend(seed) {
+            inflight = true;
+            const held = drag ? indexById.get(drag.id) : undefined;
+            const hold = drag && held !== undefined ? [held, drag.tx, drag.ty] : null;
+            const request = seed
+                ? sim.seed(order, simEdges, nodes.flatMap(n => [n.x, n.y]), alpha)
+                : sim.tick(hold);
+            request.then((tick) => {
+                inflight = false;
+                if (!applyTick(tick)) { backendLive = false; alpha = Math.max(alpha, 0.3); }
+                draw();
+                if (alpha > 0.02 || drag || pan) kick();
+            }).catch(() => {
+                inflight = false;
+                backendLive = false;
+                alpha = Math.max(alpha, 0.3);
+                kick();
+            });
+            draw();
         }
 
         function kick() {
-            if (raf) return;
+            if (raf || inflight) return;
             const loop = () => {
-                step();
+                raf = 0;
+                if (sim && backendLive) {      // physics in Rust, one call per frame
+                    tickBackend(needsSeed);
+                    needsSeed = false;
+                    return;                   // tickBackend schedules the next kick
+                }
+                if (drag) { applyDrag(); step(); }      // neighbours follow the held node
+                else if (pan) { applyPan(); }           // panning moves the camera only
+                else step();
                 draw();
-                if (alpha > 0.02 || drag) { raf = requestAnimationFrame(loop); } else { raf = 0; }
+                if (alpha > 0.02 || drag || pan) { raf = requestAnimationFrame(loop); } else { raf = 0; }
             };
             raf = requestAnimationFrame(loop);
         }
@@ -216,52 +384,69 @@
             return null;
         }
 
-        canvas.addEventListener('mousemove', (ev) => {
+        function onMove(ev) {
             const p = local(ev);
             mouse = p;
             const w = toWorld(p.x, p.y);
             if (drag) {
-                // Move the node itself: step() only freezes it, so without this
-                // a node drag would leave the layout where it was.
-                drag.node.x = w.x; drag.node.y = w.y;
-                drag.moved = true;
-                alpha = Math.max(alpha, 0.35);
+                drag.tx = w.x; drag.ty = w.y;
+                if (Math.abs(p.x - drag.sx) + Math.abs(p.y - drag.sy) > 3) drag.moved = true;
                 kick();
-            } else if (pan) {
-                cam.x = pan.cx - (p.x - pan.sx) / cam.scale;
-                cam.y = pan.cy - (p.y - pan.sy) / cam.scale;
-                pan.moved = true;
-                draw();
-            } else {
-                const hit = nodeAt(w.x, w.y);
-                if (hit !== hover) { hover = hit; draw(); }
-                canvas.style.cursor = hit ? 'pointer' : 'grab';
+                return;
             }
-        });
+            if (pan) {
+                pan.px = p.x; pan.py = p.y;
+                if (Math.abs(p.x - pan.sx) + Math.abs(p.y - pan.sy) > 2) pan.moved = true;
+                kick();
+                return;
+            }
+            const hit = nodeAt(w.x, w.y);
+            if (hit !== hover) { hover = hit; draw(); }
+            canvas.style.cursor = hit ? 'pointer' : 'grab';
+        }
 
-        canvas.addEventListener('mousedown', (ev) => {
+        function onDown(ev) {
             canvas.tabIndex = 0;
             canvas.focus();
             const p = local(ev);
             const hit = nodeAt(p.x / cam.scale + cam.x, p.y / cam.scale + cam.y);
-            if (hit) drag = { id: hit.id, node: hit, moved: false };
-            else pan = { sx: p.x, sy: p.y, cx: cam.x, cy: cam.y, moved: false };
+            if (hit) drag = { id: hit.id, node: hit, sx: p.x, sy: p.y, tx: hit.x, ty: hit.y, moved: false };
+            else pan = { sx: p.x, sy: p.y, px: p.x, py: p.y, cx: cam.x, cy: cam.y, moved: false };
             canvas.style.cursor = hit ? 'grabbing' : 'move';
-        });
+            // Keep tracking outside the pane: a drag that wanders off the canvas
+            // should follow the pointer, not snap back when the cursor leaves.
+            if (typeof document !== 'undefined') {
+                document.addEventListener('mousemove', onMove);
+                document.addEventListener('mouseup', onUp);
+            }
+        }
 
-        canvas.addEventListener('mouseup', (ev) => {
+        function onUp(ev) {
             const p = local(ev);
             const hit = nodeAt(p.x / cam.scale + cam.x, p.y / cam.scale + cam.y);
             const wasDrag = drag;
+            // Land the final position now, even if no frame ran since the last move.
+            if (drag) applyDrag();
+            if (pan) applyPan();
             drag = null; pan = null;
+            if (typeof document !== 'undefined') {
+                document.removeEventListener('mousemove', onMove);
+                document.removeEventListener('mouseup', onUp);
+            }
             canvas.style.cursor = hit ? 'pointer' : 'default';
             // A click (no movement) on a node opens its note; a drag just moves it.
             if (hit && wasDrag && wasDrag.node === hit && !wasDrag.moved && onSelect) onSelect(hit);
-        });
+            draw();
+        }
+
+        canvas.addEventListener('mousemove', onMove);
+        canvas.addEventListener('mousedown', onDown);
+        canvas.addEventListener('mouseup', onUp);
 
         canvas.addEventListener('mouseleave', () => {
-            hover = null; drag = null; pan = null;
-            canvas.style.cursor = 'default';
+            // Hover only: a drag or pan is still tracked on the document.
+            hover = null;
+            canvas.style.cursor = drag || pan ? canvas.style.cursor : 'default';
             draw();
         });
 
@@ -285,7 +470,18 @@
             setData, resize, redraw: draw, fit, zoomBy,
             setActive: (p) => { active = p; draw(); },
             camera: () => ({ ...cam }),
-            positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y }))
+            positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y })),
+            setTheme: (t) => { theme = { ...DARK_THEME, ...(t || {}) }; draw(); },
+            setOptions: (o) => { opts = { ...opts, ...(o || {}) }; draw(); },
+            options: () => ({ ...opts }),
+            hoverInfo: () => (hover ? {
+                id: hover.id, name: hover.name, degree: hover.degree,
+                words: hover.words || 0, folder: hover.folder || ''
+            } : null),
+            legend: () => legendRows(),
+            dragging: () => (drag ? { id: drag.id, moved: drag.moved } : null),
+            nodeCount: () => nodes.length,
+            backend: () => (sim && backendLive ? 'rust' : 'local')
         };
         canvas.graph = api;   // handle for dev probes (tests/*.mjs, the IPC harness)
         return api;

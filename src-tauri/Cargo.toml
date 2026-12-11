@@ -14,6 +14,12 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
+# The two extras the blueprint asked for: notify watches the vault so changes made
+# outside the app refresh the views, rayon spreads the graph force math over cores.
+# Frontmatter is parsed by hand in lib.rs rather than with a crate like gray_matter
+# -- the shapes Zephyr accepts are narrow, and a YAML dependency is not worth it.
+notify = "8"
+rayon = "1"
 
 [features]
 default = ["custom-protocol"]

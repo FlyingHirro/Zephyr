@@ -1,13 +1,15 @@
-// Node smoke test for src/markdown.js — no browser, no build step.
-// Run: node tests/markdown.test.mjs
+// Node test suite for src/markdown.js — no browser, no build step.
+// Run: node --test tests/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 globalThis.window = {};
+// qol.js loads first: markdown.js borrows ZephyrQol.slug for heading anchors.
+await import(new URL('../src/qol.js', import.meta.url));
 await import(new URL('../src/markdown.js', import.meta.url));
 const M = globalThis.window.ZephyrMarkdown;
 
-let fails = 0;
 function check(label, condition, detail) {
-  if (condition) { console.log(`  ok  ${label}`); }
-  else { fails++; console.log(` FAIL ${label}${detail ? ` -> ${detail}` : ''}`); }
+  test(label, () => { assert.ok(condition, detail ? `${label} -> ${detail}` : label); });
 }
 
 const src = [
@@ -48,11 +50,11 @@ const src = [
 
 const html = M.parse(src);
 
-check('heading', html.includes('<h1>') && html.includes('Title'));
+check('heading', /<h1[^>]*id="title"[^>]*>Title<\/h1>/.test(html), html.slice(0, 120));
 check('wikilink element', html.includes('class="wikilink"') && html.includes('data-note="Note Two"'));
 check('aliased wikilink keeps target', html.includes('alias'));
-check('task unchecked', html.includes('<li class=""><span class="task-box ">') && html.includes('todo item'));
-check('task checked', html.includes('<li class="done"><span class="task-box done">✓') && html.includes('done item'));
+check('task unchecked', /<li class="" data-line="\d+"><span class="task-box ">/.test(html) && html.includes('todo item'), html.slice(0, 200));
+check('task checked', /<li class="done" data-line="\d+"><span class="task-box done">✓/.test(html) && html.includes('done item'), html.slice(0, 240));
 check('inline math rendered', html.includes('math') && html.includes('mc'));
 check('block math frac', html.includes('frac'));
 check('block math sqrt', html.includes('sqrt'));
@@ -118,7 +120,7 @@ check('code span is not a tag', !tagged.includes('data-tag="code"'));
 const fmList = M.parse('---\ntitle: Plan\ntags:\n  - Work\n  - "idea"\n---\n# Body');
 check('frontmatter list tags become chips', fmList.includes('data-tag="work"') && fmList.includes('data-tag="idea"'), fmList);
 check('frontmatter other keys still shown', fmList.includes('<b>title</b> Plan'));
-check('frontmatter is not rendered as a heading', !fmList.includes('<h2') && fmList.includes('<h1>Body</h1>'), fmList);
+check('frontmatter is not rendered as a heading', !fmList.includes('<h2') && /<h1[^>]*>Body<\/h1>/.test(fmList), fmList);
 const fmFlow = M.parse('---\ntags: [a, "#B", 2024]\n...\ntext');
 check('flow-list tags and ... closer', fmFlow.includes('data-tag="a"') && fmFlow.includes('data-tag="b"') && !fmFlow.includes('data-tag="2024"'), fmFlow);
 check('no frontmatter without a closer', M.parse('---\ntags: a\ntext').includes('<hr'));
@@ -127,5 +129,35 @@ check('normalizeTag matches the backend', M.normalizeTag('#Project/Alpha/') === 
 // Empty input must not explode
 check('empty input', M.parse('') === '' || M.parse('').trim() === '');
 
-console.log(fails ? `\n${fails} failing check(s)` : '\nall checks passed');
-process.exit(fails ? 1 : 0);
+// QoL: headings carry anchor ids, so [[Note#Heading]] and (#heading) land on the
+// block they name, and repeated headings get distinct ids instead of colliding.
+const anchored = M.parse('# Same heading\n\n## Section One\n\n## Section One\n\n[[Other#Section One]] and [up](#section-one)');
+check('heading gets a slug id', anchored.includes('id="section-one"'), anchored.slice(0, 240));
+check('a repeated heading gets a distinct id', anchored.includes('id="section-one-2"'), anchored.slice(0, 240));
+check('[[Note#Heading]] carries the anchor', anchored.includes('data-note="Other" data-anchor="section-one"'), anchored);
+check('slug matches the outline rule', M.slug('Déjà Vu!') === 'déjà-vu' && M.slug('**Bold** title') === 'bold-title', M.slug('Déjà Vu!'));
+const taskHtml = M.parse('- [ ] a\n- [x] b');
+check('task lines carry their line number', taskHtml.includes('data-line="1"') && taskHtml.includes('data-line="2"'), taskHtml);
+
+// ---------- ```kanban and ```calendar embeds ----------
+// Dates far in the future keep the columns stable whatever day the suite runs.
+const boardHtml = M.parse('```kanban\n- [ ] ship the table 📅 2099-05-06\n- [x] write the parser\n\nplain line\n```');
+check('kanban embed renders a board', boardHtml.includes('embed-board') && boardHtml.includes('board-col'), boardHtml.slice(0, 160));
+check('kanban has all five columns', (boardHtml.match(/class="board-col/g) || []).length === 5, String((boardHtml.match(/class="board-col/g) || []).length));
+check('kanban cards keep their text', boardHtml.includes('ship the table') && boardHtml.includes('write the parser'));
+check('kanban shows the due date', boardHtml.includes('2099-05-06'));
+check('kanban marks a finished card', boardHtml.includes('board-card done'));
+check('kanban counts each column', /class="board-count">\d+</.test(boardHtml), boardHtml.slice(0, 200));
+check('an undated line is still a card', boardHtml.includes('plain line'));
+check('an empty kanban stays a code block', M.parse('```kanban\n').includes('<pre>'));
+
+const calHtml = M.parse('```calendar\n- [ ] thing 📅 2099-05-06\n- [x] other 📅 2099-11-20\n- [ ] no date\n```');
+check('calendar renders month grids', calHtml.includes('embed-cal') && calHtml.includes('cal-grid'), calHtml.slice(0, 160));
+check('calendar shows both months', calHtml.includes('data-month="2099-05"') && calHtml.includes('data-month="2099-11"'));
+check('calendar marks the days that have a task', calHtml.includes('cal-has') && calHtml.includes('thing') && calHtml.includes('other'));
+check('calendar drops undated tasks', !calHtml.includes('no date'));
+check('calendar marks finished tasks', calHtml.includes('cal-task done'));
+check('calendar fills a whole month of day cells', (calHtml.match(/class="cal-day( cal-\w+)?"/g) || []).length >= 42, String((calHtml.match(/class="cal-day/g) || []).length));
+check('calendar escapes task text', !M.parse('```calendar\n- [ ] <b>bold</b> 📅 2099-05-06\n```').includes('<b>'));
+
+

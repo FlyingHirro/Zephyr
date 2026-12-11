@@ -9,6 +9,7 @@ frontend be exercised in a browser without the native folder picker.
 Env: ZEPHYR_VAULT (vault returned by open_vault), ZEPHYR_PORT.
 Like lib.rs, every path argument must lie inside that vault.
 """
+import base64
 import json
 import math
 import os
@@ -22,7 +23,8 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 VAULT = Path(os.environ.get("ZEPHYR_VAULT", SRC.parent / "examples" / "vault"))
 PORT = int(os.environ.get("ZEPHYR_PORT", "8123"))
 
-IGNORED_DIRS = {"node_modules", ".git", ".obsidian", ".trash"}
+# .attachments holds pasted images: they belong to a note, not to the tree.
+IGNORED_DIRS = {"node_modules", ".git", ".obsidian", ".trash", ".attachments"}
 MAX_SEARCH_FILES = 60
 MAX_MATCHES_PER_FILE = 6
 HEADINGS_CAP = 64
@@ -32,8 +34,19 @@ MAX_CANVAS_BYTES = 512_000
 MAX_CANVAS_TEXT = 2000
 MAX_CANVAS_LABEL = 120
 CANVAS_SHAPES = {"rounded", "square", "diamond", "ellipse"}
+# Attachments, the database view and the graph layout, same ceilings as lib.rs.
+ATTACHMENT_DIR = ".attachments"
+MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024
+MAX_ASSET_BYTES = 4 * 1024 * 1024
+MAX_ATTACHMENT_NAME = 60
+MAX_META_FIELDS = 24
+META_FIELD_CHARS = 140
+MAX_GRAPH_NODES = 4000
+MAX_GRAPH_EDGES = 8000
+GRAPH_CELL = 200.0
+GRAPH_REPULSION_RANGE2 = GRAPH_CELL * GRAPH_CELL
 
-state = {"index": None, "dirty": False}
+state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": None}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
@@ -123,8 +136,61 @@ def extract_tasks(content: str, file: str, file_name: str) -> list[dict]:
         else:
             continue
         out.append({"file": file, "file_name": file_name, "line": i + 1,
-                    "text": tail.strip(), "done": done, "indent": indent})
+                    "text": tail.strip(), "done": done, "indent": indent,
+                    "due": extract_due(tail)})
     return out
+
+
+def extract_due(text: str):
+    """Mirror of lib.rs extract_due: the 📅 token, but only a real YYYY-MM-DD."""
+    chars = list(text)
+    try:
+        at = chars.index("\N{CALENDAR}")
+    except ValueError:
+        return None
+    i = at + 1
+    while i < len(chars) and chars[i].isspace():
+        i += 1
+    start = i
+    while i < len(chars) and not chars[i].isspace():
+        i += 1
+    return valid_date("".join(chars[start:i]))
+
+
+def valid_date(raw: str):
+    parts = raw.split("-")
+    if len(parts) == 3 and len(parts[0]) == 4 and len(parts[1]) == 2 and len(parts[2]) == 2 \
+            and all(p and all(c.isdigit() for c in p) for p in parts):
+        return raw
+    return None
+
+
+def has_checkbox(line: str) -> bool:
+    trimmed = line.lstrip()
+    return trimmed.startswith(("- [", "* [", "+ [")) and \
+        ("[ ]" in trimmed or "[x]" in trimmed or "[X]" in trimmed)
+
+
+def strip_due(line: str) -> str:
+    chars = list(line)
+    try:
+        at = chars.index("\N{CALENDAR}")
+    except ValueError:
+        return line.rstrip()
+    i = at + 1
+    while i < len(chars) and chars[i].isspace():
+        i += 1
+    while i < len(chars) and not chars[i].isspace():
+        i += 1
+    return "".join(chars[:at] + chars[i:]).rstrip()
+
+
+def set_task_due_line(line: str, due) -> bool:
+    """Mirror of lib.rs set_task_due_line: rewrite, add or clear the 📅 token."""
+    if not has_checkbox(line):
+        return False
+    base = strip_due(line)
+    return f"{base} \N{CALENDAR} {due}" if due is not None else base
 
 
 def _lines(text: str) -> list[str]:
@@ -407,6 +473,125 @@ def index_for(root: Path, force: bool) -> dict:
         return index
 
 
+def folder_of(root: Path, path: str) -> str:
+    """Vault-relative parent folder: "Projects", "" for the vault root."""
+    try:
+        rel = Path(path).relative_to(root)
+    except ValueError:
+        rel = Path(Path(path).name)
+    parent = str(rel.parent).replace("\\", "/")
+    return "" if parent == "." else parent
+
+
+def frontmatter_fields(frontmatter: str) -> list[dict]:
+    """Mirror of lib.rs frontmatter_fields: key/value pairs, list items folded in,
+    tags left out (the table shows tags as their own column)."""
+    entries: list[tuple[str, list[str]]] = []
+    for raw in _lines(frontmatter):
+        line = raw.rstrip()
+        if not line.strip():
+            continue
+        item = line.lstrip()
+        if entries and (item.startswith("-") or line[:1] in (" ", "\t")):
+            value = item.lstrip("-").strip()
+            if value:
+                entries[-1][1].append(value)
+            continue
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        if not key:
+            continue
+        entries.append((key, [value.strip()]))
+    out = []
+    for key, items in entries:
+        if key.lower() in ("tags", "tag"):
+            continue
+        out.append({"key": key, "value": ", ".join(v for v in items if v)[:META_FIELD_CHARS]})
+    return out[:MAX_META_FIELDS]
+
+
+def build_metadata(root: Path, index: dict) -> list[dict]:
+    """Mirror of lib.rs build_metadata: one row per note, frontmatter as columns.
+    lib.rs scans in chunks on threads; the rows are sorted by name either way, so
+    the harness keeps the simple loop."""
+    rows = []
+    for path in collect_md_files(root):
+        try:
+            content = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        frontmatter, _ = split_frontmatter(content)
+        rows.append({"path": str(path), "name": path.name,
+                     "folder": folder_of(root, str(path)),
+                     "words": len(content.split()), "mtime_ms": mtime_ms(path),
+                     "tags": extract_tags(content),
+                     "fields": frontmatter_fields(frontmatter) if frontmatter is not None else [],
+                     "open_tasks": 0, "done_tasks": 0})
+    rows.sort(key=lambda r: r["name"].lower())
+    counts: dict[str, tuple[int, int]] = {}
+    for task in index["tasks"]:
+        open_, done = counts.get(task["file"], (0, 0))
+        if task["done"]:
+            counts[task["file"]] = (open_, done + 1)
+        else:
+            counts[task["file"]] = (open_ + 1, done)
+    for row in rows:
+        open_, done = counts.get(row["path"], (0, 0))
+        row["open_tasks"] = open_
+        row["done_tasks"] = done
+    return rows
+
+
+def metadata_for(root: Path, force: bool) -> dict:
+    """Mirror of lib.rs metadata_for: rows are valid until the index is rescanned."""
+    index = index_for(root, force)
+    hit = state["meta"]
+    if not force and hit and hit["root"] == index["root"] \
+            and hit["_scan_started_ms"] == index["_scan_started_ms"]:
+        return hit
+    cache = {"root": index["root"], "_scan_started_ms": index["_scan_started_ms"],
+             "rows": build_metadata(root, index)}
+    state["meta"] = cache
+    return cache
+
+
+def cmd_get_folder_metadata(args):
+    root = Path(args["root"])
+    if not root.is_dir():
+        raise ValueError(f"Not a directory: {args['root']}")
+    cache = metadata_for(root, bool(args.get("force")))
+    want = str(args.get("folder") or "").strip().rstrip("/")
+    rows = cache["rows"]
+    if want:
+        rows = [r for r in rows if r["folder"] == want or r["folder"].startswith(f"{want}/")]
+    return {"root": cache["root"], "rows": rows}
+
+
+def cmd_set_task_due(args):
+    raw = args.get("due")
+    due = None
+    if raw is not None and str(raw).strip():
+        cleaned = str(raw).strip().lstrip("\N{CALENDAR}").strip()
+        date = valid_date(cleaned)
+        if date is None:
+            raise ValueError(f"Not a date: {raw}")
+        due = date
+    path = Path(args["path"])
+    lines = path.read_text(encoding="utf-8").splitlines()
+    index = max(args["line"] - 1, 0)
+    if index >= len(lines):
+        raise ValueError("Line not found")
+    updated = set_task_due_line(lines[index], due)
+    if updated is False:
+        raise ValueError("Not a task line")
+    lines[index] = updated
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    state["dirty"] = True
+    return None
+
+
 def resolve_note(index: dict, root: Path, ident: str):
     rel = trim_md(ident.replace("\\", "/")).lower()
     stem = trim_md(ident).lower()
@@ -579,6 +764,225 @@ def cmd_toggle_task(args):
     return None
 
 
+def mime_for(name, bytes_: bytes) -> str:
+    ext = Path(name).suffix.lower()[1:] if name else ""
+    known = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+             "gif": "image/gif", "webp": "image/webp", "svg": "image/svg+xml",
+             "pdf": "application/pdf", "bmp": "image/bmp"}
+    if ext in known:
+        return known[ext]
+    if bytes_[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if bytes_[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if bytes_[:4] == b"GIF8":
+        return "image/gif"
+    if bytes_[:4] == b"RIFF" and bytes_[8:12] == b"WEBP":
+        return "image/webp"
+    if bytes_[:2] == b"BM":
+        return "image/bmp"
+    if bytes_[:4] == b"%PDF":
+        return "application/pdf"
+    if bytes_[:4] == b"<svg" or bytes_[:5] == b"<?xml":
+        return "image/svg+xml"
+    return "application/octet-stream"
+
+
+def safe_attachment_name(raw: str, mime: str) -> str:
+    base = Path(raw).name
+    cleaned = "".join(c if c.isalnum() or c in ".-_" else "-" for c in base).strip("-_")
+    stem = cleaned if cleaned.strip(".") else "paste"
+    short = stem[:MAX_ATTACHMENT_NAME]
+    if "." in short:
+        return short
+    suffix = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif",
+              "image/webp": "webp", "image/svg+xml": "svg", "image/bmp": "bmp",
+              "application/pdf": "pdf"}.get(mime, "bin")
+    return f"{short}.{suffix}"
+
+
+def timestamp_stamp() -> str:
+    secs = int(time.time())
+    days, clock = divmod(secs, 86400)
+    # Howard Hinnant's civil-from-days, spelled the same way as lib.rs.
+    z = days + 719468
+    era = z // 146097
+    doe = z - era * 146097
+    yoe = (doe - doe // 1460 + doe // 36524 - doe // 146096) // 365
+    y = yoe + era * 400
+    doy = doe - (365 * yoe + yoe // 4 - yoe // 100 + yoe // 400)
+    mp = (5 * doy + 2) // 153
+    day = doy - (153 * mp + 2) // 5 + 1
+    month = mp + 3 if mp < 10 else mp - 9
+    year = y + 1 if month <= 2 else y
+    return f"{year:04}-{month:02}-{day:02}-{clock // 3600:02d}{(clock % 3600) // 60:02d}{clock % 60:02d}"
+
+
+def cmd_save_attachment(args):
+    note = Path(args["note"])
+    raw = str(args.get("data") or "")
+    try:
+        bytes_ = base64.b64decode(raw, validate=True)
+    except Exception as exc:
+        raise ValueError("Not base64") from exc
+    if not bytes_:
+        raise ValueError("Nothing to save")
+    if len(bytes_) > MAX_ATTACHMENT_BYTES:
+        raise ValueError(f"Attachment is {len(bytes_)} bytes (max {MAX_ATTACHMENT_BYTES})")
+    mime = mime_for(args.get("name"), bytes_)
+    stem = safe_attachment_name(str(args.get("name") or "paste"), mime)
+    stamp = timestamp_stamp()
+    directory = note.parent / ATTACHMENT_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{stamp}-{stem}"
+    attempt = 1
+    while target.exists():
+        if attempt > 100:
+            raise ValueError("Too many attachments already named like this")
+        target = directory / f"{stamp}-{stem}-{attempt}"
+        attempt += 1
+    target.write_bytes(bytes_)
+    return {"rel": f"{ATTACHMENT_DIR}/{target.name}", "mime": mime,
+            "bytes": len(bytes_), "path": str(target)}
+
+
+def cmd_read_asset(args):
+    path = Path(args["path"])
+    try:
+        bytes_ = path.read_bytes()
+    except OSError as exc:
+        raise ValueError(str(exc)) from exc
+    if len(bytes_) > MAX_ASSET_BYTES:
+        raise ValueError(f"Asset is {len(bytes_)} bytes (max {MAX_ASSET_BYTES})")
+    return {"data": base64.b64encode(bytes_).decode("ascii"),
+            "mime": mime_for(str(path), bytes_), "bytes": len(bytes_)}
+
+
+class GraphSim:
+    """Mirror of lib.rs GraphSim: positions, velocities, flat edges, cooling alpha.
+    lib.rs runs the passes on rayon; the numbers are the same either way, because a
+    node's force reads only positions and each node writes its own velocity."""
+
+    def __init__(self, ids: list[str], flat_edges: list[int]):
+        if len(ids) > MAX_GRAPH_NODES:
+            raise ValueError(f"Graph has {len(ids)} nodes (max {MAX_GRAPH_NODES})")
+        if len(flat_edges) > MAX_GRAPH_EDGES * 2:
+            raise ValueError("Graph has too many edges")
+        n = len(ids)
+        self.ids = ids
+        self.pos = []
+        for i in range(n):
+            f = float(i)
+            self.pos.append(f % 7.0 * 8.0 - 24.0 + math.cos(f) * 60.0)
+            self.pos.append(f % 5.0 * 9.0 - 22.0 + math.sin(f) * 60.0)
+        self.vel = [0.0] * (n * 2)
+        self.alpha = 1.0
+        self.anchor = (0.0, 0.0)
+        self.hold = None
+        pairs = zip(flat_edges[0::2], flat_edges[1::2])
+        self.edges = [(a, b) for a, b in pairs if a < n and b < n and a != b]
+
+
+def sim_step(sim: GraphSim) -> dict:
+    n = len(sim.ids)
+    if n == 0:
+        sim.alpha = 0.0
+        return {"positions": [], "alpha": 0.0}
+    alpha = max(sim.alpha, 0.02)
+    cells: dict[tuple[int, int], list[int]] = {}
+    for i in range(n):
+        key = (math.floor(sim.pos[2 * i] / GRAPH_CELL), math.floor(sim.pos[2 * i + 1] / GRAPH_CELL))
+        cells.setdefault(key, []).append(i)
+    for i in range(n):
+        x = sim.pos[2 * i]
+        y = sim.pos[2 * i + 1]
+        key = (math.floor(x / GRAPH_CELL), math.floor(y / GRAPH_CELL))
+        fx = fy = 0.0
+        for dx in range(-1, 2):
+            for dy in range(-1, 2):
+                group = cells.get((key[0] + dx, key[1] + dy))
+                if not group:
+                    continue
+                for j in group:
+                    if j == i:
+                        continue
+                    ddx = x - sim.pos[2 * j]
+                    ddy = y - sim.pos[2 * j + 1]
+                    d2 = ddx * ddx + ddy * ddy
+                    if d2 > GRAPH_REPULSION_RANGE2:
+                        continue
+                    if d2 < 1.0:
+                        d2 = 1.0
+                        ddx, ddy = 1.0, 0.5
+                    force = (2600.0 / d2) * alpha
+                    d = math.sqrt(d2)
+                    fx += (ddx / d) * force
+                    fy += (ddy / d) * force
+        sim.vel[2 * i] += fx
+        sim.vel[2 * i + 1] += fy
+    for a, b in sim.edges:
+        dx = sim.pos[2 * b] - sim.pos[2 * a]
+        dy = sim.pos[2 * b + 1] - sim.pos[2 * a + 1]
+        d = max(math.sqrt(dx * dx + dy * dy), 1.0)
+        force = ((d - 78.0) / d) * 0.12 * alpha
+        sim.vel[2 * a] += dx * force
+        sim.vel[2 * a + 1] += dy * force
+        sim.vel[2 * b] -= dx * force
+        sim.vel[2 * b + 1] -= dy * force
+    ax, ay = sim.anchor
+    for i in range(n):
+        sim.vel[2 * i] += (ax - sim.pos[2 * i]) * 0.0016 * alpha
+        sim.vel[2 * i + 1] += (ay - sim.pos[2 * i + 1]) * 0.0016 * alpha
+        sim.pos[2 * i] += max(-14.0, min(14.0, sim.vel[2 * i]))
+        sim.pos[2 * i + 1] += max(-14.0, min(14.0, sim.vel[2 * i + 1]))
+        sim.vel[2 * i] *= 0.55
+        sim.vel[2 * i + 1] *= 0.55
+    if sim.hold is not None:
+        i, x, y = sim.hold
+        if i < n:
+            sim.pos[2 * i] = x
+            sim.pos[2 * i + 1] = y
+            sim.vel[2 * i] = 0.0
+            sim.vel[2 * i + 1] = 0.0
+    sim.alpha = max(sim.alpha * 0.94, 0.12) if sim.hold is not None else sim.alpha * 0.94
+    return {"positions": list(sim.pos), "alpha": sim.alpha}
+
+
+def cmd_graph_seed(args):
+    sim = GraphSim(list(args.get("nodes") or []), [int(e) for e in (args.get("edges") or [])])
+    positions = args.get("positions")
+    if positions and len(positions) == len(sim.pos):
+        sim.pos = [float(p) for p in positions]
+    tick = sim_step(sim)
+    state["graph"] = sim
+    return tick
+
+
+def cmd_graph_tick(args):
+    sim = state["graph"]
+    if sim is None:
+        raise ValueError("No graph is running")
+    hold = args.get("hold")
+    sim.hold = (int(hold[0]), float(hold[1]), float(hold[2])) if hold else None
+    return sim_step(sim)
+
+
+def cmd_graph_stop(args):
+    state["graph"] = None
+    return None
+
+
+def cmd_watch_vault(args):
+    """lib.rs starts a notify watcher and emits vault-changed. Python has no watcher
+    here, so the frontend's slow poll stays the fallback; the root is remembered so
+    a re-open of the same vault is still a no-op."""
+    root = Path(args["root"])
+    if state["watched"] == str(root):
+        return None
+    state["watched"] = str(root)
+    return None
+
+
 def inside_vault(raw: str) -> None:
     """Mirror of lib.rs inside_vault: absolute, no '..', and the deepest part
     that exists resolves (symlinks included) to somewhere under the vault."""
@@ -601,7 +1005,8 @@ def inside_vault(raw: str) -> None:
 
 def scoped(fn):
     def run(args):
-        for key in ("path", "dir", "root"):
+        # lib.rs runs vault_path on every path-like argument, attachments included.
+        for key in ("path", "dir", "root", "note"):
             if key in args:
                 inside_vault(args[key])
         return fn(args)
@@ -622,6 +1027,14 @@ COMMANDS = {
     "read_canvas": cmd_read_canvas,
     "write_canvas": cmd_write_canvas,
     "list_canvas": cmd_list_canvas,
+    "get_folder_metadata": cmd_get_folder_metadata,
+    "set_task_due": cmd_set_task_due,
+    "save_attachment": cmd_save_attachment,
+    "read_asset": cmd_read_asset,
+    "graph_seed": cmd_graph_seed,
+    "graph_tick": cmd_graph_tick,
+    "graph_stop": cmd_graph_stop,
+    "watch_vault": cmd_watch_vault,
 }
 COMMANDS = {name: scoped(fn) for name, fn in COMMANDS.items()}
 COMMANDS["open_vault"] = lambda args: str(VAULT)

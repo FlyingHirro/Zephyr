@@ -11,19 +11,38 @@ A lightweight, fast, no-bloat Markdown note-taking app. The antithesis of Electr
 - **Backlinks**: The Links panel shows what references the current note.
 - **Tags**: `#tags` in the text and `tags:` in YAML frontmatter (`tags: a, b`, `tags: [a, b]` or a `- item` list; `tag:` works too). The **Tags** panel lists every tag with its note count and filters notes by tag; clicking a `#tag` in the preview opens it there. Nested tags (`#project/alpha`) are included when you pick their parent (`#project`). Tags are case-insensitive, and all-digit ones like `#123` are left alone.
 - **Frontmatter**: shown as a compact properties row at the top of the preview, with tags as clickable chips.
+- **Database view**: `Ctrl+Shift+V` turns the middle panel into a spreadsheet of the current folder — one row per note, with columns for words, tasks, modified time, tags and every frontmatter key. Click a header to sort (numbers sort as numbers, empty last), type to filter across names, folders, tags and columns, or switch to a gallery of cards. Rust parses the YAML frontmatter once per vault and caches it, so the whole view is one command, no Dataview.
+- **Table-cell editor**: `Ctrl+Shift+A`, or clicking a table cell in the editor, drops a single text input over that cell; `Enter` or moving out (`blur`) writes the new value back into the raw markdown line, padding the cell so the table keeps its shape. `Esc` drops the change.
 - **Folders**: The tree walks subfolders. `[[Projects/Alpha]]` resolves by vault-relative path (falling back to a bare name match), and clicking an unresolved link creates the note — creating the folder too if it is missing.
 - **Search**: Case-insensitive search across the vault, scanned on parallel threads, scored by match count with a bonus for name hits, plus line snippets.
 - **Quick switcher**: `Ctrl+K` fuzzy subsequence match on note names, matched letters highlighted, keyboard-navigable.
-- **Graph view**: `Ctrl+G` turns the whole middle panel into a force-directed canvas of note links (up to 380 nodes, busiest kept). Drag empty space to pan, wheel or `+`/`-` to zoom (zoom stays anchored under the cursor), double-click or `0` to frame the whole graph, drag a node to park it where you want, click a node to open its note.
-- **Canvas**: `.canvas` files — click the name chip in the top-left corner to rename the canvas, drag nodes, pan and zoom (wheel), double-click empty space to add a node, double-click a node to edit its text, drag a selected node's corner to resize it, Shift+drag from one node to another to link them, click an edge to select it, `Delete` removes the selected node or edge, and a `link` node opens its note. The JSON shape matches Obsidian's `.canvas`, so their files load unchanged; capped at 300 nodes / 600 edges / 500 KB. Canvas files are documents, not notes: they are listed in the tree but not indexed or searched.
+- **Graph view**: `Ctrl+G` turns the whole middle panel into a force-directed canvas of note links. The physics runs in Rust — a spatial hash bins nodes into 200 px cells so repulsion only reads its neighbours, and rayon spreads the force math across cores — so a graph of thousands of nodes costs one tick per frame instead of an O(n²) loop. The backend accepts up to 4000 nodes; above that the busiest are kept. The canvas draws and nothing else; each frame takes the flat coordinate array from `graph_tick`, and a dragged node is pinned by index. If the backend is unreachable, the canvas falls back to its own simulation. Drag empty space to pan, wheel or `+`/`-` to zoom (zoom stays anchored under the cursor), double-click or `0` to frame the whole graph, drag a node to park it where you want, click a node to open its note. Nodes are labelled (toggle with `l`), hovering one shows a small card with its words and degree, `u` hides unresolved ghosts and `t` filters the graph to one tag. Nodes are coloured by folder — every note in a folder wears the same colour, and a legend beside the graph names them (`c` toggles this; Settings lets you pick a colour per folder).
+- **Canvas**: `.canvas` files — click the name chip in the top-left corner to rename the canvas, drag nodes, pan and zoom (wheel), double-click empty space to add a node, double-click a node to edit its text, drag a selected node's corner to resize it, Shift+drag from one node to another to link them, click an edge to select it, `Delete` removes the selected node or edge, and a `link` node opens its note. Arrow keys nudge the selected node (`Shift` nudges one pixel), a snap toggle lands nodes, resizes and nudges on a 40 px grid, six colours can be painted on the selected node or edge, `Ctrl+Shift+D` duplicates the selection, and the toolbar turns a text node into a note link and back. The JSON shape matches Obsidian's `.canvas`, so their files load unchanged; capped at 300 nodes / 600 edges / 500 KB. Canvas files are documents, not notes: they are listed in the tree but not indexed or searched.
 - **Tasks**: `- [ ]` checkboxes from every note in one global Tasks panel; clicking a task writes the checkbox back to its file.
+- **Kanban hub**: `Ctrl+Shift+G` collects every task in the vault into five columns — Overdue, Today, Upcoming, Backlog, Done — sorted by the `📅 YYYY-MM-DD` token on the task line. Drag a card between columns and the date is rewritten on disk (`set_task_due`): Overdue gets yesterday, Today gets today, Upcoming gets three days out, Backlog takes the date off, Done ticks the box. A background watcher (`notify`) notices changes made outside the app and refreshes the board.
 - **Markdown**: Full rendering with zero dependencies — headings, lists, tables, blockquotes, fenced code with highlighting.
+- **Embeds**: a ` ```kanban ` block draws a board of the task lines inside it and a ` ```calendar ` block draws month grids for their `📅` dates — same parser engine as Mermaid, no extra library. An empty block stays a plain code block.
+- **Pasted images**: paste a file into the editor and it is saved beside the note in `.attachments/` with a timestamped name, and `![](…)` lands at the cursor. Images in the preview are read through the backend (max 6 MB in, 4 MB shown), so pasted and vault-relative paths both render.
 - **Callouts**: `> [!note]`, `[!info]`, `[!tip]`, `[!warning]`, `[!danger]`, `[!bug]`, `[!quote]`, Obsidian-style.
 - **Mermaid**: A flowchart subset (`graph`/`flowchart` with `TD`/`TB`/`LR`/`RL`/`BT`, node shapes, edge labels, dashed/thick edges) rendered to inline SVG.
 - **LaTeX**: A lightweight subset — `$…$` inline, and display math as `$$…$$` or a `$$` fence on its own lines, centred as its own block — Greek letters, `\frac`, `\sqrt`, sub/superscripts, operators, relations (`\le`, `\ge`, `\ne`, `\approx`). No KaTeX.
 - **Templates**: Daily note, Meeting, Task list, Reading notes, Diagram note, Formula note, Blank note — `Ctrl+T`.
-- **Auto-save**: Edits are saved automatically after a short delay (`Ctrl+S` forces it).
-- **Editor niceties**: `Tab` indents, `Enter` continues a list or task line, rename/delete in the header, live word/char/reading-time stats, and split view (`Ctrl+E`) keeps the editor and preview scrolling together.
+- **Auto-save**: Edits are saved automatically after a short delay (`Ctrl+S` forces it); `Ctrl+Shift+M` switches to manual-only.
+- **Editor niceties**: `Tab` indents and `Shift+Tab` outdents every touched line, `Enter` continues a list or task line, rename/delete in the header, live word/char/reading-time stats, and split view (`Ctrl+E`) keeps the editor and preview scrolling together.
+- **Formatting**: `Ctrl+Shift+B`/`I`/`C` wrap the selection in bold/italic/code (again to take it off), `Ctrl+Shift+Q`/`L` make the line a quote or a list item, `Ctrl+Shift+H` cycles its heading level, `Ctrl+Shift+D` duplicates the line, `Ctrl+Shift+J` inserts today's date, `Ctrl+Enter` ticks or unticks the task on the caret line.
+- **Find & replace** in the open note: `Ctrl+Shift+F` (or the magnifier in the pane toolbar) — `Enter` steps to the next hit, `Shift+Enter` back, replace one or all, a case toggle and a live count.
+- **Link and tag completion**: typing `[[` or `#` in the editor opens a small card of fuzzy matches; `Enter`/`Tab` accepts, `Esc` dismisses.
+- **Outline tab** (`Alt+4`, `Ctrl+Shift+O`): the note's headings, every unresolved link (sorted by how often it is asked for) and every orphan note; clicking a heading jumps to it.
+- **Heading anchors**: headings render with ids, so `[[Note#Heading]]` and `(#heading)` land on the block they name; repeated headings get `-2`, `-3` instead of colliding.
+- **Command palette**: `Ctrl+Shift+K` lists every command, fuzzy-filtered and keyboard-navigable — the same things `Ctrl+Shift+<letter>` already do.
+- **Recents, pins, session**: the last 12 notes per vault sit at the top of the switcher, `Ctrl+Shift+P` pins the current note (marked in the tree), and reopening the app restores the note, view and tab you left on.
+- **Settings** (`Ctrl+Shift+S`, or the gear): theme, zen, editor text size, autosave delay, link and tag suggestions, what the tasks panel shows, graph labels / unresolved ghosts / folder colours, canvas grid snap, and a colour per folder. Everything lands immediately — no Apply button. The one-off toggles that used to sit in the pane toolbars moved here; the toolbars keep only what you reach for while working.
+- **Changed on disk**: the status bar notices when the file moves outside the app and offers the reload instead of overwriting it.
+- **Themes and zen**: `Ctrl+Shift+T` walks dark → void → light (`void` is near-black ink for reading in a dark room; the graph and canvas repaint to match), `Ctrl+Shift+Z` hides the chrome for writing (`Esc` brings it back), and `Ctrl+Shift+E`/`W` step the editor font up and down. Settings has the same choice as a picker.
+- **Roomy layout**: spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`), so list rows, tabs, panels, dialogs and the status bar have real padding rather than text flush against a border. The four right-panel tabs are plain labels in pills (their icons were dropped: a glyph plus a gap ate the room the words needed), settings hints sit under their label, folder heads get a divider line, the header icons sit in four clusters split by hairlines instead of one long fence, and the status bar counts group together so a narrow window wraps them instead of squeezing them into one line.
+- **Bars you can size**: the sidebar and the right panel each have a draggable hairline — drag it, hold `Shift` for finer steps, focus it and use arrow keys (`Shift` = one pixel), or double-click to hand the default back. Sizes are remembered (180–480 px sidebar, 200–520 px panel) and Settings has a row for each; a narrow window clamps them so nothing falls off the screen. A squeezed sidebar drops the button labels and then the name, so the logo never ends up underneath the **Vault** buttons.
+- **Tree niceties**: sort by name, modified time or word count; collapse everything in one click; pinned notes carry a marker.
+- **Task filters**: the Tasks panel can show open only, done only or just the open note, and each row's line number jumps to that line.
 
 ## Keyboard shortcuts
 
@@ -40,14 +59,36 @@ A lightweight, fast, no-bloat Markdown note-taking app. The antithesis of Electr
 | `Ctrl+R` | Rename the open note or canvas (or double-click its title) |
 | `Ctrl+G` | Graph view in the middle panel (`Esc` back) |
 | `Ctrl+D` | New canvas |
-| `Esc` | Close switcher/templates, or return to the editor |
+| `Esc` | Close switcher/templates/find bar, leave zen or the graph, or return to the editor |
+| `Ctrl+Shift+K` | Command palette |
+| `Ctrl+Shift+S` | Settings (`Esc`, `close` or a click on the backdrop shuts it) |
+| `Ctrl+Shift+F` | Find & replace in the open note (`Enter` next hit, `Shift+Enter` previous) |
+| `Ctrl+Shift+O` | Outline tab |
+| `Ctrl+Shift+V` | Database view of the current folder (table or gallery) |
+| `Ctrl+Shift+G` | Kanban hub of every task in the vault |
+| `Ctrl+Shift+A` | Edit the markdown table cell under the cursor |
+| `Alt+1`–`Alt+4` | Links / Tasks / Tags / Outline tab |
+| `Ctrl+Shift+B` `I` `C` | Bold / italic / code around the selection |
+| `Ctrl+Shift+Q` `L` `H` | Quote, list or cycle the heading of the current line |
+| `Ctrl+Shift+D` | Duplicate the line, or the selected canvas node |
+| `Ctrl+Shift+J` | Insert today's date at the caret |
+| `Ctrl+Enter` | Tick or untick the task on the caret line |
+| `Ctrl+Shift+P` | Pin / unpin the current note |
+| `Ctrl+Shift+M` | Autosave on or off |
+| `Ctrl+Shift+T` | Theme: dark → void → light |
+| `Ctrl+Shift+Z` | Zen mode (`Esc` back) |
+| Drag a hairline, or arrows on it | Resize the sidebar / side panel (`Shift` = finer, double-click = default) |
+| `Ctrl+Shift+E` `W` | Editor font up / down |
+| `[[` or `#` in the editor | Complete a wiki-link or a tag |
+| `l` `u` `t` while the graph is up | Labels / unresolved links / tag filter |
+| Arrows in the canvas | Nudge the selected node (`Shift` = one pixel) |
 
-The right panel has three tabs: **Links** (outgoing + backlinks), **Tasks** and **Tags**. The graph is not a tab — it takes over the middle panel.
+The right panel has four tabs: **Links** (outgoing + backlinks), **Tasks**, **Tags** and **Outline** (headings, unresolved links, orphan notes). The graph is not a tab — it takes over the middle panel.
 
 ## Tech stack
 
-- **Backend**: Rust (Tauri 2) — file I/O, vault scan, search, link resolution, task toggling.
-- **Frontend**: Vanilla HTML/CSS/JS. No frameworks, no bundler, no build step — `src/` is plain source.
+- **Backend**: Rust (Tauri 2) — file I/O, vault scan, search, link resolution, task toggling, frontmatter parsing (hand-rolled for the shapes Zephyr accepts — no YAML crate), due-date rewriting, attachment storage, a `notify` vault watcher, and the graph force simulation (`rayon` + spatial hash). Two light crates, `notify` and `rayon`, and nothing else.
+- **Frontend**: Vanilla HTML/CSS/JS. No frameworks, no bundler, no build step — `src/` is plain source. The interface helpers that need no DOM (fuzzy match, find/replace, outline, editor edits, filters, prefs) live in `src/qol.js` as `window.ZephyrQol`, so Node can unit-test them.
 - **Zero runtime dependencies** in the frontend; Mermaid and LaTeX are home-grown subsets.
 - **No Electron.** Node appears only in `tests/*.mjs`, dev-side probes of `src/markdown.js`; nothing from Node ships in the app.
 
@@ -92,7 +133,7 @@ Zephyr.bat       # Windows
 To start Zephyr without a terminal window:
 
 - **Windows**: double-click `Zephyr.vbs`. It starts the app that is already built (run `Zephyr.bat` once after changing the code); if it was never built, it opens `Zephyr.bat` so build errors stay visible. Microsoft is phasing out VBScript, so on a future Windows where `.vbs` no longer runs, double-click `src-tauri\target\release\zephyr.exe` or pin it to Start; the release build never opens a console.
-- **Linux**: `./Zephyr.sh --install-desktop` builds and then adds Zephyr to your app menu (a `.desktop` entry in `~/.local/share/applications` that points at this checkout's build). `./Zephyr.sh --uninstall-desktop` removes it.
+- **Linux**: `./Zephyr.sh --install` builds and then installs Zephyr as an app: a `.desktop` entry in `~/.local/share/applications` (so it shows up in your app menu/launcher with no terminal window) plus `zephyr` and `zephyr-cli` symlinks in `~/.local/bin`, so you can start it from any shell. `./Zephyr.sh --install-desktop` installs only the menu entry, and `./Zephyr.sh --uninstall` removes both — it leaves a PATH link alone if it points at some other build. Everything points at this checkout's build, so rerun `./Zephyr.sh --install` after changing the code.
 
 ### Command line (`zephyr-cli`)
 
@@ -113,7 +154,7 @@ Set `ZEPHYR_VAULT` instead of passing `--vault` every time. A note is a name (`A
 
 ### Frontend harness (dev-only)
 
-`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of `src-tauri/src/lib.rs` (same ordering, scoring, link resolution, task toggling and cache-freshness rules). It exercises the real frontend in a browser without the native folder picker.
+`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of `src-tauri/src/lib.rs` (same ordering, scoring, link resolution, task toggling, cache-freshness, frontmatter rows, due dates, attachments, asset reads, graph physics and watcher rules). It exercises the real frontend in a browser without the native folder picker.
 
 ```bash
 python dev/ipc-harness/server.py     # http://127.0.0.1:8123/index.html
@@ -128,12 +169,15 @@ The harness is never part of the app build. **Every new or renamed Rust command 
 ### Dev tests
 
 ```bash
-node tests/markdown.test.mjs                # 61 checks: links, tasks, math, tables, mermaid, escaping, link safety, tags, frontmatter
-node tests/graph.test.mjs                   # 23 checks: camera pan, zoom-to-cursor, fit, node drag, click-to-open, node cap
-node tests/canvas.test.mjs                  # 14 checks: corner resize, Shift+drag linking, edge select/delete
+node tests/qol.test.mjs                     # 233 checks: slugs, fuzzy match, find/replace, editor edits, link completion, filters, prefs, panel widths, markup coupling, the spacing scale, every class being styled, table cells, frontmatter columns and sorting, kanban columns and 📅 dates
+node tests/markdown.test.mjs                # 81 checks: links, tasks, math, tables, mermaid, escaping, link safety, tags, frontmatter, heading anchors, kanban and calendar embeds
+node tests/graph.test.mjs                   # 57 checks: camera pan, zoom-to-cursor, fit, node drag, click-to-open, labels, hover, theme, the Rust backend contract (seed, held node, settling) and the local fallback
+node tests/canvas.test.mjs                  # 34 checks: corner resize, Shift+drag linking, edge select/delete, nudge, snap, colour, duplicate, link
 node tests/probe.mjs                        # prints parser output for tasks + mermaid, for eyeballing
-python -m unittest tests.test_harness_ipc   # 21 tests against the harness mirror of lib.rs
+python -m unittest tests.test_harness_ipc   # 35 tests against the harness mirror of lib.rs
 python -m unittest discover -s tests        # all Python tests
+python dev/layout-check.py                  # 25 checks in real Chromium (needs playwright): the note filling its pane, zen stripping the chrome, the brand vs the vault buttons, hairline positions, dragging and clamping the bars, split view
+python -m unittest tests.test_layout_check  # the same Chromium checks, as a test that fails if any of them regress
 ```
 
 The Node files are probes, not part of the app. `node tests/markdown.test.mjs` passes on Node v26.13.1.
@@ -141,7 +185,7 @@ The Node files are probes, not part of the app. `node tests/markdown.test.mjs` p
 The Rust side has its own unit tests:
 
 ```bash
-cargo test --lib    # 27 tests: link resolution, tags, task toggling, cache freshness, vault scope, canvas validation, CLI, index/search throughput
+cargo test --lib    # 38 tests: link resolution, tags, task toggling, cache freshness, vault scope, canvas validation, CLI, frontmatter fields, 📅 due dates, attachments and asset limits, graph physics past the old cap, index/search throughput
 ```
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, the system `cc` on Linux/macOS. On a machine without the right toolchain it compiles and then stops at the link stage; `cargo check --all-targets` type-checks everything without linking.
@@ -153,7 +197,7 @@ cargo test --lib    # 27 tests: link resolution, tags, task toggling, cache fres
 3. Click a `.md` file or a `.canvas`, or `Ctrl+K` to jump to a note; `Ctrl+D` draws a new canvas
 4. Write, search, link, tick tasks — done.
 
-Folders named `.git`, `node_modules`, `.obsidian` and `.trash` are skipped by the vault scan.
+Folders named `.git`, `node_modules`, `.obsidian`, `.trash` and `.attachments` are skipped by the vault scan; pasted images live in `.attachments/` beside the note that references them.
 
 ## Performance
 
@@ -165,4 +209,4 @@ Measured on one dev box (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.5
 
 ## Not built yet
 
-Nothing from the earlier list is left. Ideas live in `VERNA.md`; Zephyr stays built-in only, with no plugin system.
+The blueprint backlog in `ZEPHYR_UPD.md` is built: database view, kanban hub with drag-to-reschedule, visual table-cell editor, pasted attachments, graph physics in Rust, and ` ```kanban `/` ```calendar ` embeds. Ideas live in `VERNA.md`; Zephyr stays built-in only, with no plugin system.

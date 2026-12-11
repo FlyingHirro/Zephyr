@@ -40,6 +40,20 @@
     }
     const tagChip = (tag, label) => `<span class="tag" data-tag="${esc(tag)}">#${esc(label || tag)}</span>`;
 
+    // Heading anchors. ZephyrQol.slug is the same rule the outline panel uses, so
+    // [[Note#Some Heading]] lands on the block whose id this produced. Repeated
+    // headings get slug-2, slug-3 … through the `used` map parseMarkdown carries.
+    const slug = (text) => window.ZephyrQol
+        ? window.ZephyrQol.slug(text)
+        : String(text).toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/[\s-]+/g, '-').replace(/^-+|-+$/g, '');
+    function anchorId(text, used) {
+        if (!used) return slug(text);
+        const base = slug(text);
+        const seen = used.get(base) || 0;
+        used.set(base, seen + 1);
+        return seen === 0 ? base : base + '-' + (seen + 1);
+    }
+
     // Leading YAML frontmatter: `---` on the first line, closed by `---` or
     // `...`. Returns the line after it and its top-level keys, with `- item`
     // and indented lines folded into the key above them. Not a YAML parser.
@@ -390,6 +404,83 @@
 
     // ---------- Inline ----------
 
+    // ```kanban and ```calendar: tasks written inside the fence, one per line,
+    // each maybe carrying its own 📅 date. Same five columns the hub uses, and
+    // calendar view drops the undated pile so the dates are what you read.
+    function kanban(code, lang) {
+        const Q = window.ZephyrQol;
+        if (!Q || !Q.kanbanColumns) return `<pre><code>${highlight(code)}</code></pre>`;
+        const tasks = String(code).split('\n')
+            .map((line) => {
+                const lead = line.match(/^\s*(?:[-*]\s+)?(?:\[([ xX])\]\s*)?/);
+                const text = line.slice(lead ? lead[0].length : 0).trim();
+                return { text, done: lead ? /[xX]/.test(lead[1] || '') : false };
+            })
+            .filter((t) => t.text)
+            .map((t) => ({ file: '', line: 0, text: t.text, done: t.done, due: Q.dueDate(t.text) }));
+        if (!tasks.length) return `<pre><code>${highlight(code)}</code></pre>`;
+        const today = new Date().toISOString().slice(0, 10);
+        if (lang === 'calendar') return calendar(tasks, today, code);
+        const cols = Q.kanbanColumns(tasks, today);
+        const grid = [`<div class="embed-board" data-lang="${lang}">`];
+        for (const col of Q.KANBAN_COLUMNS) {
+            const items = cols[col.id];
+            grid.push(`<div class="board-col tone-${col.tone}" data-col="${col.id}">`);
+            grid.push(`<div class="board-head"><span>${col.label}</span>`
+                + `<span class="board-count">${items.length}</span></div>`);
+            if (!items.length) grid.push('<div class="empty-note">Nothing here</div>');
+            for (const t of items) {
+                grid.push(`<div class="board-card${t.done ? ' done' : ''}">${esc(t.text)}`
+                    + (t.due ? `<span class="board-due">\u{1F4C5} ${t.due}</span>` : '')
+                    + '</div>');
+            }
+            grid.push('</div>');
+        }
+        grid.push('</div>');
+        return grid.join('');
+    }
+
+    // ```calendar is a month grid, not a board: one cell per day, and the days that
+    // have a task due say which. Undated tasks stay out — the dates are the point.
+    function calendar(tasks, today, code) {
+        const months = new Map();
+        for (const t of tasks) {
+            if (!t.due) continue;
+            const key = t.due.slice(0, 7);
+            if (!months.has(key)) months.set(key, new Map());
+            const days = months.get(key);
+            const day = Number(t.due.slice(8, 10));
+            if (!days.has(day)) days.set(day, []);
+            days.get(day).push(t);
+        }
+        if (!months.size) return `<pre><code>${highlight(code)}</code></pre>`;
+        const WEEK = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+        const parts = ['<div class="embed-cal">'];
+        for (const [key, days] of [...months.entries()].sort()) {
+            const y = Number(key.slice(0, 4)), m = Number(key.slice(5, 7));
+            const first = new Date(y, m - 1, 1);
+            const lastDay = new Date(y, m, 0).getDate();
+            const label = first.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+            const cells = [`<div class="cal-month" data-month="${key}">`,
+                `<div class="cal-head">${esc(label)}</div>`, '<div class="cal-grid">'];
+            for (const w of WEEK) cells.push(`<div class="cal-day cal-week">${w}</div>`);
+            for (let i = 0; i < first.getDay(); i++) cells.push('<div class="cal-day cal-blank"></div>');
+            for (let d = 1; d <= lastDay; d++) {
+                const hits = days.get(d) || [];
+                const iso = `${key}-${String(d).padStart(2, '0')}`;
+                const cls = 'cal-day' + (hits.length ? ' cal-has' : '') + (iso === today ? ' cal-today' : '');
+                const note = hits.slice(0, 3)
+                    .map((t) => `<span class="cal-task${t.done ? ' done' : ''}">${esc(t.text)}</span>`).join('');
+                const more = hits.length > 3 ? `<span class="cal-more">+${hits.length - 3}</span>` : '';
+                cells.push(`<div class="${cls}"><span class="cal-num">${d}</span>${note}${more}</div>`);
+            }
+            cells.push('</div>', '</div>');
+            parts.push(cells.join(''));
+        }
+        parts.push('</div>');
+        return parts.join('');
+    }
+
     function parseInline(text) {
         const stash = [];
         const hold = (html) => { stash.push(html); return `\u0000${stash.length - 1}\u0000`; };
@@ -420,8 +511,15 @@
         });
         // s is already escaped here, so the label must not be escaped again
         // (that turned [[A & B]] into the visible text "A &amp; B").
-        s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) =>
-            `<a class="wikilink" data-note="${name.trim()}">${alias || name}</a>`);
+        // [[Note]], [[Note#Heading]] and [[Note|alias]] all work; the anchor becomes
+        // the heading id so the preview can scroll to it after opening the note.
+        s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) => {
+            const raw = name.trim();
+            const hash = raw.indexOf('#');
+            const target = hash < 0 ? raw : raw.slice(0, hash);
+            const id = hash < 0 ? '' : slug(raw.slice(hash + 1));
+            return `<a class="wikilink" data-note="${target}"${id ? ` data-anchor="${id}"` : ''}>${alias || raw}</a>`;
+        });
         s = s.replace(/(^|[\s(])#([\p{L}\p{N}_\/-]+)/gu, (whole, pre, raw) => {
             const tag = normalizeTag(raw);
             return tag ? `${pre}<span class="tag" data-tag="${tag}">#${raw}</span>` : whole;
@@ -435,7 +533,12 @@
 
     const CALLOUT_TYPES = { note: '', info: '', tip: 'tip', warning: 'warning', danger: 'danger', bug: 'danger', quote: '' };
 
-    function parseMarkdown(md) {
+    // `used` dedupes heading ids across nested blocks (callouts, blockquotes);
+    // `offset` is how many lines were already consumed, so a task inside a
+    // callout still reports the line the file actually has.
+    function parseMarkdown(md, used, offset) {
+        used = used || new Map();
+        offset = offset || 0;
         const lines = md.split('\n');
         let html = '';
         let i = 0;
@@ -485,6 +588,7 @@
                 i++;
                 const code = body.join('\n');
                 if (lang === 'mermaid') html += mermaid(code);
+                else if (lang === 'kanban' || lang === 'calendar') html += kanban(code, lang);
                 else html += `<pre><code${lang ? ` class="lang-${lang}"` : ''}>${highlight(code)}</code></pre>`;
                 continue;
             }
@@ -507,12 +611,13 @@
                 const type = CALLOUT_TYPES[callout[1].toLowerCase()] ?? '';
                 const title = callout[2].trim() || callout[1].toUpperCase();
                 const body = [];
+                const bodyStart = i + 1;
                 i++;
                 while (i < lines.length && /^>\s?/.test(lines[i]) && !/^>\s*\[!\w+\]/.test(lines[i])) {
                     body.push(lines[i].replace(/^>\s?/, ''));
                     i++;
                 }
-                html += `<div class="callout ${type}"><div class="callout-title">${esc(title)}</div>${parseMarkdown(body.join('\n'))}</div>`;
+                html += `<div class="callout ${type}"><div class="callout-title">${esc(title)}</div>${parseMarkdown(body.join('\n'), used, offset + bodyStart)}</div>`;
                 continue;
             }
 
@@ -520,11 +625,12 @@
             if (/^>\s?/.test(line)) {
                 closeList(); closeTable();
                 const body = [];
+                const bodyStart = i;
                 while (i < lines.length && /^>\s?/.test(lines[i]) && !/^>\s*\[!\w+\]/.test(lines[i])) {
                     body.push(lines[i].replace(/^>\s?/, ''));
                     i++;
                 }
-                html += `<blockquote>${parseMarkdown(body.join('\n'))}</blockquote>`;
+                html += `<blockquote>${parseMarkdown(body.join('\n'), used, offset + bodyStart)}</blockquote>`;
                 continue;
             }
 
@@ -543,7 +649,7 @@
             const h = line.match(/^(#{1,6})\s+(.+)$/);
             if (h) {
                 closeList();
-                html += `<h${h[1].length}>${parseInline(h[2].trim())}</h${h[1].length}>`;
+                html += `<h${h[1].length} id="${anchorId(h[2].trim(), used)}">${parseInline(h[2].trim())}</h${h[1].length}>`;
                 i++;
                 continue;
             }
@@ -561,7 +667,9 @@
             if (task) {
                 if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
                 const done = task[1].toLowerCase() === 'x';
-                html += `<li class="${done ? 'done' : ''}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${parseInline(task[2])}</li>`;
+                // data-line lets the preview tick this box by calling the same
+                // toggle_task the task panel uses, at the real file line.
+                html += `<li class="${done ? 'done' : ''}" data-line="${offset + i + 1}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${parseInline(task[2])}</li>`;
                 i++;
                 continue;
             }
@@ -604,5 +712,5 @@
         return html;
     }
 
-    window.ZephyrMarkdown = { parse: parseMarkdown, latex, mermaid, highlight, normalizeTag };
+    window.ZephyrMarkdown = { parse: parseMarkdown, latex, mermaid, highlight, normalizeTag, slug };
 })();

@@ -26,25 +26,233 @@
     const canvasName = $('canvas-name');
     const canvasNameBtn = $('canvas-name-btn');
     const canvasNameInput = $('canvas-name-input');
+    const tableView = $('table-view');
+    const boardView = $('board-view');
+    const cellEdit = $('cell-edit');
 
     const state = {
         root: null,
         file: null,
         content: '',
-        view: 'edit',      // edit | preview | split | graph
+        view: 'edit',      // edit | preview | split | graph | table | board
         prevView: 'edit',  // what Ctrl+G / Esc returns to
         tab: 'links',
         index: null,
         canvas: null,      // CanvasDoc while a .canvas file is open, else null
         canvases: [],      // canvas files in the vault, from list_canvas
         tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
-        panelPeek: false   // right panel shown in full preview after a #tag click
+        panelPeek: false,  // right panel shown in full preview after a #tag click
+        meta: null,        // database rows from get_folder_metadata
+        metaFolder: '',    // folder the database view is narrowed to ('' = whole vault)
+        metaKey: '',       // column to sort by ('' = file name)
+        metaDir: 1,        // 1 ascending, -1 descending
+        metaFilter: '',    // substring filter over name, folder, tags and columns
+        metaGallery: false // cards instead of rows
     };
     let appliedView = null;
 
     let saveTimer = 0, searchTimer = 0, previewTimer = 0, indexTimer = 0, canvasTimer = 0;
+    let outlineTimer = 0;
     let graph = null;
     let drawing = null;
+    let metaTimer = 0;
+
+    // The graph's forces run in Rust (graph_seed / graph_tick / graph_stop): a
+    // spatial hash plus rayon keeps a big vault moving, and there is no canvas
+    // budget anymore. Without IPC the canvas keeps its own local layout.
+    const graphSim = {
+        live: false,
+        async seed(ids, edges, positions) {
+            try {
+                // Rust owns the cooling schedule; the canvas only supplies positions.
+                const tick = await invoke('graph_seed', { nodes: ids, edges, positions });
+                graphSim.live = true;
+                return tick;
+            } catch (e) { graphSim.live = false; fail(e); return null; }
+        },
+        async tick(hold) {
+            try { return await invoke('graph_tick', { hold }); }
+            catch (e) { graphSim.live = false; fail(e); return null; }
+        },
+        stop() {
+            if (!graphSim.live) return;
+            graphSim.live = false;
+            invoke('graph_stop').catch(() => {});
+        }
+    };
+
+    // ---------- QoL: prefs, themes, recents, session ----------
+
+    const Q = window.ZephyrQol;
+    const store = Q.createStore(window.localStorage);
+    const DEFAULT_PREFS = {
+        theme: 'dark', zen: false, editorSize: 13.5, autosaveMs: 700,
+        treeSort: 'name', collapsed: [], graphLabels: false, graphUnresolved: true,
+        canvasSnap: true, taskMode: 'all',
+        graphFolderColors: true, paletteSeed: 0, suggest: true,
+        sidebarWidth: Q.PANEL_LIMITS.sidebar.default, panelWidth: Q.PANEL_LIMITS.panel.default
+    };
+    let prefs = Q.loadPrefs(store, DEFAULT_PREFS);
+    let graphTag = null;      // graph narrowed to one tag, if asked
+    let diskMtime = 0;        // mtime the open file had when we read it
+    let colorPick = -1;       // canvas colour cycle position
+
+    const findBar = $('find-bar');
+    const findInput = $('find-input');
+    const replaceInput = $('replace-input');
+    const findCount = $('find-count');
+    const diskBadge = $('stat-disk');
+    const paneToolbar = $('pane-toolbar');
+    const outlinePanel = $('panel-outline');
+    const palette = $('palette');
+    const paletteInput = $('palette-input');
+    const paletteList = $('palette-list');
+    const settingsOverlay = $('settings');
+    const settingsBody = $('settings-body');
+
+    // The graph and the canvas paint themselves, so every theme hands them a
+    // matching palette. Those palettes live in qol.js (graphPalette/canvasPalette),
+    // where a test can check they use the colour keys the modules actually read.
+
+    const metaOf = (path) =>
+        (state.index && state.index.files.find(f => f.path === path)) ||
+        state.canvases.find(c => c.path === path) || {};
+    const diskMtimeOf = (path) => metaOf(path).mtime_ms || 0;
+
+    const recentRank = (path) => {
+        if (Q.pins(store, state.root).has(path)) return -1;
+        const i = Q.recentPaths(store, state.root).indexOf(path);
+        return i < 0 ? 1000 : i;
+    };
+    const TREE_SORTS = {
+        name: (a, b) => a.name.localeCompare(b.name),
+        mtime: (a, b) => (b.mtime_ms || 0) - (a.mtime_ms || 0) || a.name.localeCompare(b.name),
+        words: (a, b) => (b.words || 0) - (a.words || 0) || a.name.localeCompare(b.name),
+        recent: (a, b) => recentRank(a.path) - recentRank(b.path) || a.name.localeCompare(b.name)
+    };
+
+    function applyChrome() {
+        document.documentElement.classList.toggle('light', prefs.theme === 'light');
+        document.documentElement.classList.toggle('void', prefs.theme === 'void');
+        document.body.classList.toggle('zen', !!prefs.zen);
+        document.documentElement.style.setProperty('--editor-size', prefs.editorSize + 'px');
+        applyPanelWidths();
+        $('toggle-zen').classList.toggle('active', !!prefs.zen);
+        // Theme and text size now live in Settings: refresh its rows if they are on screen.
+        if (!settingsOverlay.classList.contains('hidden')) renderSettings();
+        $('pin-file').classList.toggle('active', !!state.file && Q.pins(store, state.root).has(state.file));
+        if (graph) graph.setTheme(Q.graphPalette(prefs.theme));
+        if (drawing) drawing.setTheme(Q.canvasPalette(prefs.theme));
+        Q.savePrefs(store, prefs);
+    }
+
+    // dark -> void -> light -> dark: one key walks every theme instead of flipping.
+    function toggleTheme() { prefs.theme = Q.nextTheme(prefs.theme); applyChrome(); notice('theme: ' + prefs.theme); }
+    function toggleZen() {
+        prefs.zen = !prefs.zen;
+        applyChrome();
+        notice(prefs.zen ? 'zen: on — Esc brings the chrome back' : 'zen: off');
+    }
+
+    // ---------- panel widths ----------
+    // The hairline between the bars is a divider you can drag, nudge with the arrow
+    // keys while it is focused, or double-click to hand back the default. The width
+    // is saved; the limits live in qol.js so a saved junk value cannot shrink a bar
+    // into nothing.
+    const WIDTH_KEYS = { sidebar: 'sidebarWidth', panel: 'panelWidth' };
+
+    function applyPanelWidths() {
+        document.documentElement.style.setProperty('--sidebar-w', Q.panelWidth(prefs, 'sidebar') + 'px');
+        document.documentElement.style.setProperty('--panel-w', Q.panelWidth(prefs, 'panel') + 'px');
+    }
+
+    function setPanelWidth(which, px, settle) {
+        const key = WIDTH_KEYS[which];
+        if (!key) return 0;
+        prefs[key] = Q.clampPanelWidth(which, px);
+        applyPanelWidths();
+        if (!settle) return prefs[key];
+        Q.savePrefs(store, prefs);
+        // The graph and the canvas paint themselves, so they need the new box.
+        if (graph) graph.resize();
+        if (drawing) drawing.resize();
+        if (settingsOpen()) renderSettings();
+        notice(`${which} ${prefs[key]}px`);
+        return prefs[key];
+    }
+
+    function attachResizer(node, which) {
+        let from = 0, startW = 0;
+        const held = () => node.classList.contains('dragging');
+        node.addEventListener('pointerdown', (ev) => {
+            ev.preventDefault();
+            from = ev.clientX;
+            startW = Q.panelWidth(prefs, which);
+            node.classList.add('dragging');
+            document.body.classList.add('resizing');
+            // Capture so the drag keeps going even when the pointer leaves the strip.
+            if (node.setPointerCapture) node.setPointerCapture(ev.pointerId);
+        });
+        node.addEventListener('pointermove', (ev) => {
+            if (!held()) return;
+            // Dragging right widens the sidebar; dragging right narrows the panel.
+            const dir = which === 'sidebar' ? 1 : -1;
+            setPanelWidth(which, startW + dir * (ev.clientX - from), false);
+        });
+        const stop = () => {
+            if (!held()) return;
+            node.classList.remove('dragging');
+            document.body.classList.remove('resizing');
+            setPanelWidth(which, prefs[WIDTH_KEYS[which]], true);
+        };
+        node.addEventListener('pointerup', stop);
+        node.addEventListener('pointercancel', stop);
+        node.addEventListener('dblclick', () => setPanelWidth(which, Q.PANEL_LIMITS[which].default, true));
+        node.addEventListener('keydown', (ev) => {
+            const step = ev.shiftKey ? 40 : 12;
+            if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight') {
+                const grow = which === 'sidebar' ? ev.key === 'ArrowRight' : ev.key === 'ArrowLeft';
+                ev.preventDefault();
+                setPanelWidth(which, Q.panelWidth(prefs, which) + (grow ? step : -step), true);
+            } else if (ev.key === 'Home' || ev.key === 'Enter') {
+                ev.preventDefault();
+                setPanelWidth(which, Q.PANEL_LIMITS[which].default, true);
+            }
+        });
+    }
+    function cycleEditorSize(dir) {
+        prefs.editorSize = Math.min(22, Math.max(10, prefs.editorSize + dir * 1.5));
+        applyChrome();
+    }
+    function togglePin() {
+        if (!state.file) { fail('No note open.'); return; }
+        $('pin-file').classList.toggle('active', Q.togglePin(store, state.root, state.file));
+        renderTree();
+    }
+
+    function saveSession() {
+        if (!state.root) return;
+        Q.saveSession(store, state.root, {
+            file: state.file, view: state.view, tab: state.tab,
+            caret: editor.selectionStart, scrollTop: editor.scrollTop, tagFilter: state.tagFilter
+        });
+    }
+
+    // Re-picking the same vault puts you back where you left off: the note,
+    // the view, the panel tab, the caret and the scroll position.
+    async function restoreSession() {
+        const s = Q.loadSession(store, state.root);
+        if (!s) return;
+        if (s.tab) switchTab(s.tab);
+        if (!s.file || !metaOf(s.file)) return;
+        if (s.file.endsWith('.canvas')) await openCanvas(s.file);
+        else await openFile(s.file);
+        editor.selectionStart = editor.selectionEnd = s.caret || 0;
+        if (s.scrollTop) editor.scrollTop = s.scrollTop;
+        if (s.view && s.view !== 'edit') setView(s.view);
+        if (s.tagFilter) selectTag(s.tagFilter);
+        updateCaret();
+    }
 
     // ---------- helpers ----------
 
@@ -73,13 +281,14 @@
             body.appendChild(bodyNode);
             const ok = $('modal-ok');
             ok.textContent = okLabel || 'OK';
-            ok.style.background = danger ? 'var(--danger)' : 'var(--accent)';
-            ok.style.color = danger ? '#2a1216' : '#0d1a18';
+            // The colour comes from the theme, not from a hex painted here.
+            ok.className = 'primary-btn' + (danger ? ' danger' : '');
             box.classList.remove('hidden');
             const close = (value) => {
                 box.classList.add('hidden');
                 $('modal-ok').onclick = null;
                 $('modal-cancel').onclick = null;
+                closeDialog = null;
                 resolve(value);
             };
             $('modal-ok').onclick = () => {
@@ -89,6 +298,7 @@
             $('modal-cancel').onclick = () => close(null);
             const input = body.querySelector('input');
             if (input) { input.focus(); input.select(); }
+            closeDialog = () => close(null);
         });
     }
 
@@ -107,6 +317,20 @@
       const msg = typeof err === 'string' ? err : (err && err.message) || String(err);
       modal('Zephyr', el('div', undefined, msg), 'Dismiss');
     }
+
+    // A short line in the status bar. For "that worked": stopping someone with a
+    // modal to announce a success is a tax, not a feature.
+    let noticeTimer = 0;
+    function notice(msg) {
+        const line = $('stat-notice');
+        line.textContent = msg;
+        clearTimeout(noticeTimer);
+        noticeTimer = setTimeout(() => { line.textContent = ''; }, 4000);
+    }
+
+    // Set while a dialog is open, so the backdrop and Esc can cancel it: hiding
+    // #modal alone would leave deleteFlow / ask waiting on a promise nobody settles.
+    let closeDialog = null;
 
     const baseName = (p) => p.split(/[\\/]/).pop().replace(/\.(md|canvas)$/, '');
     const relPath = (p) => (state.root ? p.slice(state.root.length + 1) : p).replace(/\\/g, '/');
@@ -145,6 +369,7 @@
         fileTitle.textContent = '—';
         applyView();
         await refresh(true);
+        await restoreSession();
     }
 
     async function refresh(force) {
@@ -153,6 +378,9 @@
             state.index = await invoke('vault_index', { root: state.root, force: !!force });
             // Canvas files sit beside the notes but are not part of the .md index.
             state.canvases = await invoke('list_canvas', { root: state.root }).catch(() => []);
+            // The Rust watcher starts here and is idempotent per vault, so a
+            // re-open costs nothing. It is what makes vault-changed real.
+            invoke('watch_vault', { root: state.root }).catch(() => {});
         } catch (e) { fail(e); return; }
         renderStats();
         renderTree();
@@ -161,6 +389,9 @@
         renderTags();
         renderGraph();
         updateEditorStats();
+        assetUrls.clear();          // a note's images may have changed on disk
+        if (state.view === 'table') { await loadMeta(false); renderTable(); }
+        if (state.view === 'board') renderBoard();
     }
 
     function renderStats() {
@@ -171,40 +402,71 @@
         $('stat-index').textContent = `${s.edges} links · ${s.unresolved} unresolved · index ${s.rebuild_ms}ms`;
     }
 
+    // One row factory for notes and canvases, so the sort, the pin dot and the
+    // word count stay identical in both halves of the tree.
+    function treeRow(f, canvas) {
+        const row = el('div', 'tree-item' + (canvas ? ' canvas' : '') + (f.path === state.file ? ' active' : ''));
+        row.appendChild(icon(canvas ? 'i-canvas' : 'i-pencil'));
+        row.appendChild(el('span', 'tree-name', baseName(f.name)));
+        if (!canvas) row.appendChild(el('span', 'tree-count', `${f.words}w`));
+        if (Q.pins(store, state.root).has(f.path)) row.appendChild(el('span', 'tree-count pin', '●'));
+        row.title = canvas
+            ? f.path
+            : `${f.path}\n${f.words} words · ${f.tags.length ? f.tags.join(' ') : 'no tags'}`;
+        row.onclick = () => canvas ? openCanvas(f.path) : openFile(f.path);
+        return row;
+    }
+
+    function folderOf(path) {
+        const rel = relPath(path);
+        const slash = rel.lastIndexOf('/');
+        return slash === -1 ? '' : rel.slice(0, slash);
+    }
+
     function renderTree() {
         tree.textContent = '';
         if (!state.index) return;
+        const sort = TREE_SORTS[prefs.treeSort] || TREE_SORTS.name;
+        const collapsed = new Set(prefs.collapsed);
+        // The same colour the graph will use, so a folder is recognisable in both places.
+        const chosen = Q.folderColors(store, state.root);
         const folders = new Map();
         for (const f of state.index.files) {
-            const rel = relPath(f.path);
-            const slash = rel.lastIndexOf('/');
-            const dir = slash === -1 ? '' : rel.slice(0, slash);
+            const dir = folderOf(f.path);
             if (!folders.has(dir)) folders.set(dir, []);
             folders.get(dir).push(f);
         }
         for (const dir of [...folders.keys()].sort()) {
-            if (dir) tree.appendChild(el('div', 'tree-dir', dir.replace(/\//g, ' / ')));
-            const items = folders.get(dir).sort((a, b) => a.name.localeCompare(b.name));
-            for (const f of items) {
-                const row = el('div', 'tree-item' + (f.path === state.file ? ' active' : ''));
-                row.appendChild(icon('i-pencil'));
-                row.appendChild(el('span', 'tree-name', baseName(f.name)));
-                row.title = f.path;
-                row.onclick = () => openFile(f.path);
-                tree.appendChild(row);
+            const items = folders.get(dir).sort(sort);
+            if (dir) {
+                const head = el('div', 'tree-dir' + (collapsed.has(dir) ? ' collapsed' : ''));
+                head.appendChild(el('span', 'tree-caret', collapsed.has(dir) ? '▸' : '▾'));
+                if (prefs.graphFolderColors) {
+                    const dot = el('span', 'folder-dot');
+                    dot.style.background = Q.folderColorFor(dir, chosen, prefs.paletteSeed);
+                    dot.title = 'Graph colour for this folder — pick it in Settings';
+                    head.appendChild(dot);
+                }
+                head.appendChild(el('span', undefined, dir.replace(/\//g, ' / ')));
+                head.appendChild(el('span', 'tree-count', String(items.length)));
+                head.title = collapsed.has(dir) ? 'Expand this folder' : 'Collapse this folder';
+                head.onclick = () => {
+                    const i = prefs.collapsed.indexOf(dir);
+                    if (i >= 0) prefs.collapsed.splice(i, 1); else prefs.collapsed.push(dir);
+                    Q.savePrefs(store, prefs);
+                    renderTree();
+                };
+                tree.appendChild(head);
             }
+            if (collapsed.has(dir)) continue;
+            for (const f of items) tree.appendChild(treeRow(f, false));
         }
         if (state.canvases.length) {
             tree.appendChild(el('div', 'tree-dir', 'Canvas'));
-            for (const c of state.canvases) {
-                const row = el('div', 'tree-item canvas' + (c.path === state.file ? ' active' : ''));
-                row.appendChild(icon('i-canvas'));
-                row.appendChild(el('span', 'tree-name', baseName(c.name)));
-                row.title = c.path;
-                row.onclick = () => openCanvas(c.path);
-                tree.appendChild(row);
-            }
+            for (const c of [...state.canvases].sort(sort)) tree.appendChild(treeRow(c, true));
         }
+        const anyCollapsed = [...folders.keys()].some(d => d && collapsed.has(d));
+        $('tree-collapse').classList.toggle('active', anyCollapsed);
     }
 
     async function openFile(path) {
@@ -213,17 +475,29 @@
         } catch (e) { fail(e); return; }
         state.canvas = null;
         clearTimeout(canvasTimer);
+        closeCellEditor(false);
         state.file = path;
         editor.value = state.content;
         fileTitle.textContent = baseName(path);
+        document.title = 'Zephyr — ' + baseName(path);
         markSaved('Opened');
+        Q.pushRecent(store, state.root, path);
+        diskMtime = diskMtimeOf(path);
+        setDiskBadge(false);
         applyView();
         renderTree();
         renderLinks();
+        renderTasks();
         renderTags();
+        renderOutline();
         renderGraph();
         updateEditorStats();
+        updateCaret();
+        applyChrome();
+        hideSuggestions();
+        if (!findBar.classList.contains('hidden')) runFind();
         if (state.view !== 'edit') renderPreview();
+        saveSession();
     }
 
     // ---------- saving ----------
@@ -238,12 +512,50 @@
         saveState.textContent = 'Unsaved…';
     }
 
+    function setDiskBadge(on) {
+        diskBadge.classList.toggle('hidden', !on);
+    }
+
+    // Plain files on disk, so something else may edit them while you type: a
+    // newer mtime plus unsaved keystrokes means your next save would overwrite
+    // it. Say so rather than silently winning. If nothing is unsaved, reload.
+    async function checkDisk() {
+        if (!state.root || !state.file || state.canvas) return;
+        let idx;
+        try {
+            idx = await invoke('vault_index', { root: state.root, force: false });
+        } catch (_) { return; }
+        if (idx && state.index && idx.generated_ms !== state.index.generated_ms) {
+            state.index = idx;
+            renderStats();
+            renderTree();
+            renderLinks();
+            renderTasks();
+            renderTags();
+            renderOutline();
+            renderGraph();
+        }
+        const now = diskMtimeOf(state.file);
+        if (!now || !diskMtime || now <= diskMtime) { setDiskBadge(false); return; }
+        if (saveState.classList.contains('dirty')) setDiskBadge(true);
+        else {
+            // Reloading a file you have not edited should not move the caret or
+            // throw away the part of the note you were reading.
+            const caret = editor.selectionStart, scroll = editor.scrollTop;
+            await openFile(state.file);
+            editor.selectionStart = editor.selectionEnd = caret;
+            editor.scrollTop = scroll;
+        }
+    }
+
     async function saveNow() {
         if (!state.file) return;
         if (state.canvas) return saveCanvasNow();
         try {
             await invoke('write_file', { path: state.file, content: editor.value });
             state.content = editor.value;
+            diskMtime = diskMtimeOf(state.file);
+            setDiskBadge(false);
             markSaved('Saved ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
             clearTimeout(indexTimer);
             indexTimer = setTimeout(() => refresh(true), 800);
@@ -262,7 +574,46 @@
         const words = text.split(/\s+/).filter(Boolean).length;
         $('stat-words').textContent = `${words} words`;
         $('stat-chars').textContent = `${text.length} chars`;
-        $('stat-read').textContent = words ? `${Math.max(1, Math.round(words / 220))} min read` : '—';
+        $('stat-read').textContent = words ? `${Q.readingTime(words)} min read` : '—';
+    }
+
+    const lineHeight = () => {
+        const lh = parseFloat(getComputedStyle(editor).lineHeight);
+        return Number.isFinite(lh) && lh > 0 ? lh : 22;
+    };
+
+    // Where the caret is, and what is selected: the numbers people actually
+    // ask "how many words have I highlighted" about.
+    function updateCaret() {
+        if (state.canvas) {
+            $('stat-caret').textContent = 'canvas';
+            $('stat-sel').textContent = '';
+            $('stat-sel-sep').classList.toggle('hidden', true);
+            return;
+        }
+        const pos = Q.caretPosition(editor.value, editor.selectionStart);
+        $('stat-caret').textContent = `line ${pos.line}, col ${pos.col}`;
+        const sel = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+        const words = sel ? Q.selectionWords(sel) : 0;
+        $('stat-sel').textContent = words ? `${words} selected` : '';
+        $('stat-sel-sep').classList.toggle('hidden', !words);
+    }
+
+    function scrollEditorToLine(line, select) {
+        const off = Q.lineOffset(editor.value, line);
+        if (select) editor.selectionStart = off, editor.selectionEnd = Q.lineBounds(editor.value, off).end;
+        editor.focus();
+        editor.scrollTop = Q.scrollTopForLine(line, lineHeight(), editor.clientHeight, 26);
+        updateCaret();
+    }
+
+    // [[Note#Some Heading]] and [text](#some-heading) both land somewhere.
+    function jumpToAnchor(anchor) {
+        if (!anchor) return;
+        const node = document.getElementById(anchor);
+        if (node && preview.contains(node)) { node.scrollIntoView({ block: 'start' }); return; }
+        const head = Q.outline(editor.value).find(h => h.id === anchor || h.id.startsWith(anchor + '-'));
+        if (head) scrollEditorToLine(head.line, true);
     }
 
     // ---------- preview ----------
@@ -275,14 +626,34 @@
         preview.querySelectorAll('.wikilink').forEach((a) => {
             a.onclick = () => {
                 const hit = findNote(a.dataset.note);
-                if (hit) openFile(hit.path);
-                else createNote(a.dataset.note);
+                if (!hit) { createNote(a.dataset.note); return; }
+                openFile(hit.path).then(() => jumpToAnchor(a.dataset.anchor));
+            };
+        });
+        // A task box in the preview ticks the file on disk, same as the panel.
+        preview.querySelectorAll('li[data-line]').forEach((li) => {
+            const box = li.querySelector('.task-box') || li;
+            box.onclick = async (ev) => {
+                ev.stopPropagation();
+                if (!state.file) return;
+                try {
+                    await invoke('toggle_task', { path: state.file, line: Number(li.dataset.line) });
+                    state.content = await invoke('read_file', { path: state.file });
+                    editor.value = state.content;
+                    diskMtime = diskMtimeOf(state.file);
+                    markSaved('Saved');
+                    renderPreview();
+                    await refresh(true);
+                } catch (e) { fail(e); }
             };
         });
         // #tags (inline or frontmatter chips) open the Tags panel on that tag.
         preview.querySelectorAll('.tag[data-tag]').forEach((t) => {
             t.onclick = () => selectTag(t.dataset.tag);
         });
+        // Relative image paths point at files beside the note, which the webview
+        // cannot read; Rust hands back the bytes as a data URL.
+        loadAssets(inner);
         // Ordinary Markdown links must never navigate the app window itself:
         // web and mail links go to the system browser, #anchors scroll the
         // preview, and relative paths open the note they name.
@@ -334,24 +705,37 @@
         if (state.view !== appliedView) { state.panelPeek = false; appliedView = state.view; }
         const graphOn = state.view === 'graph';
         const canvasOn = !!state.canvas && !graphOn;
+        const tableOn = state.view === 'table' && !canvasOn;
+        const boardOn = state.view === 'board' && !canvasOn;
+        const paneOn = !graphOn && !canvasOn && !tableOn && !boardOn;
         graphCanvas.classList.toggle('hidden', !graphOn);
         graphTip.classList.toggle('hidden', !graphOn);
         graphHint.classList.toggle('hidden', !graphOn || !!(state.index && state.index.nodes.length));
         drawingCanvas.classList.toggle('hidden', !canvasOn);
         canvasHint.classList.toggle('hidden', !canvasOn);
         canvasName.classList.toggle('hidden', !canvasOn);
-        editor.classList.toggle('hidden', graphOn || canvasOn || state.view === 'preview');
-        preview.classList.toggle('hidden', graphOn || canvasOn || state.view === 'edit');
-        emptyState.classList.toggle('hidden', !!state.root || graphOn || canvasOn);
-        wrapper.classList.toggle('split', state.view === 'split' && !graphOn && !canvasOn);
+        tableView.classList.toggle('hidden', !tableOn);
+        boardView.classList.toggle('hidden', !boardOn);
+        editor.classList.toggle('hidden', !paneOn || state.view === 'preview');
+        preview.classList.toggle('hidden', !paneOn || state.view === 'edit');
+        emptyState.classList.toggle('hidden', !!state.root || !paneOn);
+        wrapper.classList.toggle('split', state.view === 'split' && paneOn);
         $('toggle-preview').classList.toggle('active', state.view === 'preview');
         $('toggle-split').classList.toggle('active', state.view === 'split');
         $('toggle-graph').classList.toggle('active', graphOn);
-        $('toggle-preview').disabled = graphOn || canvasOn;
-        $('toggle-split').disabled = graphOn || canvasOn;
+        $('toggle-table').classList.toggle('active', tableOn);
+        $('toggle-board').classList.toggle('active', boardOn);
+        $('toggle-preview').disabled = graphOn || canvasOn || boardOn;
+        $('toggle-split').disabled = graphOn || canvasOn || boardOn;
+        // The chips under the pane only mean something in the pane they belong to.
+        paneToolbar.classList.toggle('hidden', !graphOn && !canvasOn);
+        $('canvas-tools').classList.toggle('hidden', !canvasOn);
+        $('graph-tools').classList.toggle('hidden', !graphOn);
         document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn && !state.panelPeek);
         if (graphOn) requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
-        if (!graphOn && !canvasOn && state.view !== 'edit') renderPreview();
+        if (tableOn) renderTable();
+        if (boardOn) renderBoard();
+        if (paneOn && state.view !== 'edit') renderPreview();
     }
 
     function setView(view) {
@@ -359,10 +743,13 @@
         if (view !== 'graph') state.prevView = view;
         state.view = view;
         applyView();
+        saveSession();   // so re-opening the vault returns to this view
     }
 
     function togglePreview() { setView(state.view === 'preview' ? 'edit' : 'preview'); }
     function toggleSplit() { setView(state.view === 'split' ? 'edit' : 'split'); }
+    function toggleTable() { setView(state.view === 'table' ? 'edit' : 'table'); }
+    function toggleBoard() { setView(state.view === 'board' ? 'edit' : 'board'); }
 
     // Ctrl+G hands the middle panel to the graph; pressing it again returns
     // to whatever was on screen. Canvas mode keeps its own document.
@@ -449,20 +836,39 @@
             applyView();
             if (node.path) openFile(node.path);
             else createNote(node.name);
-        });
+        }, TAURI ? graphSim : null);
+        if (graphTag && state.index && !state.index.tags.some(t => Q.tagMatches(t.tag, graphTag))) graphTag = null;
         if (!state.index || !state.index.nodes.length) {
             graph.setData([], [], null);
             applyView();
             return;
         }
-        const nodes = state.index.nodes.map(n => ({
-            id: n.id,
-            name: n.name,
-            degree: n.degree,
-            path: n.resolved ? n.id : null,
-            unresolved: !n.resolved
-        }));
-        graph.setData(nodes, state.index.edges, state.file);
+        const subset = Q.graphSubset(state.index, { tag: graphTag, showUnresolved: prefs.graphUnresolved });
+        const words = new Map(state.index.files.map(f => [f.path, f.words]));
+        const chosen = Q.folderColors(store, state.root);
+        const nodes = subset.nodes.map((n) => {
+            const folder = n.resolved ? folderOf(n.id) : '';
+            return {
+                id: n.id,
+                name: n.name,
+                degree: n.degree,
+                path: n.resolved ? n.id : null,
+                unresolved: !n.resolved,
+                words: words.get(n.id) || 0,
+                folder,
+                // One colour per folder: what you picked, else a hue from its name.
+                color: prefs.graphFolderColors ? Q.folderColorFor(folder, chosen, prefs.paletteSeed) : null
+            };
+        });
+        graph.setData(nodes, subset.edges, state.file);
+        graph.setOptions({
+            labels: prefs.graphLabels,
+            tooltip: true,
+            folderColors: prefs.graphFolderColors,
+            legend: prefs.graphFolderColors
+        });
+        graph.setTheme(Q.graphPalette(prefs.theme));
+        $('graph-tag').textContent = graphTag ? `tag: ${graphTag}` : 'tag: all';
     }
 
     // ---------- canvas ----------
@@ -504,6 +910,8 @@
                 })
             });
         }
+        drawing.setSnap(prefs.canvasSnap);
+        drawing.setTheme(Q.canvasPalette(prefs.theme));
         return drawing;
     }
 
@@ -519,16 +927,27 @@
         clearTimeout(saveTimer);
         fileTitle.textContent = baseName(path);
         canvasNameBtn.textContent = baseName(path);
+        document.title = 'Zephyr — ' + baseName(path);
         markSaved('Opened');
+        Q.pushRecent(store, state.root, path);
+        diskMtime = diskMtimeOf(path);
+        setDiskBadge(false);
+        colorPick = -1;
         const view = ensureDrawing();
         view.setData(doc);
         view.resize();
+        view.setSnap(prefs.canvasSnap);
         applyView();
         renderTree();
         renderLinks();
+        renderTasks();
         renderTags();
+        renderOutline();
         renderGraph();
         updateEditorStats();
+        updateCaret();
+        applyChrome();
+        saveSession();
     }
 
     async function saveCanvasNow() {
@@ -558,14 +977,779 @@
         } catch (e) { fail(e); }
     }
 
+    // ---------- outline, unresolved links, orphans ----------
+
+    function editorLineHeight() {
+        const px = parseFloat(getComputedStyle(editor).lineHeight);
+        return Number.isFinite(px) ? px : parseFloat(getComputedStyle(editor).fontSize) * 1.5;
+    }
+
+    function renderOutline() {
+        outlinePanel.textContent = '';
+        if (state.canvas) { outlinePanel.appendChild(el('div', 'empty-note', 'Canvas files have no headings.')); return; }
+        if (!state.file) { outlinePanel.appendChild(el('div', 'empty-note', 'No note open.')); return; }
+        const heads = Q.outline(editor.value);
+        const caretLine = Q.caretPosition(editor.value, editor.selectionStart).line;
+        let sel = -1;
+        heads.forEach((h, i) => { if (h.line <= caretLine) sel = i; });
+
+        const sec = el('div', 'panel-section');
+        sec.appendChild(el('div', 'section-label', `Outline · ${heads.length}`));
+        if (!heads.length) sec.appendChild(el('div', 'empty-note', 'No headings yet — a line starting with # counts.'));
+        heads.forEach((h, i) => {
+            const row = el('div', 'outline-item lvl-' + h.level + (i === sel ? ' selected' : ''));
+            row.appendChild(el('span', 'lvl', 'h' + h.level));
+            row.appendChild(el('span', 'txt', h.text));
+            row.title = `line ${h.line} — click to jump`;
+            row.onclick = () => {
+                scrollEditorToLine(h.line, true);
+                const node = document.getElementById(h.id);
+                if (node && preview.contains(node)) node.scrollIntoView({ block: 'start' });
+            };
+            sec.appendChild(row);
+        });
+        outlinePanel.appendChild(sec);
+
+        // Links that point at a note nobody has written yet, most-requested first.
+        const unresolved = state.index ? Q.unresolvedLinks(state.index) : [];
+        const usec = el('div', 'panel-section');
+        usec.appendChild(el('div', 'section-label', `Unresolved links · ${unresolved.length}`));
+        if (!unresolved.length) usec.appendChild(el('div', 'empty-note', 'Every link points at a note that exists.'));
+        for (const u of unresolved.slice(0, 25)) {
+            const row = el('div', 'link-item unresolved');
+            row.appendChild(icon('i-plus'));
+            row.appendChild(el('span', undefined, u.name));
+            row.appendChild(el('span', 'link-count', String(u.count)));
+            row.title = 'Write this note';
+            row.onclick = () => createNote(u.name);
+            usec.appendChild(row);
+        }
+        outlinePanel.appendChild(usec);
+
+        const orphans = state.index ? Q.orphanNotes(state.index) : [];
+        const osc = el('div', 'panel-section');
+        osc.appendChild(el('div', 'section-label', `Orphan notes · ${orphans.length}`));
+        if (!orphans.length) osc.appendChild(el('div', 'empty-note', 'Every note is linked from somewhere.'));
+        for (const o of orphans.slice(0, 25)) {
+            const row = el('div', 'link-item');
+            row.appendChild(icon('i-pencil'));
+            row.appendChild(el('span', undefined, baseName(o.name)));
+            row.onclick = () => openFile(o.path);
+            osc.appendChild(row);
+        }
+        outlinePanel.appendChild(osc);
+    }
+
+    // ---------- find and replace inside the open note ----------
+
+    let findHits = [], findSel = -1, findTimer = 0;
+
+    const findOpts = () => ({ caseSensitive: $('find-case').classList.contains('active') });
+
+    function openFind() {
+        if (state.canvas) { notice('Find reads note text; a canvas has none.'); return; }
+        findBar.classList.remove('hidden');
+        runFind();
+        findInput.focus();
+        findInput.select();
+    }
+
+    function hideFind() {
+        findBar.classList.add('hidden');
+        clearTimeout(findTimer);
+        editor.focus();
+    }
+
+    function runFind() {
+        findHits = Q.findMatches(editor.value, findInput.value, findOpts());
+        findSel = findHits.length ? Q.matchAround(findHits, editor.selectionStart, 1) : -1;
+        drawFindCount();
+        if (findSel >= 0) highlightMatch(findHits[findSel]);
+    }
+
+    function drawFindCount() {
+        findCount.textContent = findHits.length
+            ? `${findSel + 1} / ${findHits.length}`
+            : (findInput.value ? 'no match' : '');
+    }
+
+    // The match is selected in the editor, so the replacement is one keystroke away.
+    function highlightMatch(hit) {
+        editor.selectionStart = hit.start;
+        editor.selectionEnd = hit.end;
+        editor.scrollTop = Q.scrollTopForLine(
+            Q.caretPosition(editor.value, hit.start).line, editorLineHeight(), editor.clientHeight, 26);
+        updateCaret();
+    }
+
+    function stepFind(dir) {
+        if (!findHits.length) { runFind(); return; }
+        findSel = Q.matchAround(findHits, editor.selectionStart, dir);
+        highlightMatch(findHits[findSel]);
+        drawFindCount();
+    }
+
+    function replaceCurrent() {
+        if (!findHits.length) { fail('Nothing to replace.'); return; }
+        const hit = findHits[Math.max(0, findSel)];
+        const r = Q.replaceOne(editor.value, hit, replaceInput.value);
+        editor.value = r.text;
+        editor.selectionStart = editor.selectionEnd = r.caret;
+        editor.dispatchEvent(new Event('input'));
+        findHits = Q.findMatches(editor.value, findInput.value, findOpts());
+        findSel = findHits.length ? Math.min(findHits.length - 1, findSel) : -1;
+        drawFindCount();
+        if (findSel >= 0) highlightMatch(findHits[findSel]);
+    }
+
+    function replaceAllMatches() {
+        if (!findInput.value) { fail('Nothing to replace.'); return; }
+        const r = Q.replaceAll(editor.value, findInput.value, replaceInput.value, findOpts());
+        if (!r.count) { fail('Nothing to replace.'); return; }
+        editor.value = r.text;
+        editor.dispatchEvent(new Event('input'));
+        runFind();
+        notice(`replaced ${r.count} occurrence${r.count === 1 ? '' : 's'}`);
+    }
+
+    findInput.addEventListener('input', () => {
+        clearTimeout(findTimer);
+        findTimer = setTimeout(runFind, 120);
+    });
+    findInput.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter') return;
+        ev.preventDefault();
+        stepFind(ev.shiftKey ? -1 : 1);
+    });
+    replaceInput.addEventListener('keydown', (ev) => {
+        if (ev.key !== 'Enter') return;
+        ev.preventDefault();
+        replaceAllMatches();
+    });
+    $('find-next').onclick = () => stepFind(1);
+    $('find-prev').onclick = () => stepFind(-1);
+    $('find-close').onclick = hideFind;
+    $('find-case').onclick = () => { $('find-case').classList.toggle('active'); runFind(); };
+    $('replace-one').onclick = replaceCurrent;
+    $('replace-all').onclick = replaceAllMatches;
+    $('toggle-find').onclick = openFind;
+
+    // ---------- [[link]] and #tag completion while typing ----------
+
+    const suggest = el('div', 'suggest hidden');
+    wrapper.appendChild(suggest);
+    let suggestHits = [], suggestKind = null, suggestSel = 0;
+
+    function hideSuggestions() {
+        suggest.classList.add('hidden');
+        suggestHits = [];
+        suggestKind = null;
+    }
+
+    // A tag being typed: # followed by the letters so far, at the caret.
+    function tagRequest(text, caret) {
+        const i = Math.min(caret, text.length);
+        const m = /(?:^|\s)#([\p{L}\p{N}_/-]*)$/u.exec(text.slice(Math.max(0, i - 60), i));
+        return m ? { query: m[1], from: i - m[1].length - 1 } : null;
+    }
+
+    function refreshSuggestions() {
+        if (state.canvas || !prefs.suggest) { hideSuggestions(); return; }
+        const caret = editor.selectionStart;
+        const link = Q.linkRequest(editor.value, caret);
+        if (link) {
+            const notes = state.index
+                ? state.index.files.map(f => ({ name: baseName(f.name), path: f.path, words: f.words }))
+                : [];
+            suggestHits = Q.completeLinks(link.query, notes, 8);
+            suggestKind = { type: 'link', from: link.from };
+        } else {
+            const tag = tagRequest(editor.value, caret);
+            if (!tag || !state.index) { hideSuggestions(); return; }
+            suggestHits = Q.completeLinks(tag.query, state.index.tags.map(t => ({ name: t.tag, words: t.count })), 8);
+            suggestKind = { type: 'tag', from: tag.from };
+        }
+        if (!suggestHits.length) { hideSuggestions(); return; }
+        suggestSel = 0;
+        drawSuggestions();
+    }
+
+    function acceptSuggestion(hit) {
+        const caret = editor.selectionStart;
+        const head = suggestKind.type === 'link' ? '[[' + hit.name + ']]' : '#' + hit.name;
+        editor.value = editor.value.slice(0, suggestKind.from) + head + editor.value.slice(caret);
+        editor.selectionStart = editor.selectionEnd = suggestKind.from + head.length;
+        editor.dispatchEvent(new Event('input'));
+        hideSuggestions();
+        updateCaret();
+    }
+
+    let probe = null;
+
+    // The card sits under the caret: the textarea's own font metrics say how far
+    // the text on this line already runs.
+    function drawSuggestions() {
+        const caret = editor.selectionStart;
+        const lineStart = Q.lineBounds(editor.value, caret).start;
+        if (!probe) probe = document.createElement('canvas').getContext('2d');
+        const cs = getComputedStyle(editor);
+        probe.font = `${cs.fontSize} ${cs.fontFamily}`;
+        const w = probe.measureText(editor.value.slice(lineStart, caret)).width;
+        const list = el('div', 'suggest-list');
+        suggestHits.forEach((h, i) => {
+            const row = el('div', 'suggest-item' + (i === suggestSel ? ' selected' : ''));
+            row.appendChild(el('span', undefined, h.name));
+            row.appendChild(el('span', 'sub', suggestKind.type === 'tag' ? `${h.words} notes` : `${h.words} words`));
+            row.onmousedown = (ev) => { ev.preventDefault(); acceptSuggestion(h); };
+            list.appendChild(row);
+        });
+        suggest.textContent = '';
+        suggest.appendChild(list);
+        const pos = Q.caretPosition(editor.value, caret);
+        const lh = editorLineHeight();
+        suggest.style.left = Math.max(6, Math.min(wrapper.clientWidth - 210, 26 + w)) + 'px';
+        suggest.style.top = Math.max(4, Math.min(wrapper.clientHeight - 150,
+            (pos.line - 1) * lh - editor.scrollTop + lh + 2)) + 'px';
+        suggest.classList.remove('hidden');
+    }
+
+    function suggestKey(ev) {
+        if (!suggestHits.length) return false;
+        if (ev.key === 'Escape') { hideSuggestions(); return true; }
+        if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            suggestSel = (suggestSel + 1) % suggestHits.length;
+            drawSuggestions();
+            return true;
+        }
+        if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            suggestSel = (suggestSel - 1 + suggestHits.length) % suggestHits.length;
+            drawSuggestions();
+            return true;
+        }
+        if (ev.key === 'Enter' || ev.key === 'Tab') {
+            ev.preventDefault();
+            acceptSuggestion(suggestHits[suggestSel]);
+            return true;
+        }
+        return false;
+    }
+
+    // ---------- markdown formatting, without leaving the keyboard ----------
+
+    function wrapSelection(before, after) {
+        const r = Q.wrap(editor.value, editor.selectionStart, editor.selectionEnd, before, after);
+        editor.value = r.text;
+        editor.selectionStart = r.selStart;
+        editor.selectionEnd = r.selEnd;
+        editor.dispatchEvent(new Event('input'));
+        updateCaret();
+    }
+
+    function prefixLine(prefix) {
+        const { start, end } = Q.lineBounds(editor.value, editor.selectionStart);
+        const bare = editor.value.slice(start, end).replace(/^(#{1,6}\s|>\s|[-*+]\s(?:\[[ xX]\]\s)?)/, '');
+        const next = prefix + bare;
+        editor.value = editor.value.slice(0, start) + next + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = start + next.length;
+        editor.dispatchEvent(new Event('input'));
+        renderOutline();
+        updateCaret();
+    }
+
+    // Ctrl+Shift+H walks a line plain → h1 → h2 … h6 → plain.
+    function cycleHeading() {
+        const { start, end } = Q.lineBounds(editor.value, editor.selectionStart);
+        const line = editor.value.slice(start, end);
+        const cur = /^(#{1,6})\s/.exec(line);
+        const bare = line.replace(/^#{1,6}\s/, '');
+        const next = cur ? (cur[1].length >= 6 ? bare : '#'.repeat(cur[1].length + 1) + ' ' + bare) : '# ' + bare;
+        editor.value = editor.value.slice(0, start) + next + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = start + next.length;
+        editor.dispatchEvent(new Event('input'));
+        renderOutline();
+        updateCaret();
+    }
+
+    function duplicateLine() {
+        const { start, end } = Q.lineBounds(editor.value, editor.selectionStart);
+        const line = editor.value.slice(start, end);
+        editor.value = editor.value.slice(0, end) + '\n' + line + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = end + 1 + line.length;
+        editor.dispatchEvent(new Event('input'));
+        updateCaret();
+    }
+
+    function insertAtCaret(text) {
+        const at = editor.selectionStart;
+        editor.value = editor.value.slice(0, at) + text + editor.value.slice(editor.selectionEnd);
+        editor.selectionStart = editor.selectionEnd = at + text.length;
+        editor.dispatchEvent(new Event('input'));
+        updateCaret();
+    }
+
+    function insertToday() { insertAtCaret(new Date().toISOString().slice(0, 10)); }
+
+    function toggleTaskLine() {
+        const r = Q.toggleTaskAt(editor.value, editor.selectionStart);
+        if (!r || !r.changed) { fail('That line is not a task.'); return; }
+        editor.value = r.text;
+        editor.selectionStart = editor.selectionEnd = r.caret;
+        editor.dispatchEvent(new Event('input'));
+        renderPreview();
+        updateCaret();
+    }
+
+    // Ctrl+Shift+<letter> is the QoL layer: the palette's commands, without the palette.
+    function applyFormat(ev) {
+        switch (ev.key.toLowerCase()) {
+            case 'b': wrapSelection('**', '**'); return true;
+            case 'i': wrapSelection('*', '*'); return true;
+            case 'c': wrapSelection('`', '`'); return true;
+            case 'q': prefixLine('> '); return true;
+            case 'l': prefixLine('- '); return true;
+            case 'h': cycleHeading(); return true;
+            case 'd': duplicateSelection(); return true;
+            case 'j': insertToday(); return true;
+            case 'f': openFind(); return true;
+            case 'p': togglePin(); return true;
+            case 'o': switchTab('outline'); return true;
+            case 'k': openPalette(); return true;
+            case 'm': toggleAutosave(); return true;
+            case 'z': toggleZen(); return true;
+            case 't': toggleTheme(); return true;
+            case 'e': cycleEditorSize(1); return true;
+            case 'w': cycleEditorSize(-1); return true;
+            default: return false;
+        }
+    }
+
+    function duplicateSelection() {
+        if (state.canvas && drawing) {
+            if (!drawing.duplicateSelected()) { fail('Select a node first.'); return; }
+            touchCanvas();
+            return;
+        }
+        if (state.file) duplicateLine();
+        else fail('No note open.');
+    }
+
+    // Turning autosave off remembers the delay, so switching it back on returns
+    // to the delay you had chosen instead of a flat 700 ms.
+    let autosaveMemory = prefs.autosaveMs || 700;
+    function toggleAutosave() {
+        if (prefs.autosaveMs) { autosaveMemory = prefs.autosaveMs; prefs.autosaveMs = 0; }
+        else prefs.autosaveMs = autosaveMemory || 700;
+        Q.savePrefs(store, prefs);
+        markSaved(prefs.autosaveMs ? `Autosave ${prefs.autosaveMs}ms` : 'Autosave off — Ctrl+S saves');
+        if (!settingsOverlay.classList.contains('hidden')) renderSettings();
+    }
+
+    // ---------- command palette ----------
+
+    let paletteHits = [], paletteSel = 0;
+
+    const COMMANDS = [
+        { label: 'New note', keys: 'Ctrl+N', run: newNoteFlow },
+        { label: 'New canvas', keys: 'Ctrl+D', run: newCanvasFlow },
+        { label: 'New note from template', keys: 'Ctrl+T', run: openTemplates },
+        { label: 'Open vault folder', keys: 'Ctrl+O', run: pickVault },
+        { label: 'Quick switcher', keys: 'Ctrl+K', run: openSwitcher },
+        { label: 'Save now', keys: 'Ctrl+S', run: saveNow },
+        { label: 'Preview', keys: 'Ctrl+P', run: togglePreview },
+        { label: 'Split editor and preview', keys: 'Ctrl+E', run: toggleSplit },
+        { label: 'Graph view', keys: 'Ctrl+G', run: toggleGraph },
+        { label: 'Frame the graph', keys: '0 in graph', run: () => graph && graph.fit() },
+        { label: 'Database view of this folder', keys: 'Ctrl+Shift+V', run: toggleTable },
+        { label: 'Kanban board of every task', keys: 'Ctrl+Shift+G', run: toggleBoard },
+        { label: 'Edit the table cell under the cursor', keys: 'Ctrl+Shift+A', run: openCellEditor },
+        { label: 'Reload the database view', keys: '', run: () => loadMeta(true).then(renderTable) },
+        { label: 'Outline of this note', keys: 'Ctrl+Shift+O', run: () => switchTab('outline') },
+        { label: 'Tasks panel', keys: 'Alt+2', run: () => switchTab('tasks') },
+        { label: 'Tags panel', keys: 'Alt+3', run: () => switchTab('tags') },
+        { label: 'Links panel', keys: 'Alt+1', run: () => switchTab('links') },
+        { label: 'Find and replace in this note', keys: 'Ctrl+Shift+F', run: openFind },
+        { label: 'Pin or unpin this note', keys: 'Ctrl+Shift+P', run: togglePin },
+        { label: 'Rename this note', keys: 'Ctrl+R', run: startRename },
+        { label: 'Delete this note', keys: '', run: deleteFlow },
+        { label: 'Cycle theme: dark → void → light', keys: 'Ctrl+Shift+T', run: toggleTheme },
+        { label: 'Zen mode', keys: 'Ctrl+Shift+Z', run: toggleZen },
+        { label: 'Larger text', keys: 'Ctrl+Shift+E', run: () => cycleEditorSize(1) },
+        { label: 'Smaller text', keys: 'Ctrl+Shift+W', run: () => cycleEditorSize(-1) },
+        { label: 'Toggle autosave', keys: 'Ctrl+Shift+M', run: toggleAutosave },
+        { label: 'Bold selection', keys: 'Ctrl+Shift+B', run: () => wrapSelection('**', '**') },
+        { label: 'Italic selection', keys: 'Ctrl+Shift+I', run: () => wrapSelection('*', '*') },
+        { label: 'Inline code', keys: 'Ctrl+Shift+C', run: () => wrapSelection('`', '`') },
+        { label: 'Quote this line', keys: 'Ctrl+Shift+Q', run: () => prefixLine('> ') },
+        { label: 'Make this line a list item', keys: 'Ctrl+Shift+L', run: () => prefixLine('- ') },
+        { label: 'Cycle heading level', keys: 'Ctrl+Shift+H', run: cycleHeading },
+        { label: 'Tick or untick this task', keys: 'Ctrl+Enter', run: toggleTaskLine },
+        { label: 'Duplicate line or node', keys: 'Ctrl+Shift+D', run: duplicateSelection },
+        { label: 'Insert today’s date', keys: 'Ctrl+Shift+J', run: insertToday },
+        { label: 'Settings', keys: 'Ctrl+Shift+S', run: openSettings },
+        { label: 'Sort the file tree', run: cycleTreeSort },
+        { label: 'Collapse or expand every folder', run: () => $('tree-collapse').click() },
+        { label: 'Toggle graph labels', keys: 'L in graph', run: toggleGraphLabels },
+        { label: 'Show unresolved links in the graph', keys: 'U in graph', run: toggleGraphUnresolved },
+        { label: 'Colour graph nodes by folder', keys: 'C in graph', run: toggleFolderColors },
+        { label: 'Shuffle the automatic folder colours', run: shufflePalette },
+        { label: 'Reset the folder colours you picked', run: resetFolderColors },
+        { label: 'Filter the graph by tag', keys: 'T in graph', run: () => $('graph-tag').click() },
+        { label: 'Toggle canvas grid snap', run: toggleCanvasSnap },
+        { label: 'Colour the selected node or link', run: () => $('canvas-color').click() },
+        { label: 'Link the selected node to a note', run: () => $('canvas-link').click() }
+    ];
+
+    function openPalette() {
+        palette.classList.remove('hidden');
+        paletteInput.value = '';
+        paletteSel = 0;
+        drawPalette();
+        paletteInput.focus();
+    }
+
+    function hidePalette() {
+        palette.classList.add('hidden');
+        if (!editor.classList.contains('hidden')) editor.focus();
+    }
+
+    function drawPalette() {
+        const q = paletteInput.value.trim();
+        paletteHits = !q ? COMMANDS.slice() : COMMANDS
+            .map(c => ({ c, hit: Q.fuzzy(q, c.label) }))
+            .filter(x => x.hit)
+            .sort((a, b) => b.hit.score - a.hit.score)
+            .map(x => x.c);
+        paletteSel = Math.min(paletteSel, Math.max(0, paletteHits.length - 1));
+        paletteList.textContent = '';
+        if (!paletteHits.length) paletteList.appendChild(el('div', 'empty-note', 'No command matches that'));
+        paletteHits.forEach((c, i) => {
+            const row = el('div', 'switch-item' + (i === paletteSel ? ' selected' : ''));
+            row.appendChild(el('span', undefined, c.label));
+            if (c.keys) row.appendChild(el('span', 'sub', c.keys));
+            row.onclick = () => { paletteSel = i; acceptPalette(); };
+            paletteList.appendChild(row);
+        });
+    }
+
+    function acceptPalette() {
+        const c = paletteHits[paletteSel];
+        hidePalette();
+        if (!c) return;
+        try { c.run(); } catch (e) { fail(e); }
+    }
+
+    paletteInput.addEventListener('input', () => { paletteSel = 0; drawPalette(); });
+    paletteInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') { ev.preventDefault(); hidePalette(); return; }
+        if (ev.key === 'Enter') { ev.preventDefault(); acceptPalette(); return; }
+        if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            paletteSel = Math.min(paletteHits.length - 1, paletteSel + 1);
+            drawPalette();
+        }
+        if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            paletteSel = Math.max(0, paletteSel - 1);
+            drawPalette();
+        }
+    });
+
+    // ---------- chips that drive the canvas and the graph ----------
+
+    const CANVAS_COLORS = Object.keys(window.ZephyrCanvas.palette);
+
+    // The chips that stayed are the ones Settings cannot cover: what the pane does
+    // right now, not how the app behaves. Everything else became a setting.
+    $('toggle-outline').onclick = () => switchTab('outline');
+    $('toggle-zen').onclick = toggleZen;
+    $('pin-file').onclick = togglePin;
+    diskBadge.onclick = () => { if (state.file) openFile(state.file); };
+
+    function settingsOpen() { return !settingsOverlay.classList.contains('hidden'); }
+
+    function toggleCanvasSnap() {
+        prefs.canvasSnap = !prefs.canvasSnap;
+        Q.savePrefs(store, prefs);
+        if (drawing) drawing.setSnap(prefs.canvasSnap);
+        if (settingsOpen()) renderSettings();
+    };
+    $('canvas-duplicate').onclick = duplicateSelection;
+    $('canvas-color').onclick = () => {
+        if (!drawing) return;
+        if (!drawing.selectionKind()) { fail('Select a node or an edge first.'); return; }
+        colorPick = (colorPick + 1) % (CANVAS_COLORS.length + 1);
+        const key = colorPick >= CANVAS_COLORS.length ? null : CANVAS_COLORS[colorPick];
+        drawing.setColor(key);
+        $('canvas-color').textContent = key ? `colour ${key}` : 'colour none';
+    };
+    $('canvas-link').onclick = async () => {
+        if (!drawing) return;
+        if (drawing.selectionKind() === 'edge') { fail('That is an edge, not a node.'); return; }
+        if (drawing.selectionKind() !== 'node') { fail('Select a node first.'); return; }
+        const node = drawing.getData().nodes.find(n => n.id === drawing.selected());
+        const name = await ask('Link this node to a note', node && node.type === 'link' ? node.link : '');
+        if (name === null) return;
+        if (!String(name).trim()) { drawing.unlinkSelected(); return; }
+        drawing.linkSelected(baseName(String(name).trim()));
+    };
+
+    function toggleGraphLabels() {
+        prefs.graphLabels = !prefs.graphLabels;
+        Q.savePrefs(store, prefs);
+        if (graph) graph.setOptions({ labels: prefs.graphLabels });
+        if (settingsOpen()) renderSettings();
+    }
+    function toggleGraphUnresolved() {
+        prefs.graphUnresolved = !prefs.graphUnresolved;
+        Q.savePrefs(store, prefs);
+        renderGraph();
+        if (settingsOpen()) renderSettings();
+    }
+    function toggleFolderColors() {
+        prefs.graphFolderColors = !prefs.graphFolderColors;
+        Q.savePrefs(store, prefs);
+        renderGraph();
+        renderTree();
+        if (settingsOpen()) renderSettings();
+    }
+    // Rotating the wheel re-colours every folder that has no colour of its own.
+    function shufflePalette() {
+        prefs.paletteSeed = (prefs.paletteSeed + 1) % 360;
+        Q.savePrefs(store, prefs);
+        renderGraph();
+        renderTree();
+        if (settingsOpen()) renderSettings();
+    }
+    $('graph-tag').onclick = () => {
+        if (!state.index || !state.index.tags.length) { graphTag = null; renderGraph(); return; }
+        const tags = state.index.tags.map(t => t.tag);
+        const i = tags.indexOf(graphTag);
+        graphTag = i >= tags.length - 1 ? null : tags[i + 1];
+        renderGraph();
+    };
+
+    // ---------- tree sorting and folding ----------
+
+    const TREE_ORDER = ['name', 'mtime', 'words', 'recent'];
+    function cycleTreeSort() {
+        prefs.treeSort = TREE_ORDER[(TREE_ORDER.indexOf(prefs.treeSort) + 1) % TREE_ORDER.length];
+        Q.savePrefs(store, prefs);
+        renderTree();
+        if (settingsOpen()) renderSettings();
+    }
+    $('tree-collapse').onclick = () => {
+        const dirs = state.index
+            ? [...new Set(state.index.files.map(f => folderOf(f.path)).filter(Boolean))]
+            : [];
+        prefs.collapsed = prefs.collapsed.length ? [] : dirs;
+        Q.savePrefs(store, prefs);
+        renderTree();
+    };
+    // ---------- settings ----------
+
+    // Everything the removed chips used to do, plus the things that never had a
+    // button: folder colours, the palette, suggestion popups, the autosave delay.
+    // There is no Apply button — a change lands the moment you make it.
+    function chip(text, active, onclick, title) {
+        const b = el('button', 'chip-btn' + (active ? ' active' : ''), text);
+        if (title) b.title = title;
+        b.onclick = onclick;
+        return b;
+    }
+
+    function settingRow(label, hint, control) {
+        const line = el('div', 'settings-row');
+        const head = el('div', 'settings-label');
+        head.appendChild(el('span', undefined, label));
+        if (hint) head.appendChild(el('span', 'settings-hint', hint));
+        line.appendChild(head);
+        line.appendChild(control);
+        return line;
+    }
+
+    function settingActions(...buttons) {
+        const acts = el('div', 'settings-actions');
+        for (const b of buttons) acts.appendChild(b);
+        return acts;
+    }
+
+    function settingPick(label, hint, options, current, choose) {
+        const sel = el('select', 'settings-select');
+        for (const [value, text] of options) {
+            const opt = el('option', undefined, text);
+            opt.value = value;
+            if (String(value) === String(current)) opt.selected = true;
+            sel.appendChild(opt);
+        }
+        sel.onchange = () => choose(sel.value);
+        return settingRow(label, hint, sel);
+    }
+
+    function folderColourSection(chosen) {
+        const sec = el('div', 'settings-section');
+        sec.appendChild(el('div', 'section-label', 'Folder colours · graph'));
+        if (!state.index) { sec.appendChild(el('div', 'empty-note', 'Open a vault to name its folders.')); return sec; }
+        const folders = Q.folderList(state.index.files.map((f) => ({ folder: folderOf(f.path) })));
+        if (!folders.length) { sec.appendChild(el('div', 'empty-note', 'Every note sits in the vault root.')); return sec; }
+        for (const folder of folders) {
+            const color = Q.folderColorFor(folder, chosen, prefs.paletteSeed);
+            const line = el('div', 'settings-row colour-row');
+            const head = el('div', 'settings-label');
+            const swatch = el('span', 'swatch');
+            swatch.style.background = color;
+            head.appendChild(swatch);
+            head.appendChild(el('span', undefined, folder ? folder.replace(/\//g, ' / ') : 'vault root'));
+            head.appendChild(el('span', 'settings-hint', chosen[folder] ? 'your colour' : 'automatic'));
+            line.appendChild(head);
+            const pick = el('input');
+            pick.type = 'color';
+            pick.className = 'swatch-input';
+            pick.value = color;
+            pick.title = 'Pick a colour for this folder';
+            pick.oninput = () => {
+                Q.setFolderColor(store, state.root, folder, pick.value);
+                renderGraph();
+                renderTree();
+            };
+            line.appendChild(settingActions(
+                pick,
+                chip('reset', false, () => {
+                    Q.clearFolderColor(store, state.root, folder);
+                    renderGraph();
+                    renderTree();
+                    renderSettings();
+                }, 'Give this folder back to its automatic colour')
+            ));
+            sec.appendChild(line);
+        }
+        sec.appendChild(settingRow('Automatic colours', 'unpicked folders get a hue from their name',
+            settingActions(
+                chip('shuffle', false, shufflePalette, 'Give every unpicked folder a new hue'),
+                chip('reset all', false, resetFolderColors, 'Drop every colour you picked')
+            )));
+        return sec;
+    }
+
+    function renderSettings() {
+        const chosen = Q.folderColors(store, state.root);
+        settingsBody.textContent = '';
+
+        const look = el('div', 'settings-section');
+        look.appendChild(el('div', 'section-label', 'Appearance'));
+        look.appendChild(settingPick('Theme', 'Ctrl+Shift+T cycles',
+            Q.THEMES.map((t) => [t, t]), prefs.theme,
+            (v) => { prefs.theme = v; applyChrome(); }));
+        look.appendChild(settingRow('Zen mode', 'Ctrl+Shift+Z · Esc',
+            chip(prefs.zen ? 'on' : 'off', !!prefs.zen, toggleZen, 'Just the note, nothing else')));
+        look.appendChild(settingRow('Editor text', `${prefs.editorSize}px`,
+            settingActions(
+                chip('smaller', false, () => cycleEditorSize(-1), 'Ctrl+Shift+W'),
+                chip('larger', false, () => cycleEditorSize(1), 'Ctrl+Shift+E')
+            )));
+        for (const [label, which] of [['Sidebar width', 'sidebar'], ['Side panel width', 'panel']]) {
+            const lim = Q.PANEL_LIMITS[which];
+            look.appendChild(settingRow(label, `${Q.panelWidth(prefs, which)}px · drag the hairline between the bars`,
+                settingActions(
+                    chip('narrower', false, () => setPanelWidth(which, Q.panelWidth(prefs, which) - 24, true), `Down to ${lim.min}px`),
+                    chip('wider', false, () => setPanelWidth(which, Q.panelWidth(prefs, which) + 24, true), `Up to ${lim.max}px`),
+                    chip('reset', false, () => setPanelWidth(which, lim.default, true), `Back to ${lim.default}px`)
+                )));
+        }
+
+        const editing = el('div', 'settings-section');
+        editing.appendChild(el('div', 'section-label', 'Editing'));
+        editing.appendChild(settingPick('Autosave', 'Ctrl+Shift+M toggles it',
+            [['0', 'off — Ctrl+S only'], ['400', '400 ms'], ['700', '700 ms'], ['1500', '1.5 s'], ['3000', '3 s']],
+            prefs.autosaveMs, (v) => {
+                prefs.autosaveMs = Number(v);
+                if (prefs.autosaveMs) autosaveMemory = prefs.autosaveMs;
+                Q.savePrefs(store, prefs);
+                renderSettings();
+                markSaved(prefs.autosaveMs ? `Autosave ${prefs.autosaveMs}ms` : 'Autosave off — Ctrl+S saves');
+            }));
+        editing.appendChild(settingRow('Link and tag suggestions', 'while typing [[ or #',
+            chip(prefs.suggest ? 'on' : 'off', prefs.suggest, toggleSuggest, 'Note and tag names under the caret')));
+        editing.appendChild(settingPick('Tasks panel shows', 'Alt+2',
+            [['all', 'every open task'], ['note', 'this note only'], ['done', 'finished tasks'], ['undone', 'unfinished tasks']],
+            prefs.taskMode, (v) => {
+                prefs.taskMode = v;
+                Q.savePrefs(store, prefs);
+                renderTasks();
+                renderSettings();
+            }));
+
+        const vault = el('div', 'settings-section');
+        vault.appendChild(el('div', 'section-label', 'Vault'));
+        vault.appendChild(settingPick('File tree order', 'folder heads stay alphabetical',
+            [['name', 'name'], ['mtime', 'last modified'], ['words', 'word count'], ['recent', 'recently opened']],
+            prefs.treeSort, (v) => {
+                prefs.treeSort = v;
+                Q.savePrefs(store, prefs);
+                renderTree();
+                renderSettings();
+            }));
+        vault.appendChild(settingRow('Folded folders', `${prefs.collapsed.length} of them`,
+            chip(prefs.collapsed.length ? 'unfold all' : 'fold all', !!prefs.collapsed.length,
+                () => $('tree-collapse').click(), 'A folder head folds just itself')));
+        vault.appendChild(settingRow('Colour nodes by folder', 'c in the graph',
+            chip(prefs.graphFolderColors ? 'on' : 'off', prefs.graphFolderColors, toggleFolderColors,
+                'One colour per folder, with a legend beside the graph')));
+        vault.appendChild(folderColourSection(chosen));
+
+        const panes = el('div', 'settings-section');
+        panes.appendChild(el('div', 'section-label', 'Graph and canvas'));
+        panes.appendChild(settingRow('Label every node', 'l in the graph',
+            chip(prefs.graphLabels ? 'on' : 'off', prefs.graphLabels, toggleGraphLabels,
+                'Off: only the node you are looking at')));
+        panes.appendChild(settingRow('Unresolved links', 'u in the graph',
+            chip(prefs.graphUnresolved ? 'shown' : 'hidden', prefs.graphUnresolved, toggleGraphUnresolved,
+                'Ghost nodes for notes nobody has written yet')));
+        panes.appendChild(settingRow('Canvas grid snap', '40px grid',
+            chip(prefs.canvasSnap ? 'on' : 'off', prefs.canvasSnap, toggleCanvasSnap,
+                'Align drags and new nodes')));
+
+        settingsBody.appendChild(look);
+        settingsBody.appendChild(editing);
+        settingsBody.appendChild(vault);
+        settingsBody.appendChild(panes);
+    }
+
+    function openSettings() {
+        renderSettings();
+        settingsOverlay.classList.remove('hidden');
+    }
+
+    function hideSettings() { settingsOverlay.classList.add('hidden'); }
+
+    function toggleSuggest() {
+        prefs.suggest = !prefs.suggest;
+        Q.savePrefs(store, prefs);
+        hideSuggestions();
+        if (prefs.suggest) refreshSuggestions();
+        if (settingsOpen()) renderSettings();
+    }
+
+    function resetFolderColors() {
+        if (!state.root) { fail('Open a vault first.'); return; }
+        Q.resetFolderColors(store, state.root);
+        renderGraph();
+        renderTree();
+        if (settingsOpen()) renderSettings();
+    }
+
     function switchTab(tab) {
         state.tab = tab;
         document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
         $('panel-links').classList.toggle('hidden', tab !== 'links');
         $('panel-tasks').classList.toggle('hidden', tab !== 'tasks');
         $('panel-tags').classList.toggle('hidden', tab !== 'tags');
+        $('panel-outline').classList.toggle('hidden', tab !== 'outline');
         if (tab === 'tasks') renderTasks();
         if (tab === 'tags') renderTags();
+        if (tab === 'outline') renderOutline();
+        saveSession();
     }
 
     // ---------- tags ----------
@@ -588,7 +1772,11 @@
         const row = el('div', 'link-item tag-item' + (active ? ' active' : ''));
         row.appendChild(el('span', 'tag', '#' + tag));
         if (count !== undefined) row.appendChild(el('span', 'link-count', String(count)));
-        row.onclick = () => { state.tagFilter = active ? null : tag; renderTags(); };
+        row.onclick = (ev) => {
+            if (ev && ev.shiftKey) { graphTag = tag; renderGraph(); setView('graph'); return; }
+            state.tagFilter = active ? null : tag;
+            renderTags();
+        };
         return row;
     }
 
@@ -609,7 +1797,12 @@
             const chips = el('div', 'tag-chips');
             for (const tag of current.tags) {
                 const chip = el('span', 'tag tag-chip' + (tag === state.tagFilter ? ' active' : ''), '#' + tag);
-                chip.onclick = () => { state.tagFilter = tag; renderTags(); };
+                // Shift-click sends the tag to the graph instead of the note list.
+                chip.onclick = (ev) => {
+                    if (ev && ev.shiftKey) { graphTag = tag; renderGraph(); setView('graph'); return; }
+                    state.tagFilter = tag;
+                    renderTags();
+                };
                 chips.appendChild(chip);
             }
             here.appendChild(chips);
@@ -650,16 +1843,33 @@
         const panel = $('panel-tasks');
         panel.textContent = '';
         if (!state.index) { panel.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
-        const tasks = state.index.tasks;
-        if (!tasks.length) { panel.appendChild(el('div', 'empty-note', 'No `- [ ]` tasks in this vault')); return; }
-        const done = tasks.filter(t => t.done).length;
-        panel.appendChild(el('div', 'task-summary', `${done} of ${tasks.length} done`));
-        const byFile = new Map();
-        for (const t of tasks) {
-            if (!byFile.has(t.file)) byFile.set(t.file, []);
-            byFile.get(t.file).push(t);
+        const modes = [['all', 'all'], ['open', 'open'], ['done', 'done'], ['note', 'this note']];
+        const chips = el('div', 'task-filters');
+        for (const [mode, label] of modes) {
+            const chip = el('button', 'chip-btn' + (prefs.taskMode === mode ? ' active' : ''), label);
+            chip.onclick = () => { prefs.taskMode = mode; Q.savePrefs(store, prefs); renderTasks(); };
+            chips.appendChild(chip);
         }
-        for (const [path, list] of byFile) {
+        panel.appendChild(chips);
+
+        const onNote = prefs.taskMode === 'note';
+        const tasks = Q.taskFilter(state.index.tasks, {
+            mode: onNote ? 'all' : prefs.taskMode,
+            note: onNote ? state.file : null
+        });
+        const all = state.index.tasks;
+        const done = tasks.filter(t => t.done).length;
+        panel.appendChild(el('div', 'task-summary',
+            `${done} shown · ${all.filter(t => t.done).length} of ${all.length} done in the vault`));
+        if (!tasks.length) {
+            panel.appendChild(el('div', 'empty-note',
+                onNote ? 'No `- [ ]` tasks in this note.' : 'No `- [ ]` tasks match this filter.'));
+            return;
+        }
+        // Grouped by file, and the note you are reading leads the list.
+        const groups = Q.groupTasks(tasks).sort((a, b) =>
+            (a[0] === state.file ? -1 : 0) - (b[0] === state.file ? -1 : 0) || a[0].localeCompare(b[0]));
+        for (const [path, list] of groups) {
             const group = el('div', 'task-group');
             group.appendChild(el('div', 'section-label', baseName(path)));
             for (const t of list) {
@@ -670,13 +1880,23 @@
                 const body = el('div');
                 body.appendChild(el('div', 'task-text', t.text || '(empty task)'));
                 row.appendChild(body);
+                // The line number is a button of its own: open the note at that line.
+                const jump = el('button', 'chip-btn task-jump', `line ${t.line}`);
+                jump.title = 'Open this note at line ' + t.line;
+                jump.onclick = (ev) => {
+                    ev.stopPropagation();
+                    openFile(t.file).then(() => scrollEditorToLine(t.line, true));
+                };
+                row.appendChild(jump);
                 row.onclick = async () => {
                     try {
                         await invoke('toggle_task', { path: t.file, line: t.line });
                         if (state.file === t.file) {
                             state.content = await invoke('read_file', { path: t.file });
                             editor.value = state.content;
+                            diskMtime = diskMtimeOf(t.file);
                             markSaved('Saved');
+                            renderPreview();
                         }
                         await refresh(true);
                     } catch (e) { fail(e); }
@@ -684,6 +1904,413 @@
                 group.appendChild(row);
             }
             panel.appendChild(group);
+        }
+    }
+
+    // ---------- database view ----------
+    // Frontmatter keys become columns. The rows come from Rust (get_folder_metadata),
+    // cached against the index scan, so this is a view over data, not a second parser.
+
+    const assetUrls = new Map();
+
+    async function loadMeta(force) {
+        if (!state.root) { state.meta = null; return []; }
+        try {
+            const cache = await invoke('get_folder_metadata', {
+                root: state.root,
+                folder: state.metaFolder || null,
+                force: !!force
+            });
+            state.meta = cache.rows || [];
+        } catch (e) { fail(e); state.meta = null; }
+        return state.meta;
+    }
+
+    function chipButton(label, active, onClick, title) {
+        const chip = el('button', 'chip-btn' + (active ? ' active' : ''), label);
+        if (title) chip.title = title;
+        chip.onclick = (ev) => { ev.stopPropagation(); onClick(); };
+        return chip;
+    }
+
+    function relTime(ms) {
+        const days = Math.round((Date.now() - Number(ms || 0)) / 86400000);
+        if (days <= 0) return 'today';
+        if (days === 1) return 'yesterday';
+        if (days < 30) return `${days}d ago`;
+        return new Date(Number(ms)).toLocaleDateString();
+    }
+
+    function renderTable() {
+        tableView.textContent = '';
+        if (!state.root) { tableView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
+        if (!state.meta) { loadMeta(false).then(renderTable); return; }
+
+        const keys = Q.metaColumns(state.meta, 8);
+        const folders = Q.folderList(state.index ? state.index.files : []);
+        const bar = el('div', 'table-bar');
+        const nav = el('div', 'table-folders');
+        nav.appendChild(chipButton('vault', state.metaFolder === '',
+            () => { state.metaFolder = ''; state.meta = null; renderTable(); }, 'Every note in the vault'));
+        for (const f of folders) {
+            nav.appendChild(chipButton(f.replace(/\//g, ' / '), state.metaFolder === f,
+                () => { state.metaFolder = f; state.meta = null; renderTable(); }, `Notes in ${f} and below`));
+        }
+        bar.appendChild(nav);
+
+        const tools = el('div', 'table-tools');
+        const filter = el('input', 'table-filter');
+        filter.type = 'text';
+        filter.placeholder = 'Filter rows';
+        filter.value = state.metaFilter;
+        filter.oninput = () => { state.metaFilter = filter.value; renderTable(); };
+        tools.appendChild(filter);
+        tools.appendChild(chipButton(state.metaGallery ? 'Gallery' : 'Rows', state.metaGallery,
+            () => { state.metaGallery = !state.metaGallery; renderTable(); }, 'Cards or rows'));
+        tools.appendChild(chipButton('Reload', false,
+            () => loadMeta(true).then(renderTable), 'Re-read every note'));
+        bar.appendChild(tools);
+
+        const sort = el('div', 'table-sort');
+        for (const key of [Q.META_NAME_KEY, '__folder', '__modified', '__words', '__tasks', ...keys]) {
+            const label = key.startsWith('__') ? key.slice(2) : key;
+            sort.appendChild(chipButton(label, state.metaKey === key, () => {
+                if (state.metaKey === key) state.metaDir = -state.metaDir;
+                else { state.metaKey = key; state.metaDir = 1; }
+                renderTable();
+            }, state.metaKey === key ? (state.metaDir === 1 ? 'Ascending — click to flip' : 'Descending — click to flip') : 'Sort by this column'));
+        }
+        sort.appendChild(el('span', 'table-count', `${state.meta.length} notes`));
+        bar.appendChild(sort);
+        tableView.appendChild(bar);
+
+        const shown = Q.metaSort(Q.metaFilter(state.meta, state.metaFilter, keys),
+            state.metaKey || Q.META_NAME_KEY, state.metaDir);
+        if (!shown.length) {
+            tableView.appendChild(el('div', 'empty-note', 'No notes match that filter'));
+            return;
+        }
+        if (state.metaGallery) {
+            const grid = el('div', 'table-gallery');
+            for (const row of shown) grid.appendChild(galleryCard(row, keys));
+            tableView.appendChild(grid);
+            return;
+        }
+        const head = el('div', 'table-row head');
+        head.appendChild(el('span', 'table-cell name', 'name'));
+        for (const key of keys) head.appendChild(el('span', 'table-cell', key));
+        head.appendChild(el('span', 'table-cell num', 'words'));
+        head.appendChild(el('span', 'table-cell num', 'tasks'));
+        head.appendChild(el('span', 'table-cell num', 'edited'));
+        tableView.appendChild(head);
+        for (const row of shown) tableView.appendChild(tableRowEl(row, keys));
+    }
+
+    function tableRowEl(row, keys) {
+        const line = el('div', 'table-row');
+        const name = el('span', 'table-cell name');
+        name.appendChild(el('b', undefined, row.name));
+        if (row.folder) name.appendChild(el('span', 'sub', row.folder.replace(/\//g, ' / ')));
+        line.appendChild(name);
+        for (const key of keys) {
+            const value = Q.metaValue(row, key);
+            const cell = el('span', 'table-cell', value || '·');
+            if (!value) cell.classList.add('blank');
+            cell.title = value ? `${key}: ${value}` : `${key}: not set`;
+            line.appendChild(cell);
+        }
+        line.appendChild(el('span', 'table-cell num', String(row.words)));
+        line.appendChild(el('span', 'table-cell num',
+            row.open_tasks ? `${row.open_tasks} open` : row.done_tasks ? `${row.done_tasks} done` : '—'));
+        line.appendChild(el('span', 'table-cell num', relTime(row.mtime_ms)));
+        line.title = row.path;
+        line.onclick = () => openFile(row.path);
+        return line;
+    }
+
+    function galleryCard(row, keys) {
+        const card = el('div', 'table-card');
+        card.appendChild(el('div', 'table-card-name', row.name));
+        const fields = el('div', 'table-card-fields');
+        for (const key of keys.slice(0, 4)) {
+            const value = Q.metaValue(row, key);
+            if (value) fields.appendChild(el('span', 'table-card-field', `${key}: ${value}`));
+        }
+        if (row.tags.length) fields.appendChild(el('span', 'table-card-field', row.tags.map(t => `#${t}`).join(' ')));
+        if (!fields.childNodes.length) fields.appendChild(el('span', 'sub', 'no frontmatter'));
+        card.appendChild(fields);
+        card.appendChild(el('div', 'table-card-foot',
+            `${row.words} words · ${row.open_tasks} open tasks · ${relTime(row.mtime_ms)}`));
+        card.title = row.path;
+        card.onclick = () => openFile(row.path);
+        return card;
+    }
+
+    // ---------- Kanban hub ----------
+    // Columns come from the 📅 date on each task. Dragging a card rewrites that
+    // date with set_task_due, or ticks the box with toggle_task, on disk.
+
+    function dayOffset(days) {
+        const d = new Date();
+        d.setDate(d.getDate() + days);
+        return d.toISOString().slice(0, 10);
+    }
+    const todayIso = () => dayOffset(0);
+
+    // What landing in a column means: the date the task gets, or nothing.
+    const BOARD_RULES = {
+        overdue: () => dayOffset(-1),
+        today: () => dayOffset(0),
+        upcoming: () => dayOffset(3),
+        backlog: () => null,
+        done: null
+    };
+
+    function renderBoard() {
+        boardView.textContent = '';
+        if (!state.index) { boardView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
+        const tasks = state.index.tasks || [];
+        const today = todayIso();
+        const cols = Q.kanbanColumns(tasks, today);
+
+        const bar = el('div', 'board-bar');
+        bar.appendChild(el('span', 'board-title', 'Kanban'));
+        bar.appendChild(el('span', 'sub', `${tasks.length} tasks · ${today}`));
+        bar.appendChild(el('span', 'sub', 'drag a card between columns'));
+        boardView.appendChild(bar);
+
+        const grid = el('div', 'board-grid');
+        for (const col of Q.KANBAN_COLUMNS) {
+            const cellEl = el('div', 'board-col tone-' + col.tone);
+            cellEl.dataset.col = col.id;
+            const head = el('div', 'board-head');
+            head.appendChild(el('span', undefined, col.label));
+            head.appendChild(el('span', 'board-count', String(cols[col.id].length)));
+            cellEl.appendChild(head);
+            const body = el('div', 'board-body');
+            if (!cols[col.id].length) body.appendChild(el('div', 'empty-note', 'Nothing here'));
+            for (const t of cols[col.id]) body.appendChild(boardCard(t));
+            cellEl.appendChild(body);
+            cellEl.addEventListener('dragover', (ev) => { ev.preventDefault(); cellEl.classList.add('drop-on'); });
+            cellEl.addEventListener('dragleave', () => cellEl.classList.remove('drop-on'));
+            cellEl.addEventListener('drop', async (ev) => {
+                ev.preventDefault();
+                cellEl.classList.remove('drop-on');
+                const path = ev.dataTransfer.getData('text/plain');
+                const line = Number(ev.dataTransfer.getData('text/zephyr-line') || 0);
+                if (!path || !line) return;
+                await moveTask(path, line, col.id);
+            });
+            grid.appendChild(cellEl);
+        }
+        boardView.appendChild(grid);
+    }
+
+    function boardCard(t) {
+        const due = t.due || Q.dueDate(t.text);
+        const card = el('div', 'board-card' + (t.done ? ' done' : ''));
+        card.draggable = true;
+        card.appendChild(el('div', 'board-card-text', t.text || '(empty task)'));
+        const foot = el('div', 'board-card-foot');
+        if (due) foot.appendChild(el('span', 'board-due', `📅 ${due}`));
+        foot.appendChild(el('span', 'sub', baseName(t.file)));
+        card.appendChild(foot);
+        card.title = `${t.file}:${t.line}`;
+        card.onclick = () => openFile(t.file).then(() => scrollEditorToLine(t.line, true));
+        card.addEventListener('dragstart', (ev) => {
+            ev.dataTransfer.setData('text/plain', t.file);
+            ev.dataTransfer.setData('text/zephyr-line', String(t.line));
+            ev.dataTransfer.effectAllowed = 'move';
+            card.classList.add('picked');
+        });
+        card.addEventListener('dragend', () => card.classList.remove('picked'));
+        return card;
+    }
+
+    async function moveTask(path, line, colId) {
+        const rule = BOARD_RULES[colId];
+        try {
+            if (colId === 'done') {
+                const t = (state.index.tasks || []).find(x => x.file === path && x.line === line);
+                if (t && !t.done) await invoke('toggle_task', { path, line });
+            } else if (rule) {
+                await invoke('set_task_due', { path, line, due: rule() });
+            } else {
+                await invoke('set_task_due', { path, line, due: null });
+            }
+            if (state.file === path) {
+                state.content = await invoke('read_file', { path });
+                editor.value = state.content;
+                diskMtime = diskMtimeOf(path);
+                markSaved('Saved');
+                renderPreview();
+            }
+            await refresh(true);
+            notice(colId === 'done' ? 'Task ticked' : `Due date set for the ${colId} column`);
+        } catch (e) { fail(e); }
+    }
+
+    // ---------- visual table-cell editor ----------
+    // A textarea has no cells, so an overlay sits over the one the caret is in and
+    // writes raw Markdown back when you leave it. A hidden mirror of the editor
+    // (same font, padding, width) measures where that cell really is, wrapped
+    // lines and all.
+
+    const mirror = el('div', 'mirror');
+    wrapper.appendChild(mirror);
+
+    function measureCell(cell) {
+        const style = getComputedStyle(editor);
+        mirror.style.font = style.font;
+        mirror.style.padding = style.padding;
+        mirror.style.width = `${editor.clientWidth}px`;
+        mirror.style.transform = `translateY(${-editor.scrollTop}px)`;
+        mirror.textContent = '';
+        const lines = editor.value.split('\n');
+        const lineStart = Q.lineBounds(editor.value, cell.start).start;
+        for (let i = 0; i < cell.line; i++) {
+            const row = el('div', 'mirror-line');
+            if (i === cell.line - 1) {
+                const from = cell.start - lineStart, to = cell.end - lineStart;
+                row.appendChild(document.createTextNode(lines[i].slice(0, from)));
+                const span = el('span', 'mirror-cell');
+                span.textContent = lines[i].slice(from, to);
+                row.appendChild(span);
+                row.appendChild(document.createTextNode(lines[i].slice(to)));
+            } else {
+                row.textContent = lines[i];
+            }
+            mirror.appendChild(row);
+        }
+        const span = mirror.lastChild.querySelector('.mirror-cell');
+        const r = span.getBoundingClientRect();
+        const base = wrapper.getBoundingClientRect();
+        return { left: r.left - base.left, top: r.top - base.top, width: r.width, height: r.height };
+    }
+
+    function openCellEditor() {
+        if (state.canvas || !state.file) { notice('Open a note first.'); return; }
+        const cell = Q.tableBlockAt(editor.value, editor.selectionStart);
+        if (!cell) { notice('The cursor is not inside a table cell.'); return; }
+        const box = measureCell(cell);
+        cellEdit.value = cell.value;
+        cellEdit.dataset.start = String(cell.start);
+        cellEdit.dataset.end = String(cell.end);
+        cellEdit.style.left = `${box.left}px`;
+        cellEdit.style.top = `${box.top}px`;
+        cellEdit.style.width = `${Math.max(120, box.width)}px`;
+        cellEdit.style.minHeight = `${Math.max(26, box.height)}px`;
+        cellEdit.classList.remove('hidden');
+        cellEdit.focus();
+        cellEdit.select();
+    }
+
+    function closeCellEditor(commit) {
+        if (cellEdit.classList.contains('hidden')) return;
+        const start = Number(cellEdit.dataset.start);
+        const end = Number(cellEdit.dataset.end);
+        cellEdit.classList.add('hidden');
+        if (!commit) { editor.focus(); return; }
+        if (editor.value.slice(start, end) === cellEdit.value) { editor.focus(); return; }
+        editor.value = Q.replaceTableCell(editor.value, start, end, cellEdit.value);
+        editor.selectionStart = editor.selectionEnd = start;
+        editor.dispatchEvent(new Event('input'));   // autosave, preview, outline
+        editor.focus();
+    }
+
+    cellEdit.addEventListener('keydown', (ev) => {
+        ev.stopPropagation();   // typing into a cell is not a keyboard shortcut
+        if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); closeCellEditor(true); }
+        if (ev.key === 'Escape') { ev.preventDefault(); closeCellEditor(false); }
+    });
+    cellEdit.addEventListener('blur', () => closeCellEditor(true));
+    editor.addEventListener('click', () => {
+        // Clicking inside a cell opens the editor over it; clicking outside one
+        // leaves the plain text cursor alone.
+        if (!cellEdit.classList.contains('hidden')) return;
+        if (!Q.tableBlockAt(editor.value, editor.selectionStart)) return;
+        openCellEditor();
+    });
+
+    // ---------- attachments ----------
+    // Pasting an image saves it beside the note and drops a ![](...) at the cursor.
+
+    const MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024;   // MAX_ATTACHMENT_BYTES in lib.rs
+
+    function fileToBase64(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+                const text = String(reader.result);
+                resolve(text.startsWith('base64,') ? text.slice(7) : text);
+            };
+            reader.onerror = () => reject(reader.error || new Error('Could not read that file'));
+            reader.readAsDataURL(file);
+        });
+    }
+
+    async function savePastedFile(file) {
+        if (!/^image\//i.test(file.type || '')) { notice(`Skipped ${file.name}: not an image`); return; }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+            fail(`That image is ${Math.round(file.size / 1024)} KB (max 6 MB).`);
+            return;
+        }
+        try {
+            const hit = await invoke('save_attachment', {
+                note: state.file, name: file.name || 'paste', data: await fileToBase64(file)
+            });
+            insertAtCaret(`![](${hit.rel})`);
+            notice(`Attached ${hit.rel} (${Math.round(hit.bytes / 1024)} KB)`);
+            renderPreview();
+        } catch (e) { fail(e); }
+    }
+
+    // Plain text pastes keep the browser's default behaviour; files become assets.
+    editor.addEventListener('paste', async (ev) => {
+        const files = ev.clipboardData && ev.clipboardData.files;
+        if (!files || !files.length) return;
+        if (!state.file) { ev.preventDefault(); fail('Open a note before pasting an image.'); return; }
+        ev.preventDefault();
+        for (const file of files) await savePastedFile(file);
+    });
+
+    // A Markdown image path is relative to the note that holds it, and lib.rs only
+    // takes absolute vault paths, so the two are joined here. Anything climbing out
+    // of the vault returns null and is reported as unreadable instead of tried.
+    function assetPath(src) {
+        const base = String(state.file).split(/[ /\\]/).filter(Boolean);
+        base.pop();
+        for (const part of String(src).split('/')) {
+            if (!part || part === '.') continue;
+            if (part === '..') {
+                if (!base.length) return null;
+                base.pop();
+                continue;
+            }
+            base.push(part);
+        }
+        return base.length ? base.join('/') : null;
+    }
+
+    async function loadAssets(root) {
+        if (!TAURI || !state.file) return;
+        const imgs = [...root.querySelectorAll('img')].filter((i) => {
+            const src = i.getAttribute('src') || '';
+            return src && !/^(https?:|data:)/i.test(src);
+        });
+        for (const img of imgs) {
+            const src = img.getAttribute('src');
+            const cached = assetUrls.get(src);
+            if (cached) { img.src = cached; continue; }
+            try {
+                const asset = await invoke('read_asset', { path: assetPath(src) });
+                const url = `data:${asset.mime};base64,${asset.data}`;
+                assetUrls.set(src, url);
+                img.src = url;
+            } catch (e) {
+                img.classList.add('missing');
+                img.title = `Cannot read ${src}: ${e}`;
+            }
         }
     }
 
@@ -742,6 +2369,7 @@
             state.file = path;
             fileTitle.textContent = baseName(path);
             canvasNameBtn.textContent = baseName(path);
+            document.title = 'Zephyr — ' + baseName(path);
             await refresh(true);
         } catch (e) { fail(e); }
     }
@@ -805,17 +2433,30 @@
                 head.appendChild(el('span', undefined, baseName(hit.file)));
                 head.appendChild(el('span', 'result-score', String(hit.score)));
                 item.appendChild(head);
-                const line = el('div', 'result-line');
-                const text = (hit.matches[0] && hit.matches[0].text) || hit.name;
-                const idx = text.toLowerCase().indexOf(term.toLowerCase());
-                if (idx >= 0) {
-                    line.appendChild(document.createTextNode(text.slice(0, idx)));
-                    line.appendChild(el('b', undefined, text.slice(idx, idx + term.length)));
-                    line.appendChild(document.createTextNode(text.slice(idx + term.length)));
-                } else {
-                    line.textContent = text;
+                // Every matching line, numbered: clicking lands the editor on that
+                // line instead of the top of the file.
+                const shown = Q.matchLines(hit, term, 3);
+                if (!shown.length) {
+                    const line = el('div', 'result-line');
+                    line.textContent = hit.name;
+                    item.appendChild(line);
                 }
-                item.appendChild(line);
+                for (const m of shown) {
+                    const line = el('div', 'result-line');
+                    line.appendChild(el('span', 'result-ln', String(m.line)));
+                    if (m.idx >= 0) {
+                        line.appendChild(document.createTextNode(m.text.slice(0, m.idx)));
+                        line.appendChild(el('b', undefined, m.text.slice(m.idx, m.idx + term.length)));
+                        line.appendChild(document.createTextNode(m.text.slice(m.idx + term.length)));
+                    } else {
+                        line.appendChild(document.createTextNode(m.text));
+                    }
+                    line.onclick = (ev) => {
+                        ev.stopPropagation();
+                        openFile(hit.file).then(() => scrollEditorToLine(m.line, true));
+                    };
+                    item.appendChild(line);
+                }
                 item.onclick = () => openFile(hit.file);
                 results.appendChild(item);
             }
@@ -855,11 +2496,20 @@
     }
 
     function filterSwitcher(query) {
+        const pinned = Q.pins(store, state.root);
+        const recent = Q.recentPaths(store, state.root);
         const scored = [];
         for (const f of state.index.files) {
             const name = baseName(f.name);
             const hit = fuzzy(query, name);
-            if (hit) scored.push({ path: f.path, name, words: f.words, score: hit.score + f.words * 0.01, marks: hit.marks });
+            if (!hit) continue;
+            // Word count is a mild tie-break; pinned notes lead and recently opened
+            // ones beat everything else.
+            const rank = recent.indexOf(f.path);
+            scored.push({
+                path: f.path, name, words: f.words, pinned: pinned.has(f.path), marks: hit.marks,
+                score: hit.score + f.words * 0.01 + (pinned.has(f.path) ? 3000 : 0) + (rank >= 0 ? 200 - rank * 8 : 0)
+            });
         }
         scored.sort((a, b) => b.score - a.score);
         switcherHits = scored.slice(0, 40);
@@ -885,6 +2535,7 @@
                 label.textContent = hit.name;
             }
             row.appendChild(label);
+            if (hit.pinned) row.appendChild(el('span', 'pin', '●'));
             row.appendChild(el('span', 'sub', `${hit.words} words`));
             row.onclick = () => { switcher.classList.add('hidden'); openFile(hit.path); };
             switcherList.appendChild(row);
@@ -968,21 +2619,47 @@
     editor.addEventListener('input', () => {
         markDirty();
         updateEditorStats();
+        refreshSuggestions();
         clearTimeout(saveTimer);
-        saveTimer = setTimeout(saveNow, 700);
-        if (state.view === 'split') {
+        // Autosave is a preference: some people want the disk to follow them, some
+        // want nothing written until they say so.
+        if (prefs.autosaveMs > 0) saveTimer = setTimeout(saveNow, prefs.autosaveMs);
+        if (state.view === 'split' || state.view === 'preview') {
             clearTimeout(previewTimer);
             previewTimer = setTimeout(renderPreview, 260);
         }
+        clearTimeout(outlineTimer);
+        outlineTimer = setTimeout(renderOutline, 500);
     });
 
+    editor.addEventListener('click', updateCaret);
+    editor.addEventListener('keyup', () => { updateCaret(); refreshSuggestions(); });
+    editor.addEventListener('blur', hideSuggestions);
+    editor.addEventListener('scroll', () => { if (!suggest.classList.contains('hidden')) drawSuggestions(); });
+
     editor.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey) {
+        if (!suggest.classList.contains('hidden') && suggestKey(ev)) return;
+        if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); toggleTaskLine(); return; }
+        if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && applyFormat(ev)) { ev.preventDefault(); return; }
+        // Tab indents the whole selection; Shift+Tab takes it back off.
+        if (ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             ev.preventDefault();
-            const start = editor.selectionStart;
-            editor.value = editor.value.slice(0, start) + '  ' + editor.value.slice(editor.selectionEnd);
-            editor.selectionStart = editor.selectionEnd = start + 2;
+            const edit = ev.shiftKey
+                ? Q.outdentLines(editor.value, editor.selectionStart, editor.selectionEnd)
+                : (editor.selectionEnd > editor.selectionStart
+                    ? Q.indentLines(editor.value, editor.selectionStart, editor.selectionEnd)
+                    : null);
+            if (edit) {
+                editor.value = edit.text;
+                editor.selectionStart = edit.selStart;
+                editor.selectionEnd = edit.selEnd;
+            } else {
+                const start = editor.selectionStart;
+                editor.value = editor.value.slice(0, start) + '  ' + editor.value.slice(editor.selectionEnd);
+                editor.selectionStart = editor.selectionEnd = start + 2;
+            }
             editor.dispatchEvent(new Event('input'));
+            updateCaret();
             return;
         }
         if (ev.key === 'Enter' && !ev.ctrlKey && !ev.shiftKey) {
@@ -1036,24 +2713,71 @@
     });
 
     document.querySelectorAll('.overlay').forEach((o) => {
-        o.addEventListener('mousedown', (ev) => { if (ev.target === o) o.classList.add('hidden'); });
+        o.addEventListener('mousedown', (ev) => {
+            if (ev.target !== o) return;
+            // The dialog's backdrop means cancel. Hiding it alone would leave the
+            // await in deleteFlow / ask hanging on a promise nobody can settle.
+            if (o.id === 'modal') { if (closeDialog) closeDialog(); return; }
+            o.classList.add('hidden');
+        });
     });
 
     document.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape') {
+            // The cell editor sits on top of the page, so it is the first thing Esc closes.
+            if (!cellEdit.classList.contains('hidden')) { closeCellEditor(false); return; }
+            // Esc dismisses a dialog exactly like Cancel does.
+            if (!$('modal').classList.contains('hidden')) { if (closeDialog) closeDialog(); return; }
+            if (settingsOpen()) { hideSettings(); return; }
             switcher.classList.add('hidden');
             templateMenu.classList.add('hidden');
-            if (state.view === 'graph') {
+            if (!palette.classList.contains('hidden')) { hidePalette(); return; }
+            if (!findBar.classList.contains('hidden')) { hideFind(); return; }
+            if (prefs.zen) { toggleZen(); return; }
+            if (state.view === 'graph' || state.view === 'table' || state.view === 'board') {
                 state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
                 applyView();
                 return;
             }
             if (state.canvas && drawing) drawing.select(null);
             if (editor.classList.contains('hidden') && !preview.classList.contains('hidden')) setView('edit');
+            hideSuggestions();
             return;
         }
+
+        // Alt+1..4 reach the panel tabs without touching the mouse.
+        if (ev.altKey && !(ev.ctrlKey || ev.metaKey)) {
+            const tab = ['links', 'tasks', 'tags', 'outline'][Number(ev.key) - 1];
+            if (tab) { ev.preventDefault(); switchTab(tab); return; }
+        }
+
+        // Bare letters drive the graph while it is on screen.
+        if (state.view === 'graph' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+            switch (ev.key.toLowerCase()) {
+                case 'l': ev.preventDefault(); toggleGraphLabels(); return;
+                case 'u': ev.preventDefault(); toggleGraphUnresolved(); return;
+                case 'c': ev.preventDefault(); toggleFolderColors(); return;
+                case 't': ev.preventDefault(); $('graph-tag').click(); return;
+                default: return;
+            }
+        }
+
         if (!(ev.ctrlKey || ev.metaKey)) return;
         if (!switcher.classList.contains('hidden') || !templateMenu.classList.contains('hidden') || !$('modal').classList.contains('hidden')) return;
+        if (ev.shiftKey) {
+            // Ctrl+Shift+<letter> is the QoL layer; palette letters stay theirs.
+            if (ev.key.toLowerCase() === 's') {
+                ev.preventDefault();
+                if (settingsOpen()) hideSettings(); else openSettings();
+                return;
+            }
+            if (ev.key.toLowerCase() === 'z') { ev.preventDefault(); toggleZen(); return; }
+            if (ev.key.toLowerCase() === 'v') { ev.preventDefault(); toggleTable(); return; }
+            if (ev.key.toLowerCase() === 'g') { ev.preventDefault(); toggleBoard(); return; }
+            if (ev.key.toLowerCase() === 'a') { ev.preventDefault(); openCellEditor(); return; }
+            if (applyFormat(ev)) { ev.preventDefault(); return; }   // 'd' already lives in applyFormat
+            return;
+        }
         switch (ev.key.toLowerCase()) {
             case 's': ev.preventDefault(); saveNow(); break;
             case 'n': ev.preventDefault(); newNoteFlow(); break;
@@ -1076,12 +2800,43 @@
     $('toggle-preview').onclick = togglePreview;
     $('toggle-split').onclick = toggleSplit;
     $('toggle-graph').onclick = toggleGraph;
+    $('toggle-table').onclick = toggleTable;
+    $('toggle-board').onclick = toggleBoard;
     $('templates').onclick = openTemplates;
     $('rename-file').onclick = startRename;
     $('delete-file').onclick = deleteFlow;
     document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchTab(t.dataset.tab); });
 
+    applyChrome();
+    attachResizer($('resize-sidebar'), 'sidebar');
+    attachResizer($('resize-panel'), 'panel');
+    $('open-settings').onclick = openSettings;
+    $('settings-close').onclick = hideSettings;
+    // Clicking the dim backdrop, but not the panel itself, closes it.
+    settingsOverlay.onclick = (ev) => { if (ev.target === settingsOverlay) hideSettings(); };
     updateEditorStats();
     switchTab('links');
     applyView();
+
+    // The watcher in Rust reports real disk changes through vault-changed; a slow
+    // poll stays as the fallback for a window without the event API (the harness).
+    function quiet() {
+        return $('modal').classList.contains('hidden') && switcher.classList.contains('hidden')
+            && templateMenu.classList.contains('hidden') && palette.classList.contains('hidden')
+            && cellEdit.classList.contains('hidden');
+    }
+    if (TAURI && TAURI.event && TAURI.event.listen) {
+        TAURI.event.listen('vault-changed', () => {
+            clearTimeout(metaTimer);
+            metaTimer = setTimeout(() => {
+                if (!quiet()) return;
+                refresh(false).catch(() => {});
+                checkDisk().catch(() => {});
+            }, 140);
+        }).catch(() => {});
+    }
+    setInterval(() => {
+        if (!quiet()) return;
+        checkDisk().catch(() => {});
+    }, 15000);
 })();

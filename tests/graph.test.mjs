@@ -1,7 +1,9 @@
 // Dev-side probe of src/graph.js: drives the graph canvas's mouse/wheel/keyboard
 // handlers against a fake canvas, so camera pan, zoom-to-cursor, fit, node drag
 // and node-click-to-open are checked without a browser.
-// Run: node tests/graph.test.mjs
+// Run: node --test tests/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -14,8 +16,13 @@ const ctx = {
     fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left',
     setTransform() {}, clearRect() {}, fillRect() {},
     beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
-    arc() {}, setLineDash() {}, fillText() {}
+    arc() {}, setLineDash() {}, fillText() {},
+    measureText: (text) => ({ width: String(text).length * 6 })
 };
+// Record every colour draw() paints with, so a theme change is observable.
+const painted = [];
+Object.defineProperty(ctx, 'fillStyle', { get: () => '', set: (v) => painted.push(v) });
+
 const canvas = {
     getContext: () => ctx,
     addEventListener: (type, fn) => { listeners[type] = fn; },
@@ -24,8 +31,21 @@ const canvas = {
 };
 
 globalThis.window = { devicePixelRatio: 1, addEventListener: () => {}, removeEventListener: () => {} };
-// The force simulation is irrelevant to these checks; do not run its loop.
-globalThis.requestAnimationFrame = () => 1;
+// Dragging keeps going when the pointer leaves the canvas, so the graph also
+// listens on document. This stub records those handlers.
+const docListeners = {};
+globalThis.document = {
+    addEventListener: (type, fn) => { docListeners[type] = fn; },
+    removeEventListener: () => {}
+};
+// Animation frames are queued rather than run on their own, so a check can ask
+// for exactly one frame with rafFlush().
+const rafQueue = [];
+const rafFlush = () => {
+    const frame = rafQueue.splice(0, rafQueue.length);
+    for (const fn of frame) fn(16);
+};
+globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
 
 new Function(src)();
 
@@ -35,6 +55,7 @@ const api = globalThis.window.ZephyrGraph.create(canvas, (node) => { opened = no
 function fire(type, ev) {
     listeners[type]({ preventDefault: () => {}, ...ev });
 }
+const fireDoc = (type, ev) => docListeners[type]({ preventDefault: () => {}, ...ev });
 const cam = () => api.camera();
 const screen = (x, y) => {
     const c = cam();
@@ -45,10 +66,10 @@ const nodes = (n) => Array.from({ length: n }, (_, i) => ({
     id: `n${i}`, name: `note${i}`, path: `note${i}.md`, degree: i % 4, unresolved: i === 5
 }));
 
-let failures = 0;
+// Conditions are evaluated where the check is written, so probes that poke the
+// graph between checks keep their meaning when node:test runs the bodies later.
 function check(label, cond, detail = '') {
-    if (!cond) { failures++; console.log(`FAIL ${label}${detail ? ' — ' + detail : ''}`); }
-    else console.log(`ok   ${label}`);
+    test(label, () => { assert.ok(cond, detail ? `${label} — ${detail}` : label); });
 }
 
 api.setData(nodes(6), [{ from: 'n0', to: 'n1' }, { from: 'n1', to: 'n2' }, { from: 'n1', to: 'n9' }]);
@@ -154,5 +175,177 @@ check('capped graph still frames', api.positions().every(p => {
     return s.x >= 0 && s.x <= W && s.y >= 0 && s.y <= H;
 }), JSON.stringify(cam()));
 
-console.log(failures ? `\n${failures} graph check(s) failed` : '\nall graph checks passed');
-process.exit(failures ? 1 : 0);
+// ---------- QoL: labels, a hover card, and a theme that repaints ----------
+
+api.setOptions({ labels: true, tooltip: false });
+check('options round-trip', api.options().labels === true && api.options().tooltip === false, JSON.stringify(api.options()));
+api.setOptions({ labels: false });
+check('labels can be turned back off', api.options().labels === false);
+
+api.setData(nodes(6), [{ from: 'n0', to: 'n1' }]);
+api.fit();
+check('nodeCount reports the loaded nodes', api.nodeCount() === 6, String(api.nodeCount()));
+const hoverSpot = screen(pos('n3').x, pos('n3').y);
+fire('mousemove', { clientX: hoverSpot.x, clientY: hoverSpot.y });
+const info = api.hoverInfo();
+check('hover reports the node under the cursor', info && info.id === 'n3', JSON.stringify(info));
+check('hover reports its degree', info && info.degree === 3, JSON.stringify(info));
+fire('mousemove', { clientX: W - 4, clientY: H - 4 });
+check('hover clears when the cursor leaves the nodes', api.hoverInfo() === null, JSON.stringify(api.hoverInfo()));
+
+const beforeTheme = api.positions();
+painted.length = 0;
+api.setTheme({ bg: '#f5f7fa', node: '#2b333c' });
+check('a light theme repaints the graph', painted.includes('#f5f7fa'), painted.slice(0, 6).join(' '));
+check('a theme change leaves the layout alone',
+    api.positions().every((p, i) => p.x === beforeTheme[i].x && p.y === beforeTheme[i].y));
+
+// ---------- dragging, without the stutter ----------
+
+api.setData(nodes(6), [{ from: 'n0', to: 'n1' }]);
+api.fit();
+const dragWas = pos('n2');
+const dragAt = screen(dragWas.x, dragWas.y);
+fire('mousedown', { clientX: dragAt.x, clientY: dragAt.y });
+fire('mousemove', { clientX: dragAt.x + 70, clientY: dragAt.y + 20 });
+check('the node waits for a frame instead of every mouse event',
+    pos('n2').x === dragWas.x && api.dragging(), JSON.stringify({ was: dragWas.x, now: pos('n2').x }));
+rafFlush();
+check('that frame moves the node to the pointer exactly',
+    Math.abs(pos('n2').x - (dragWas.x + 70 / cam().scale)) < 0.01 &&
+    Math.abs(pos('n2').y - (dragWas.y + 20 / cam().scale)) < 0.01,
+    JSON.stringify({ was: dragWas, now: pos('n2') }));
+fireDoc('mousemove', { clientX: dragAt.x + 140, clientY: dragAt.y - 30 });
+rafFlush();
+check('dragging keeps working when the pointer leaves the canvas',
+    Math.abs(pos('n2').x - (dragWas.x + 140 / cam().scale)) < 0.01, JSON.stringify(pos('n2')));
+fireDoc('mouseup', { clientX: dragAt.x + 140, clientY: dragAt.y - 30 });
+check('the drag also ends outside the canvas', api.dragging() === null, JSON.stringify(api.dragging()));
+
+// ---------- folder colours ----------
+
+const folderNodes = nodes(6).map((n, i) => ({
+    ...n,
+    folder: i === 5 ? '' : i < 4 ? 'work' : 'play',
+    color: i === 5 ? '#7f8b95' : i < 4 ? '#2f8f6b' : '#b8582f'
+}));
+api.setData(folderNodes, [{ from: 'n0', to: 'n1' }]);
+api.setOptions({ folderColors: true, legend: true });
+check('folder colours are painted', painted.includes('#2f8f6b') && painted.includes('#b8582f'),
+    painted.slice(-14).join(' '));
+const legend = api.legend();
+check('the legend lists the busiest folder first',
+    legend.length === 3 && legend[0].label === 'work' && legend[0].count === 4 && legend[0].color === '#2f8f6b',
+    JSON.stringify(legend));
+check('the legend counts every folder',
+    legend.map((e) => `${e.label}:${e.count}`).join(' ') === 'work:4 play:1 (outside the vault):1',
+    JSON.stringify(legend));
+check('links to notes nobody has written get their own legend entry',
+    legend.some((e) => e.label === '(outside the vault)'), JSON.stringify(legend));
+painted.length = 0;
+api.setOptions({ folderColors: false });
+check('turning folder colours off stops painting them',
+    !painted.includes('#2f8f6b') && api.legend().length === 0, `${painted.slice(0, 8).join(' ')} | ${JSON.stringify(api.legend())}`);
+
+// ---------- physics handed to the backend ----------
+// A graph given a sim asks for one tick per frame and stops running its own
+// step(); a sim that refuses or answers with nothing hands the physics back.
+const backendCalls = { seeds: [], ticks: [], stops: 0 };
+const fakeSim = {
+    live: true,
+    async seed(ids, edges, positions) {
+        backendCalls.seeds.push({ ids, edges, positions });
+        return { positions: [0, 0, 40, 30, -30, 60], alpha: 0.4 };
+    },
+    async tick(hold) {
+        backendCalls.ticks.push(hold);
+        // Three ticks is enough to prove it keeps asking; then it settles.
+        return { positions: [1, 1, 41, 31, -29, 61], alpha: backendCalls.ticks.length >= 3 ? 0 : 0.3 };
+    },
+    async stop() { backendCalls.stops++; }
+};
+const settle = async () => { for (let i = 0; i < 4; i++) await Promise.resolve(); };
+const world = (sx, sy) => { const c = cam(); return { x: sx / c.scale + c.x, y: sy / c.scale + c.y }; };
+const pending = () => rafQueue.length;
+// This graph has its own camera, so its own screen/world conversion.
+const bScreen = (x, y) => { const c = backend0.camera(); return { x: (x - c.x) * c.scale, y: (y - c.y) * c.scale }; };
+const bWorld = (sx, sy) => { const c = backend0.camera(); return { x: sx / c.scale + c.x, y: sy / c.scale + c.y }; };
+
+rafQueue.length = 0;   // frames the earlier graph left queued are not this graph's
+const backend0 = globalThis.window.ZephyrGraph.create(canvas, () => {}, fakeSim);
+const backend = backend0;
+check('a sim is reported as the backend', backend.backend() === 'rust', backend.backend());
+backend.setData(nodes(3), [{ from: 'n0', to: 'n1' }, { from: 'n1', to: 'n2' }]);
+check('the first frame is queued', pending() === 1, `queued ${pending()}`);
+rafFlush();
+await settle();
+check('the backend is seeded with flat index pairs',
+    backendCalls.seeds.length === 1 && backendCalls.seeds[0].edges.join(',') === '0,1,1,2',
+    JSON.stringify(backendCalls.seeds));
+check('the seed carries every node id', backendCalls.seeds[0].ids.join(',') === 'n0,n1,n2');
+check('seeded positions land on the nodes',
+    backend.positions()[0].x === 0 && backend.positions()[1].y === 30 && backend.positions()[2].x === -30,
+    JSON.stringify(backend.positions()));
+check('the canvas runs no physics of its own while the backend is live',
+    backendCalls.ticks.length === 0, `${backendCalls.ticks.length} ticks`);
+
+// Dragging pins the node by index, in world space, and keeps asking for frames.
+const heldPoint = bScreen(backend.positions()[0].x, backend.positions()[0].y);
+fire('mousedown', { clientX: heldPoint.x, clientY: heldPoint.y });
+fireDoc('mousemove', { clientX: heldPoint.x + 30, clientY: heldPoint.y + 20 });
+check('the drag waits for a frame', pending() === 1, `queued ${pending()}`);
+check('the graph knows a node is being dragged', backend.dragging() !== null, JSON.stringify(backend.dragging()));
+rafFlush();
+await settle();
+const held = backendCalls.ticks[backendCalls.ticks.length - 1];
+const want = bWorld(heldPoint.x + 30, heldPoint.y + 20);
+check('the held node is its index and the pointer in world space',
+    Array.isArray(held) && held[0] === 0 && Math.abs(held[1] - want.x) < 1.5 && Math.abs(held[2] - want.y) < 1.5,
+    JSON.stringify({ held, want }));
+fireDoc('mouseup', {});
+await settle();
+const afterUp = backendCalls.ticks.length;
+rafFlush();
+await settle();
+check('energy keeps the backend ticking', backendCalls.ticks.length > afterUp, `${afterUp} -> ${backendCalls.ticks.length}`);
+rafFlush();
+await settle();
+check('the layout settles and stops asking for frames', backendCalls.ticks.length >= 3 && pending() === 0,
+    `${backendCalls.ticks.length} ticks, ${pending()} queued`);
+
+// The old canvas budget of 380 is gone with the spatial hash: 420 nodes arrive
+// whole, and only graphs past 4000 are trimmed, keeping the busiest nodes.
+backend.setData(nodes(420), []);
+check('420 nodes arrive whole', backend.nodeCount() === 420, `got ${backend.nodeCount()}`);
+backend.setData(nodes(4300), []);
+check('only graphs past 4000 are trimmed', backend.nodeCount() === 4000, `got ${backend.nodeCount()}`);
+check('the trim keeps the busiest nodes',
+    backend.positions().every((p) => {
+        const i = Number(p.id.slice(1));
+        return i % 4 !== 0 || i <= 3696;
+    }), JSON.stringify(backend.positions().slice(0, 4)));
+
+// A backend that refuses must not hang the canvas.
+const broken = {
+    calls: 0,
+    live: true,
+    async seed() { broken.calls++; throw new Error('no backend'); },
+    async tick() { broken.calls++; throw new Error('no backend'); },
+    async stop() { broken.calls++; }
+};
+rafQueue.length = 0;
+const fallback = globalThis.window.ZephyrGraph.create(canvas, () => {}, broken);
+fallback.setData(nodes(4), [{ from: 'n0', to: 'n1' }]);
+rafFlush();
+await settle();
+check('a refused seed hands the physics back to the canvas', fallback.backend() === 'local', fallback.backend());
+rafFlush();
+await settle();
+check('the local layout still moves',
+    fallback.positions()[0].x !== fallback.positions()[1].x,
+    JSON.stringify(fallback.positions()));
+// Once the seed fails the canvas steps on its own and never asks again.
+check('the dead backend is asked exactly once', broken.calls === 1, `${broken.calls} calls`);
+rafQueue.length = 0;   // leave no frame pending when the file finishes
+
+

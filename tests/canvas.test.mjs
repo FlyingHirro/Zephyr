@@ -1,6 +1,8 @@
 // Dev-side probe of src/canvas.js: drives the editor's mouse handlers against a
 // fake canvas, so resize / link / delete behaviour is checked without a browser.
-// Run: node tests/canvas.test.mjs
+// Run: node --test tests/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
@@ -16,6 +18,10 @@ const ctx = {
     save() {}, restore() {}, translate() {}, rotate() {}, clip() {},
     measureText: (s) => ({ width: String(s).length * 6 })
 };
+// Record every colour draw() paints with, so a theme change is observable.
+const painted = [];
+Object.defineProperty(ctx, 'fillStyle', { get: () => '', set: (v) => painted.push(v) });
+
 const canvas = {
     getContext: () => ctx,
     addEventListener: (type, fn) => { listeners[type] = fn; },
@@ -38,10 +44,10 @@ const screen = (x, y) => {
 };
 const doc = () => api.getData();
 
-let failures = 0;
+// Conditions are evaluated where the check is written, so probes that select or
+// move things between checks keep their meaning when node:test runs the bodies.
 function check(label, cond, detail = '') {
-    if (!cond) { failures++; console.log(`FAIL ${label}${detail ? ' — ' + detail : ''}`); }
-    else console.log(`ok   ${label}`);
+    test(label, () => { assert.ok(cond, detail ? `${label} — ${detail}` : label); });
 }
 
 api.setData({
@@ -110,5 +116,83 @@ const spot = { x: 500, y: 400 };
 fire('dblclick', { clientX: (spot.x - cam2.x) * cam2.scale, clientY: (spot.y - cam2.y) * cam2.scale });
 check('double-click asks for a new node at that world point', added && added.x === spot.x && added.y === spot.y, JSON.stringify(added));
 
-console.log(failures ? `\n${failures} canvas check(s) failed` : '\nall canvas checks passed');
-process.exit(failures ? 1 : 0);
+// ---------- QoL: keyboard nudges, grid snap, colour, duplicate, link ----------
+// The shared fake canvas now points at the last instance's handlers, so this block
+// drives a canvas of its own.
+const qolListeners = {};
+const qolCanvas = {
+    getContext: () => ctx,
+    addEventListener: (type, fn) => { qolListeners[type] = fn; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+};
+const qol = globalThis.window.ZephyrCanvas.create(qolCanvas, { onChange: () => {} });
+const fireQol = (type, ev) => qolListeners[type]({ preventDefault: () => {}, ...ev });
+const qdoc = () => qol.getData();
+const qnode = (id) => qdoc().nodes.find(n => n.id === id);
+
+qol.setData({
+    nodes: [
+        { id: 'a', type: 'text', x: 100, y: 100, width: 120, height: 60, text: 'Alpha' },
+        { id: 'b', type: 'text', x: 400, y: 300, width: 120, height: 60, text: 'Beta' }
+    ],
+    edges: [{ id: 'e1', fromId: 'a', toId: 'b' }]
+});
+qol.fit();
+
+qol.select('a');
+check('selection kind reports a node', qol.selectionKind() === 'node', qol.selectionKind());
+const nudgeFrom = qnode('a');
+fireQol('keydown', { key: 'ArrowRight' });
+check('arrow key nudges by one grid step', qnode('a').x === nudgeFrom.x + 40, `x ${qnode('a').x}`);
+fireQol('keydown', { key: 'ArrowUp', shiftKey: true });
+check('shift+arrow nudges by a single pixel', qnode('a').y === nudgeFrom.y - 1, `y ${qnode('a').y}`);
+qol.select(null);
+check('nudge does nothing with nothing selected', qol.nudge(10, 0) === false);
+
+qol.select('a');
+qol.setSnap(true);
+const beforeSnap = qnode('a');
+fireQol('keydown', { key: 'ArrowRight' });
+const snapped = qnode('a');
+check('snap lands the node on the 40px grid', snapped.x % 40 === 0, `x ${snapped.x}`);
+check('snap still moved the node', snapped.x !== beforeSnap.x, `x ${beforeSnap.x} -> ${snapped.x}`);
+check('a fine nudge still lands on the grid while snap is on', (qol.nudge(1, 0), qnode('a').x % 40 === 0), `x ${qnode('a').x}`);
+qol.setSnap(false);
+
+// An edge is picked by clicking it, the same way a person would.
+const qa = qnode('a'), qb = qnode('b');
+const camQ = qol.camera();
+const midQ = { x: (qa.x + qa.width / 2 - camQ.x) * camQ.scale, y: (qa.y + qa.height / 2 - camQ.y) * camQ.scale };
+const qbMid = { x: (qb.x + qb.width / 2 - camQ.x) * camQ.scale, y: (qb.y + qb.height / 2 - camQ.y) * camQ.scale };
+fireQol('mousedown', { clientX: (midQ.x + qbMid.x) / 2, clientY: (midQ.y + qbMid.y) / 2 });
+check('clicking an edge selects it', qol.selectedEdge() === 'e1', `got ${qol.selectedEdge()}`);
+check('selection kind reports an edge', qol.selectionKind() === 'edge', qol.selectionKind());
+qol.setColor('3');
+check('an edge can be coloured', qdoc().edges[0].color === '3', JSON.stringify(qdoc().edges[0]));
+
+qol.select('a');
+qol.setColor('1');
+check('a node can be coloured', qnode('a').color === '1', JSON.stringify(qnode('a')));
+qol.setColor(null);
+check('a colour can be cleared', !qnode('a').color, JSON.stringify(qnode('a')));
+check('the palette offers six colours', Object.keys(globalThis.window.ZephyrCanvas.palette).length === 6);
+
+const countBefore = qol.stats().nodes;
+const copyId = qol.duplicateSelected();
+check('duplicate copies the selected node', qol.stats().nodes === countBefore + 1 && copyId, `${countBefore} -> ${qol.stats().nodes}`);
+check('the copy becomes the selection', qol.selected() === copyId, `selected ${qol.selected()}`);
+check('the copy lands clear of the original', qnode(copyId).x !== qnode('a').x);
+qol.linkSelected('Beta');
+const linked = qnode(copyId);
+check('linkSelected turns the node into a link', linked.type === 'link' && linked.link === 'Beta', JSON.stringify(linked));
+check('linkSelected drops the text', !linked.text, JSON.stringify(linked));
+qol.unlinkSelected();
+const unlinked = qnode(copyId);
+check('unlinkSelected puts the name back as text', unlinked.type === 'text' && unlinked.text === 'Beta', JSON.stringify(unlinked));
+
+painted.length = 0;
+qol.setTheme({ bg: '#f5f7fa' });
+check('a light theme repaints the canvas', painted.includes('#f5f7fa'), painted.slice(0, 6).join(' '));
+
+
