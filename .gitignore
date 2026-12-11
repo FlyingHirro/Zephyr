@@ -19,3 +19,6 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+# Tauri generates these on every build
+src-tauri/gen/schemas/
