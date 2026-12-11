@@ -173,7 +173,6 @@ node tests/qol.test.mjs                     # 233 checks: slugs, fuzzy match, fi
 node tests/markdown.test.mjs                # 81 checks: links, tasks, math, tables, mermaid, escaping, link safety, tags, frontmatter, heading anchors, kanban and calendar embeds
 node tests/graph.test.mjs                   # 57 checks: camera pan, zoom-to-cursor, fit, node drag, click-to-open, labels, hover, theme, the Rust backend contract (seed, held node, settling) and the local fallback
 node tests/canvas.test.mjs                  # 34 checks: corner resize, Shift+drag linking, edge select/delete, nudge, snap, colour, duplicate, link
-node tests/probe.mjs                        # prints parser output for tasks + mermaid, for eyeballing
 python -m unittest tests.test_harness_ipc   # 35 tests against the harness mirror of lib.rs
 python -m unittest discover -s tests        # all Python tests
 python dev/layout-check.py                  # 25 checks in real Chromium (needs playwright): the note filling its pane, zen stripping the chrome, the brand vs the vault buttons, hairline positions, dragging and clamping the bars, split view
@@ -209,4 +208,4 @@ Measured on one dev box (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.5
 
 ## Not built yet
 
-The blueprint backlog in `ZEPHYR_UPD.md` is built: database view, kanban hub with drag-to-reschedule, visual table-cell editor, pasted attachments, graph physics in Rust, and ` ```kanban `/` ```calendar ` embeds. Ideas live in `VERNA.md`; Zephyr stays built-in only, with no plugin system.
+A plugin system, on purpose: Zephyr stays built-in only. The earlier feature backlog is all built: database view, kanban hub with drag-to-reschedule, visual table-cell editor, pasted attachments, graph physics in Rust, and ` ```kanban `/` ```calendar ` embeds.
