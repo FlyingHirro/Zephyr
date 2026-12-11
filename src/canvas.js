@@ -7,16 +7,29 @@
     'use strict';
 
     const PALETTE = { '1': '#e2707a', '2': '#f0b564', '3': '#56cbb8', '4': '#9ec7f0', '5': '#c9a0dc', '6': '#8b9aab' };
+
+    // Same idea as the graph: setTheme merges overrides onto these defaults, so a
+    // light theme repaints the canvas without touching the document.
+    const DARK_THEME = {
+        bg: '#0e1116', grid: 'rgba(139, 154, 171, 0.12)',
+        fill: 'rgba(27, 34, 43, 0.92)', stroke: 'rgba(139, 154, 171, 0.6)',
+        text: 'rgba(219, 227, 234, 0.88)', linkText: '#9ad6cf',
+        sel: '#56cbb8', selFill: 'rgba(86, 203, 184, 0.14)', hover: 'rgba(86, 203, 184, 0.6)',
+        handle: '#56cbb8', handleHover: '#8fe3d4',
+        edge: 'rgba(139, 154, 171, 0.35)', edgeLit: '#56cbb8', label: 'rgba(219, 227, 234, 0.75)',
+        connect: 'rgba(86, 203, 184, 0.85)'
+    };
     const MIN_W = 60, MIN_H = 30, MAX_W = 1200, MAX_H = 900;
     const GRID = 40;
     const HANDLE = 10;      // resize handle, in screen px
     const EDGE_HIT = 7;     // how close to an edge counts as clicking it (screen px)
 
-    function colorOf(c) {
-        if (!c) return 'rgba(139, 154, 171, 0.6)';
+    function colorOf(c, theme) {
+        const plain = theme ? theme.stroke : 'rgba(139, 154, 171, 0.6)';
+        if (!c) return plain;
         if (PALETTE[c]) return PALETTE[c];
         if (/^#[0-9a-f]{3,8}$/i.test(c)) return c;
-        return 'rgba(139, 154, 171, 0.6)';
+        return plain;
     }
 
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -30,6 +43,10 @@
         let selected = null, selEdge = null, hover = null, hoverHandle = false;
         let drag = null, pan = null, resizer = null, connect = null, mouse = { x: 0, y: 0 };
         let W = 0, H = 0, dpr = 1;
+        let theme = { ...DARK_THEME };
+        // snap: drags, new nodes and arrow nudges land on the grid.
+        let snap = false;
+        const snapTo = (v) => (snap ? Math.round(v / GRID) * GRID : Math.round(v));
 
         function resize() {
             const rect = canvas.getBoundingClientRect();
@@ -92,14 +109,14 @@
 
         function draw() {
             ctx.clearRect(0, 0, W, H);
-            ctx.fillStyle = '#0e1116';
+            ctx.fillStyle = theme.bg;
             ctx.fillRect(0, 0, W, H);
 
             // Faint grid so dragging has something to push against.
             if (view.scale > 0.45) {
                 const step = GRID * view.scale;
                 const offX = (-view.x * view.scale) % step, offY = (-view.y * view.scale) % step;
-                ctx.fillStyle = 'rgba(139, 154, 171, 0.12)';
+                ctx.fillStyle = theme.grid;
                 for (let x = offX; x < W; x += step) {
                     for (let y = offY; y < H; y += step) ctx.fillRect(x, y, 1.5, 1.5);
                 }
@@ -114,7 +131,7 @@
                 const bc = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
                 const p1 = borderPoint(a, bc.x, bc.y), p2 = borderPoint(b, ac.x, ac.y);
                 const lit = selEdge === e.id || (selected && (e.fromId === selected || e.toId === selected));
-                ctx.strokeStyle = e.color ? colorOf(e.color) : (lit ? '#56cbb8' : 'rgba(139, 154, 171, 0.35)');
+                ctx.strokeStyle = e.color ? colorOf(e.color, theme) : (lit ? theme.edgeLit : theme.edge);
                 ctx.lineWidth = lit ? 2.2 : 1.4;
                 const sx1 = (p1.x - view.x) * view.scale, sy1 = (p1.y - view.y) * view.scale;
                 const sx2 = (p2.x - view.x) * view.scale, sy2 = (p2.y - view.y) * view.scale;
@@ -133,7 +150,7 @@
                 ctx.closePath();
                 ctx.fill();
                 if (e.label) {
-                    ctx.fillStyle = 'rgba(219, 227, 234, 0.75)';
+                    ctx.fillStyle = theme.label;
                     ctx.textAlign = 'center';
                     ctx.fillText(e.label, (sx1 + sx2) / 2, (sy1 + sy2) / 2 - 6 * view.scale);
                 }
@@ -142,10 +159,10 @@
             for (const n of doc.nodes) {
                 const sx = (n.x - view.x) * view.scale, sy = (n.y - view.y) * view.scale;
                 const sw = n.width * view.scale, sh = n.height * view.scale;
-                const stroke = colorOf(n.color);
+                const stroke = colorOf(n.color, theme);
                 const isSel = selected === n.id, isHover = hover === n.id;
-                ctx.fillStyle = isSel ? 'rgba(86, 203, 184, 0.14)' : 'rgba(27, 34, 43, 0.92)';
-                ctx.strokeStyle = isSel ? '#56cbb8' : isHover ? 'rgba(86, 203, 184, 0.6)' : stroke;
+                ctx.fillStyle = isSel ? theme.selFill : theme.fill;
+                ctx.strokeStyle = isSel ? theme.sel : isHover ? theme.hover : stroke;
                 ctx.lineWidth = isSel ? 2 : 1.4;
                 const shape = n.shape || 'rounded';
                 ctx.beginPath();
@@ -164,7 +181,7 @@
                 ctx.stroke();
 
                 const text = n.link ? n.link.replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop() : (n.text || '');
-                ctx.fillStyle = n.link ? '#9ad6cf' : 'rgba(219, 227, 234, 0.88)';
+                ctx.fillStyle = n.link ? theme.linkText : theme.text;
                 ctx.textAlign = 'left';
                 const pad = 10 * view.scale;
                 const lines = wrapText(text, sw - pad * 2);
@@ -181,7 +198,7 @@
             const sel = selected ? nodeById(selected) : null;
             if (sel) {
                 const c = toScreen(sel.x + sel.width, sel.y + sel.height);
-                ctx.fillStyle = hoverHandle ? '#8fe3d4' : '#56cbb8';
+                ctx.fillStyle = hoverHandle ? theme.handleHover : theme.handle;
                 ctx.fillRect(c.x - HANDLE / 2, c.y - HANDLE / 2, HANDLE, HANDLE);
             }
 
@@ -193,7 +210,7 @@
                     const p1 = borderPoint(a, w.x, w.y);
                     const s1 = toScreen(p1.x, p1.y);
                     ctx.setLineDash([5, 4]);
-                    ctx.strokeStyle = 'rgba(86, 203, 184, 0.85)';
+                    ctx.strokeStyle = theme.connect;
                     ctx.lineWidth = 1.6;
                     ctx.beginPath();
                     ctx.moveTo(s1.x, s1.y);
@@ -202,7 +219,7 @@
                     ctx.setLineDash([]);
                     const ang = Math.atan2(mouse.y - s1.y, mouse.x - s1.x);
                     const size = 7 * view.scale;
-                    ctx.fillStyle = 'rgba(86, 203, 184, 0.85)';
+                    ctx.fillStyle = theme.connect;
                     ctx.beginPath();
                     ctx.moveTo(mouse.x, mouse.y);
                     ctx.lineTo(mouse.x - size * Math.cos(ang - 0.4), mouse.y - size * Math.sin(ang - 0.4));
@@ -285,8 +302,8 @@
             if (resizer) {
                 const n = nodeById(resizer.id);
                 if (n) {
-                    n.width = clamp(resizer.w + (p.x - resizer.sx) / view.scale, MIN_W, MAX_W);
-                    n.height = clamp(resizer.h + (p.y - resizer.sy) / view.scale, MIN_H, MAX_H);
+                    n.width = clamp(snap ? snapTo(resizer.w + (p.x - resizer.sx) / view.scale) : resizer.w + (p.x - resizer.sx) / view.scale, MIN_W, MAX_W);
+                    n.height = clamp(snap ? snapTo(resizer.h + (p.y - resizer.sy) / view.scale) : resizer.h + (p.y - resizer.sy) / view.scale, MIN_H, MAX_H);
                     resizer.moved = true;
                     h.onChange && h.onChange();
                     draw();
@@ -296,8 +313,8 @@
             } else if (drag) {
                 const n = nodeById(drag.id);
                 if (n) {
-                    n.x = clamp(w.x - drag.dx, -8000, 8000);
-                    n.y = clamp(w.y - drag.dy, -8000, 8000);
+                    n.x = clamp(snap ? snapTo(w.x - drag.dx) : w.x - drag.dx, -8000, 8000);
+                    n.y = clamp(snap ? snapTo(w.y - drag.dy) : w.y - drag.dy, -8000, 8000);
                     drag.moved = true;
                     h.onChange && h.onChange();
                     draw();
@@ -356,7 +373,7 @@
                     h.onLabel && h.onLabel(edge);
                     return;
                 }
-                h.onAdd && h.onAdd(Math.round(w.x), Math.round(w.y));
+                h.onAdd && h.onAdd(snapTo(w.x), snapTo(w.y));
             }
         });
 
@@ -372,6 +389,14 @@
 
         canvas.addEventListener('keydown', (ev) => {
             if (ev.key === 'Escape') { selected = null; selEdge = null; draw(); return; }
+            // Arrows nudge the selected node; Shift makes the step a pixel, not a grid cell.
+            if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
+                const step = ev.shiftKey ? 1 : GRID;
+                const dx = ev.key === 'ArrowLeft' ? -step : ev.key === 'ArrowRight' ? step : 0;
+                const dy = ev.key === 'ArrowUp' ? -step : ev.key === 'ArrowDown' ? step : 0;
+                if (nudge(dx, dy)) ev.preventDefault();
+                return;
+            }
             if (ev.key === 'Delete' || ev.key === 'Backspace') {
                 if (selected) {
                     removeNode(selected);
@@ -466,6 +491,83 @@
             };
         }
 
+        // ---------- QoL edits: toolbar chips and arrow keys drive these ----------
+
+        function selectionKind() { return selected ? 'node' : selEdge ? 'edge' : null; }
+
+        // Paint the selected node, or the selected edge, with a palette value.
+        function setColor(value) {
+            const v = value === null || value === undefined || value === '' ? null : String(value);
+            if (selected) {
+                const n = nodeById(selected);
+                if (!n) return null;
+                n.color = v;
+                h.onChange && h.onChange();
+                draw();
+                return 'node';
+            }
+            if (selEdge) {
+                const e = doc.edges.find(x => x.id === selEdge);
+                if (!e) return null;
+                e.color = v;
+                h.onChange && h.onChange();
+                draw();
+                return 'edge';
+            }
+            return null;
+        }
+
+        function nudge(dx, dy) {
+            if (!selected) return false;
+            const n = nodeById(selected);
+            if (!n) return false;
+            n.x = clamp(snap ? snapTo(n.x + dx) : n.x + dx, -8000, 8000);
+            n.y = clamp(snap ? snapTo(n.y + dy) : n.y + dy, -8000, 8000);
+            h.onChange && h.onChange();
+            draw();
+            return true;
+        }
+
+        // A text node becomes a link node (the Obsidian way of pointing at a note),
+        // and back again: the name returns as plain text.
+        function linkSelected(target) {
+            const n = selected ? nodeById(selected) : null;
+            const name = String(target || '').trim();
+            if (!n || !name) return false;
+            n.type = 'link';
+            n.link = name;
+            n.text = '';
+            h.onChange && h.onChange();
+            draw();
+            return true;
+        }
+
+        function unlinkSelected() {
+            const n = selected ? nodeById(selected) : null;
+            if (!n || n.type !== 'link') return false;
+            n.text = String(n.link || '').replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop();
+            n.type = 'text';
+            n.link = null;
+            h.onChange && h.onChange();
+            draw();
+            return true;
+        }
+
+        function duplicateSelected() {
+            const n = selected ? nodeById(selected) : null;
+            if (!n) return null;
+            const copy = { ...n, id: nextId('n'), x: snapTo(n.x + GRID), y: snapTo(n.y + GRID) };
+            doc.nodes.push(copy);
+            selected = copy.id;
+            selEdge = null;
+            h.onChange && h.onChange();
+            draw();
+            return copy.id;
+        }
+
+        function setTheme(next) { theme = { ...DARK_THEME, ...(next || {}) }; draw(); }
+        function setSnap(on) { snap = !!on; draw(); }
+
         window.addEventListener('resize', resize);
         resize();
 
@@ -475,6 +577,9 @@
             select: (id) => { selected = id; selEdge = null; draw(); },
             selected: () => selected,
             selectedEdge: () => selEdge,
+            selectionKind, setColor, nudge, duplicateSelected,
+            linkSelected, unlinkSelected, setTheme, setSnap,
+            colors: () => ({ ...PALETTE }),
             stats: () => ({ nodes: doc.nodes.length, edges: doc.edges.length }),
             camera: () => ({ ...view })
         };

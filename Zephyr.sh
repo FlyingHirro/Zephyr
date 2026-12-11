@@ -4,26 +4,42 @@
 # (takes a few seconds when nothing changed), then opens the app.
 #
 #   ./Zephyr.sh                      build, then launch
-#   ./Zephyr.sh --install-desktop    build, then add Zephyr to the app menu
-#                                    (Linux: a .desktop entry, no terminal)
-#   ./Zephyr.sh --uninstall-desktop  remove that menu entry
+#   ./Zephyr.sh --install            build, then install it as an app:
+#                                    an app-menu entry (Linux) plus
+#                                    `zephyr` and `zephyr-cli` on PATH
+#                                    (symlinks in ~/.local/bin)
+#   ./Zephyr.sh --install-desktop    build, then only add the app-menu entry
+#   ./Zephyr.sh --uninstall          remove the menu entry and the PATH links
+#   ./Zephyr.sh --uninstall-desktop  remove only the menu entry
 
 set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 bin="$root/src-tauri/target/release/zephyr"
+cli="$root/src-tauri/target/release/zephyr-cli"
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 entry="$apps/zephyr.desktop"
+bindir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 
 mode="${1:-run}"
 case "$mode" in
-    run|--install-desktop) ;;
-    --uninstall-desktop)
+    run|--install|--install-desktop) ;;
+    --uninstall|--uninstall-desktop)
         rm -f "$entry"
+        # Only delete the links that point at this checkout, never someone else's.
+        for link in "$bindir/zephyr" "$bindir/zephyr-cli"; do
+            target="$(readlink -f "$link" 2>/dev/null || readlink "$link" 2>/dev/null || true)"
+            if [[ "$target" == "$bin" || "$target" == "$cli" ]]; then
+                rm -f "$link"
+                echo "Removed $link"
+            elif [[ -e "$link" ]]; then
+                echo "Left $link alone (it points elsewhere)."
+            fi
+        done
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true
         echo "Removed $entry"
         exit 0
         ;;
-    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $mode (try --help)"; exit 2 ;;
 esac
 
@@ -47,15 +63,12 @@ if [[ ! -x "$bin" ]]; then
     exit 1
 fi
 
-if [[ "$mode" == "--install-desktop" ]]; then
-    if [[ "$(uname -s)" != "Linux" ]]; then
-        echo "--install-desktop is for Linux desktops (it writes a .desktop entry)."
-        exit 2
-    fi
-    mkdir -p "$apps"
-    # Exec/Icon paths are quoted per the Desktop Entry spec, so a repo path
-    # with spaces still works. The entry points at this checkout's build.
-    cat > "$entry" <<DESKTOP
+if [[ "$mode" == "--install" || "$mode" == "--install-desktop" ]]; then
+    if [[ "$(uname -s)" == "Linux" ]]; then
+        mkdir -p "$apps"
+        # Exec/Icon paths are quoted per the Desktop Entry spec, so a repo path
+        # with spaces still works. The entry points at this checkout's build.
+        cat > "$entry" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=Zephyr
@@ -64,14 +77,36 @@ Comment=Lightweight local-first Markdown notes
 Exec="$bin"
 Icon=$root/src-tauri/icons/icon.png
 Terminal=false
-Categories=Office;Utility;TextEditor;
+StartupNotify=true
+Categories=Utility;
 Keywords=notes;markdown;wiki;
 StartupWMClass=zephyr
 DESKTOP
-    chmod 644 "$entry"
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true
-    echo "Installed $entry — Zephyr is now in your app menu (no terminal)."
-    echo "It runs this checkout's build; run ./Zephyr.sh again after changing the code."
+        chmod 644 "$entry"
+        if command -v desktop-file-validate >/dev/null 2>&1; then
+            desktop-file-validate "$entry" || echo "desktop-file-validate reported problems (the entry still works)."
+        fi
+        command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" >/dev/null 2>&1 || true
+        echo "Installed $entry — Zephyr is now in your app menu (no terminal)."
+    elif [[ "$mode" == "--install-desktop" ]]; then
+        echo "--install-desktop is for Linux desktops (it writes a .desktop entry)."
+        exit 2
+    else
+        echo "Not Linux: skipped the .desktop entry, installed the PATH links only."
+    fi
+
+    if [[ "$mode" == "--install" ]]; then
+        mkdir -p "$bindir"
+        ln -sf "$bin" "$bindir/zephyr"
+        if [[ -x "$cli" ]]; then
+            ln -sf "$cli" "$bindir/zephyr-cli"
+            echo "Linked $bindir/zephyr-cli"
+        else
+            echo "No zephyr-cli in this build; skipped that link."
+        fi
+        echo "Linked $bindir/zephyr — you can now run \`zephyr\` from anywhere."
+        echo "It runs this checkout's build; run ./Zephyr.sh --install again after changing the code."
+    fi
     exit 0
 fi
 

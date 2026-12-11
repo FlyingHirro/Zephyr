@@ -1,19 +1,24 @@
 // Zephyr backend — plain .md files on disk plus a cached vault index
 // (wiki-links, tasks, stats). No database, no cloud, no async runtime.
 
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
 pub mod cli;
 
-const IGNORED_DIRS: [&str; 4] = ["node_modules", ".git", ".obsidian", ".trash"];
+// .attachments holds pasted images: they belong to a note, not to the tree.
+const IGNORED_DIRS: [&str; 5] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments"];
 const MAX_SEARCH_FILES: usize = 60;
 const MAX_MATCHES_PER_FILE: usize = 6;
 // Canvas documents are JSON beside the notes: bounded so a stray file cannot
@@ -24,6 +29,24 @@ const MAX_CANVAS_BYTES: usize = 512_000;
 const MAX_CANVAS_TEXT: usize = 2000;
 const MAX_CANVAS_LABEL: usize = 120;
 const CANVAS_SHAPES: [&str; 4] = ["rounded", "square", "diamond", "ellipse"];
+// Pasted attachments land in a folder beside the note that references them, so
+// a note can carry its images without a cloud.
+const ATTACHMENT_DIR: &str = ".attachments";
+const MAX_ATTACHMENT_BYTES: usize = 6 * 1024 * 1024;
+// Reading an image into the page costs a base64 string, so displayed assets are
+// capped tighter than saved ones.
+const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_NAME: usize = 60;
+// The table view: frontmatter keys as columns, bounded so one stray note cannot
+// widen the grid forever.
+const MAX_META_FIELDS: usize = 24;
+const META_FIELD_CHARS: usize = 140;
+// Graph physics moved here: the spatial hash makes repulsion near-linear, so the
+// old canvas cap of 380 nodes is no longer the limit.
+const MAX_GRAPH_NODES: usize = 4000;
+const MAX_GRAPH_EDGES: usize = 8000;
+const GRAPH_CELL: f64 = 200.0;
+const GRAPH_REPULSION_RANGE2: f64 = GRAPH_CELL * GRAPH_CELL;
 
 #[derive(Serialize, Clone)]
 pub struct FileEntry {
@@ -62,6 +85,8 @@ pub struct TaskItem {
     pub text: String,
     pub done: bool,
     pub indent: usize,
+    /// A `📅 2026-12-11` annotation scraped off the task line, if it has one.
+    pub due: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -180,11 +205,99 @@ pub struct VaultIndex {
     pub stats: VaultStats,
 }
 
+/// One frontmatter key as the table view shows it.
+#[derive(Debug, PartialEq, Clone, Serialize)]
+pub struct MetaField {
+    pub key: String,
+    pub value: String,
+}
+
+/// A row of the database view: where the note is, what it is worth, and what
+/// its frontmatter claims.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetadataRow {
+    pub path: String,
+    pub name: String,
+    /// Vault-relative folder ("Projects"), "" for the vault root.
+    pub folder: String,
+    pub words: usize,
+    pub mtime_ms: u64,
+    pub tags: Vec<String>,
+    pub fields: Vec<MetaField>,
+    pub open_tasks: usize,
+    pub done_tasks: usize,
+}
+
+/// The rows plus the scan they were derived from, so a rebuild of the index is
+/// the only thing that invalidates them.
+#[derive(Debug, Clone, Serialize)]
+pub struct MetaCache {
+    pub root: String,
+    #[serde(skip)]
+    pub scan_started_ms: u64,
+    pub rows: Vec<MetadataRow>,
+}
+
+/// A pasted attachment: where it went, and the path the note should reference.
+#[derive(Serialize, Clone)]
+pub struct Attachment {
+    pub path: String,
+    /// Relative to the note's own folder, for `![](...)` in the Markdown.
+    pub rel: String,
+    pub mime: String,
+    pub bytes: usize,
+}
+
+#[derive(Serialize, Clone)]
+pub struct Asset {
+    pub data: String,
+    pub mime: String,
+    pub bytes: usize,
+}
+
+/// One frame of the force-directed layout. Positions are flat `[x, y, ...]`,
+/// in the order the frontend seeded them.
+#[derive(Serialize, Clone)]
+pub struct GraphTick {
+    pub positions: Vec<f64>,
+    pub alpha: f64,
+}
+
+/// The layout's own state: positions, velocities, an edge index and a spatial
+/// hash rebuilt per tick. Held while the graph view is open.
+#[derive(Default)]
+struct GraphSim {
+    ids: Vec<String>,
+    pos: Vec<f64>,
+    vel: Vec<f64>,
+    edges: Vec<(usize, usize)>,
+    alpha: f64,
+    anchor: (f64, f64),
+    hold: Option<(usize, f64, f64)>,
+}
+
+/// A background watcher on the vault folder. notify's inotify backend is the
+/// only new dependency: it reports real changes instead of the page polling the
+/// disk, and the debounce loop below turns a burst into one refresh.
+struct VaultWatch {
+    /// Held, never read: dropping it stops watching the vault.
+    #[allow(dead_code)]
+    watcher: RecommendedWatcher,
+    root: PathBuf,
+    alive: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub struct AppState {
     // Shared, not copied: a warm hit hands out the same index instead of deep-cloning
     // 1200 notes, their links and the backlink maps on every refresh.
     cache: Mutex<Option<Arc<VaultIndex>>>,
+    /// The table view's rows, derived from the same scan as the index.
+    meta: Mutex<Option<Arc<MetaCache>>>,
+    /// The graph layout while the graph view is open.
+    graph: Mutex<Option<GraphSim>>,
+    /// The notify watcher on the open vault.
+    watcher: Mutex<Option<VaultWatch>>,
     dirty: Mutex<bool>,
     /// The folder picked in the native dialog, canonicalized. Only `open_vault`
     /// sets it, and every file command refuses paths outside it, so a script
@@ -451,16 +564,86 @@ fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
         } else {
             continue;
         };
+        let text = tail.trim().to_string();
         out.push(TaskItem {
             file: file.to_string(),
             file_name: file_name.to_string(),
             line: i + 1,
-            text: tail.trim().to_string(),
+            text,
             done,
             indent,
+            due: extract_due(tail),
         });
     }
     out
+}
+
+/// A `📅 YYYY-MM-DD` annotation anywhere on a task line: the marker, optional
+/// spaces, then a date-shaped token. Anything else is not a due date.
+fn extract_due(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let at = chars.iter().position(|c| *c == '📅')?;
+    let mut i = at + 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    let token: String = chars[start..i].iter().collect();
+    valid_date(&token)
+}
+
+/// `2026-12-11` and nothing else: four digits, two, two.
+fn valid_date(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.split('-').collect();
+    let shape = parts.len() == 3
+        && parts[0].len() == 4
+        && parts[1].len() == 2
+        && parts[2].len() == 2
+        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    shape.then(|| raw.to_string())
+}
+
+/// True when the line carries a task checkbox, in any of the bullet shapes.
+fn has_checkbox(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    (trimmed.starts_with("- [") || trimmed.starts_with("* [") || trimmed.starts_with("+ ["))
+        && (trimmed.contains("[ ]") || trimmed.contains("[x]") || trimmed.contains("[X]"))
+}
+
+/// The line without its `📅` annotation (and the token after it).
+fn strip_due(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let Some(at) = chars.iter().position(|c| *c == '📅') else {
+        return line.trim_end().to_string();
+    };
+    let mut i = at + 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    let mut out = String::new();
+    out.extend(chars[..at].iter());
+    out.extend(chars[i..].iter());
+    out.trim_end().to_string()
+}
+
+/// Move a task's due date: rewrite the annotation, append one, or drop it.
+/// False when the line is not a task.
+fn set_task_due_line(line: &mut String, due: Option<&str>) -> bool {
+    if !has_checkbox(line) {
+        return false;
+    }
+    let base = strip_due(line);
+    *line = match due {
+        Some(date) => format!("{base} 📅 {date}"),
+        None => base,
+    };
+    true
 }
 
 fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
@@ -1136,6 +1319,645 @@ fn list_canvas_in(root: &Path) -> Result<Vec<CanvasEntry>, String> {
     Ok(out)
 }
 
+/// Top-level frontmatter keys folded into fields: a `- item` list or an
+/// indented continuation belongs to the key above it, joined with ", ". Not a
+/// YAML parser, and the same rule the preview's chips use; `tags:` is left out
+/// because the view has a tag column of its own.
+fn frontmatter_fields(frontmatter: &str) -> Vec<MetaField> {
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    for raw in frontmatter.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.trim().is_empty() {
+            continue;
+        }
+        let item = line.trim_start();
+        if let Some(last) = entries.last_mut() {
+            if item.starts_with('-') || line.starts_with([' ', '\t']) {
+                let value = item.trim_start_matches('-').trim().to_string();
+                if !value.is_empty() {
+                    last.1.push(value);
+                }
+                continue;
+            }
+        }
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let key = key.trim().to_string();
+        if key.is_empty() {
+            continue;
+        }
+        entries.push((key, vec![value.trim().to_string()]));
+    }
+    entries
+        .into_iter()
+        .filter(|(key, _)| !matches!(key.to_lowercase().as_str(), "tags" | "tag"))
+        .map(|(key, items)| MetaField {
+            key,
+            value: items
+                .into_iter()
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+                .chars()
+                .take(META_FIELD_CHARS)
+                .collect(),
+        })
+        .take(MAX_META_FIELDS)
+        .collect()
+}
+
+/// Vault-relative parent folder with `/` separators: "Projects", "" for root.
+fn folder_of(root: &Path, path: &str) -> String {
+    let rel = Path::new(path)
+        .strip_prefix(root)
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|_| Path::new(path).file_name().map(|f| PathBuf::from(f)).unwrap_or_default());
+    rel
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default()
+}
+
+/// Read every note again to turn its frontmatter into table rows. Threaded like
+/// the index build, and cached until the index itself is rebuilt.
+fn build_metadata(root: &Path, index: &VaultIndex) -> Vec<MetadataRow> {
+    let paths = collect_md_files(root);
+    let workers = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let chunk = paths.len().div_ceil(workers).max(1);
+
+    let mut handles = Vec::new();
+    for group in paths.chunks(chunk) {
+        let group = group.to_vec();
+        let root = root.to_path_buf();
+        handles.push(thread::spawn(move || {
+            group
+                .iter()
+                .filter_map(|p| {
+                    let content = fs::read_to_string(p).ok()?;
+                    let (frontmatter, _) = split_frontmatter(&content);
+                    let path = p.to_string_lossy().to_string();
+                    Some(MetadataRow {
+                        name: p.file_name()?.to_string_lossy().to_string(),
+                        folder: folder_of(&root, &path),
+                        words: content.split_whitespace().count(),
+                        mtime_ms: mtime_ms(p),
+                        tags: extract_tags(&content),
+                        fields: frontmatter.map(frontmatter_fields).unwrap_or_default(),
+                        open_tasks: 0,
+                        done_tasks: 0,
+                        path,
+                    })
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    let mut rows = Vec::new();
+    for handle in handles {
+        if let Ok(part) = handle.join() {
+            rows.extend(part);
+        }
+    }
+    rows.sort_by_key(|r| r.name.to_lowercase());
+
+    let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for task in &index.tasks {
+        let slot = counts.entry(task.file.as_str()).or_insert((0, 0));
+        if task.done {
+            slot.1 += 1;
+        } else {
+            slot.0 += 1;
+        }
+    }
+    for row in &mut rows {
+        if let Some((open, done)) = counts.get(row.path.as_str()) {
+            row.open_tasks = *open;
+            row.done_tasks = *done;
+        }
+    }
+    rows
+}
+
+/// Rows for a vault, reused until the index they came from is rebuilt: freshness
+/// rides on the index, so a cache hit here costs no file reads at all.
+fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<MetaCache>, String> {
+    let index = index_for(root, state, force)?;
+    let hit = state.meta.lock().map_err(|e| e.to_string())?.clone();
+    if !force
+        && hit
+            .as_ref()
+            .is_some_and(|m| m.root == index.root && m.scan_started_ms == index.scan_started_ms)
+    {
+        return Ok(hit.expect("cached metadata"));
+    }
+    let cache = Arc::new(MetaCache {
+        root: index.root.clone(),
+        scan_started_ms: index.scan_started_ms,
+        rows: build_metadata(root, &index),
+    });
+    *state.meta.lock().map_err(|e| e.to_string())? = Some(cache.clone());
+    Ok(cache)
+}
+
+#[tauri::command]
+fn get_folder_metadata(
+    root: String,
+    folder: Option<String>,
+    force: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Arc<MetaCache>, String> {
+    let path = vault_path(&state, &root)?;
+    let path = path.as_path();
+    if !path.is_dir() {
+        return Err(format!("Not a directory: {root}"));
+    }
+    let cache = metadata_for(path, &state, force.unwrap_or(false))?;
+    let Some(want) = folder
+        .as_ref()
+        .map(|f| f.trim().trim_end_matches('/'))
+        .filter(|f| !f.is_empty())
+    else {
+        return Ok(cache);
+    };
+    Ok(Arc::new(MetaCache {
+        root: cache.root.clone(),
+        scan_started_ms: cache.scan_started_ms,
+        rows: rows_in_folder(&cache.rows, want),
+    }))
+}
+
+/// Move a task's due date from the Kanban (or anywhere): rewrite the `📅` token,
+/// add one, or clear it.
+#[tauri::command]
+fn set_task_due(
+    path: String,
+    line: usize,
+    due: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let due = match due.as_ref().map(|d| d.trim()).filter(|d| !d.is_empty()) {
+        Some(raw) => Some(
+            valid_date(raw.trim_start_matches('📅').trim())
+                .ok_or_else(|| format!("Not a date: {raw}"))?,
+        ),
+        None => None,
+    };
+    let path = vault_path(&state, &path)?;
+    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
+    let Some(target) = lines.get_mut(line.saturating_sub(1)) else {
+        return Err("Line not found".to_string());
+    };
+    if !set_task_due_line(target, due.as_deref()) {
+        return Err("Not a task line".to_string());
+    }
+    fs::write(&path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
+    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    Ok(())
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(B64[(n >> 18) as usize] as char);
+        out.push(B64[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Decode base64 without a dependency: whitespace and padding are ignored, and a
+/// stray character is an error rather than a silently truncated blob.
+fn base64_decode(raw: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(raw.len() / 4 * 3 + 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for c in raw.chars() {
+        if c == '\n' || c == '\r' || c == ' ' || c == '=' {
+            continue;
+        }
+        let Some(v) = B64.iter().position(|b| *b as char == c) else {
+            return Err("Not base64".to_string());
+        };
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits == 24 {
+            out.push((acc >> 16) as u8);
+            out.push((acc >> 8) as u8);
+            out.push(acc as u8);
+            acc = 0;
+            bits = 0;
+        }
+    }
+    // A tail of two or three characters carries one or two real bytes; the rest
+    // of the accumulated bits is padding.
+    match bits {
+        0 => Ok(out),
+        12 => {
+            out.push((acc >> 4) as u8);
+            Ok(out)
+        }
+        18 => {
+            out.push((acc >> 10) as u8);
+            out.push((acc >> 2) as u8);
+            Ok(out)
+        }
+        _ => Err("Not base64".to_string()),
+    }
+}
+
+/// MIME from the name first, then the magic bytes: a paste usually arrives
+/// without a name, and an extension can lie.
+fn mime_for(name: Option<&str>, bytes: &[u8]) -> String {
+    let ext = name
+        .and_then(|n| Path::new(n).extension())
+        .map(|e| e.to_string_lossy().to_lowercase());
+    match ext.as_deref() {
+        Some("png") => return "image/png".to_string(),
+        Some("jpg" | "jpeg") => return "image/jpeg".to_string(),
+        Some("gif") => return "image/gif".to_string(),
+        Some("webp") => return "image/webp".to_string(),
+        Some("svg") => return "image/svg+xml".to_string(),
+        Some("pdf") => return "application/pdf".to_string(),
+        Some("bmp") => return "image/bmp".to_string(),
+        _ => {}
+    }
+    // Signatures spelled as numbers, so no escape sequences to get wrong.
+    if bytes.starts_with(&[0x89, 80, 78, 71, 13, 10, 26, 10]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else if bytes.starts_with(b"%PDF") {
+        "application/pdf"
+    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
+        "image/svg+xml"
+    } else {
+        "application/octet-stream"
+    }
+    .to_string()
+}
+
+/// UTC stamp for attachment names: `2026-07-21-164502`. Hand-rolled because
+/// chrono would be the heavyweight way to get one string.
+fn timestamp_stamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86400) as i64;
+    let time = secs % 86400;
+    // Howard Hinnant's civil-from-days: no lookup table, no library.
+    let z = days + 719468;
+    let era = z / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100 + yoe / 400);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!(
+        "{year:04}-{month:02}-{day:02}-{:02}{:02}{:02}",
+        time / 3600,
+        (time % 3600) / 60,
+        time % 60
+    )
+}
+
+/// Filesystem-safe name for a pasted attachment: basename only, no separators,
+/// no exotic characters, and an extension matching what the bytes really are.
+fn safe_attachment_name(raw: &str, mime: &str) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').trim_matches('_').to_string();
+    let stem = if cleaned.trim_matches('.').is_empty() { "paste".to_string() } else { cleaned };
+    let short: String = stem.chars().take(MAX_ATTACHMENT_NAME).collect();
+    if short.contains('.') {
+        short
+    } else {
+        let suffix = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/svg+xml" => "svg",
+            "image/bmp" => "bmp",
+            "application/pdf" => "pdf",
+            _ => "bin",
+        };
+        format!("{short}.{suffix}")
+    }
+}
+
+fn save_attachment_at(note: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
+    if bytes.is_empty() {
+        return Err("Nothing to save".to_string());
+    }
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!("Attachment is {} bytes (max {MAX_ATTACHMENT_BYTES})", bytes.len()));
+    }
+    let dir = note
+        .parent()
+        .ok_or_else(|| "No parent directory".to_string())?
+        .join(ATTACHMENT_DIR);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mime = mime_for(Some(name), bytes);
+    let stem = safe_attachment_name(name, &mime);
+    let stamp = timestamp_stamp();
+    let mut file = dir.join(format!("{stamp}-{stem}"));
+    let mut attempt = 1;
+    while file.exists() {
+        if attempt > 100 {
+            return Err("Too many attachments already named like this".to_string());
+        }
+        file = dir.join(format!("{stamp}-{stem}-{attempt}"));
+        attempt += 1;
+    }
+    fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    Ok(Attachment {
+        rel: format!(
+            "{ATTACHMENT_DIR}/{}",
+            file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        ),
+        mime,
+        bytes: bytes.len(),
+        path: file.to_string_lossy().to_string(),
+    })
+}
+
+fn read_asset_at(path: &Path) -> Result<Asset, String> {
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_ASSET_BYTES {
+        return Err(format!("Asset is {} bytes (max {MAX_ASSET_BYTES})", bytes.len()));
+    }
+    Ok(Asset {
+        data: base64_encode(&bytes),
+        mime: mime_for(Some(&path.to_string_lossy()), &bytes),
+        bytes: bytes.len(),
+    })
+}
+
+#[tauri::command]
+fn save_attachment(
+    note: String,
+    name: Option<String>,
+    data: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Attachment, String> {
+    let note = vault_path(&state, &note)?;
+    let bytes = base64_decode(&data)?;
+    save_attachment_at(&note, name.as_deref().unwrap_or("paste"), &bytes)
+}
+
+#[tauri::command]
+fn read_asset(path: String, state: tauri::State<'_, AppState>) -> Result<Asset, String> {
+    let path = vault_path(&state, &path)?;
+    read_asset_at(&path)
+}
+
+/// One step of the force-directed layout. Repulsion is the expensive part, so it
+/// goes through a spatial hash (a node only ever sees the nine cells around it)
+/// and across threads; springs stay serial because they write two nodes at once
+/// and would race. Same constants the canvas fallback uses.
+fn sim_step(sim: &mut GraphSim) -> GraphTick {
+    let n = sim.ids.len();
+    if n == 0 {
+        sim.alpha = 0.0;
+        return GraphTick { positions: vec![], alpha: 0.0 };
+    }
+    let alpha = sim.alpha.max(0.02);
+    let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(n);
+    for i in 0..n {
+        let key = (
+            (sim.pos[2 * i] / GRAPH_CELL).floor() as i64,
+            (sim.pos[2 * i + 1] / GRAPH_CELL).floor() as i64,
+        );
+        cells.entry(key).or_default().push(i);
+    }
+    {
+        let GraphSim { pos, vel, edges, anchor, hold, .. } = &mut *sim;
+        let cell_of = |x: f64, y: f64| ((x / GRAPH_CELL).floor() as i64, (y / GRAPH_CELL).floor() as i64);
+        vel.par_chunks_mut(2).enumerate().for_each(|(i, v)| {
+            let x = pos[2 * i];
+            let y = pos[2 * i + 1];
+            let key = cell_of(x, y);
+            let mut fx = 0.0;
+            let mut fy = 0.0;
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    let Some(group) = cells.get(&(key.0 + dx, key.1 + dy)) else { continue };
+                    for &j in group {
+                        if j == i {
+                            continue;
+                        }
+                        let mut ddx = x - pos[2 * j];
+                        let mut ddy = y - pos[2 * j + 1];
+                        let mut d2 = ddx * ddx + ddy * ddy;
+                        if d2 > GRAPH_REPULSION_RANGE2 {
+                            continue;
+                        }
+                        if d2 < 1.0 {
+                            d2 = 1.0;
+                            ddx = 1.0;
+                            ddy = 0.5;
+                        }
+                        let f = (2600.0 / d2) * alpha;
+                        let d = d2.sqrt();
+                        fx += (ddx / d) * f;
+                        fy += (ddy / d) * f;
+                    }
+                }
+            }
+            v[0] += fx;
+            v[1] += fy;
+        });
+        for edge in edges.iter() {
+            let (a, b) = *edge;
+            let dx = pos[2 * b] - pos[2 * a];
+            let dy = pos[2 * b + 1] - pos[2 * a + 1];
+            let d = (dx * dx + dy * dy).sqrt().max(1.0);
+            let f = ((d - 78.0) / d) * 0.12 * alpha;
+            vel[2 * a] += dx * f;
+            vel[2 * a + 1] += dy * f;
+            vel[2 * b] -= dx * f;
+            vel[2 * b + 1] -= dy * f;
+        }
+        let (ax, ay) = *anchor;
+        vel.par_chunks_mut(2).zip(pos.par_chunks_mut(2)).for_each(|(v, p)| {
+            v[0] += (ax - p[0]) * 0.0016 * alpha;
+            v[1] += (ay - p[1]) * 0.0016 * alpha;
+            p[0] += v[0].clamp(-14.0, 14.0);
+            p[1] += v[1].clamp(-14.0, 14.0);
+            v[0] *= 0.55;
+            v[1] *= 0.55;
+        });
+        if let Some((i, x, y)) = *hold {
+            if i < n {
+                pos[2 * i] = x;
+                pos[2 * i + 1] = y;
+                vel[2 * i] = 0.0;
+                vel[2 * i + 1] = 0.0;
+            }
+        }
+    }
+    sim.alpha = if sim.hold.is_some() {
+        (sim.alpha * 0.94).max(0.12)
+    } else {
+        sim.alpha * 0.94
+    };
+    GraphTick { positions: sim.pos.clone(), alpha: sim.alpha }
+}
+
+/// Start the layout. `edges` arrive as flat index pairs into `nodes`, in the
+/// same order the frontend renders, so a tick needs no id lookup.
+#[tauri::command]
+fn graph_seed(
+    nodes: Vec<String>,
+    edges: Vec<usize>,
+    positions: Option<Vec<f64>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<GraphTick, String> {
+    let mut sim = make_sim(nodes, edges)?;
+    // Positions the canvas already has, in the same order as `nodes`: refreshing
+    // the index should nudge the layout, not scatter it back to the spiral.
+    if let Some(p) = positions {
+        if p.len() == sim.pos.len() {
+            sim.pos = p;
+        }
+    }
+    let tick = sim_step(&mut sim);
+    *state.graph.lock().map_err(|e| e.to_string())? = Some(sim);
+    Ok(tick)
+}
+
+/// Build the layout from ids and flat index pairs. The ceilings are the point:
+/// the spatial hash made the old 380-node canvas limit pointless.
+fn make_sim(nodes: Vec<String>, edges: Vec<usize>) -> Result<GraphSim, String> {
+    if nodes.len() > MAX_GRAPH_NODES {
+        return Err(format!("Graph has {} nodes (max {MAX_GRAPH_NODES})", nodes.len()));
+    }
+    if edges.len() > MAX_GRAPH_EDGES * 2 {
+        return Err("Graph has too many edges".to_string());
+    }
+    let n = nodes.len();
+    let mut sim = GraphSim {
+        ids: nodes,
+        vel: vec![0.0; n * 2],
+        alpha: 1.0,
+        ..GraphSim::default()
+    };
+    // A spread-out spiral, like the canvas fallback, so switching backends does
+    // not jump the layout.
+    for i in 0..n {
+        let f = i as f64;
+        sim.pos.push(f % 7.0 * 8.0 - 24.0 + f.cos() * 60.0);
+        sim.pos.push(f % 5.0 * 9.0 - 22.0 + f.sin() * 60.0);
+    }
+    for pair in edges.chunks(2) {
+        if pair.len() == 2 && pair[0] < n && pair[1] < n && pair[0] != pair[1] {
+            sim.edges.push((pair[0], pair[1]));
+        }
+    }
+    Ok(sim)
+}
+
+/// Keep only the rows in `folder`, and in its subfolders.
+fn rows_in_folder(rows: &[MetadataRow], folder: &str) -> Vec<MetadataRow> {
+    rows.iter()
+        .filter(|r| r.folder == folder || r.folder.starts_with(&format!("{folder}/")))
+        .cloned()
+        .collect()
+}
+
+/// Advance one frame. `hold` is `[index, x, y]` for a node being dragged.
+#[tauri::command]
+fn graph_tick(
+    hold: Option<[f64; 3]>,
+    state: tauri::State<'_, AppState>,
+) -> Result<GraphTick, String> {
+    let mut slot = state.graph.lock().map_err(|e| e.to_string())?;
+    let Some(sim) = slot.as_mut() else {
+        return Err("No graph is running".to_string());
+    };
+    sim.hold = hold.map(|[i, x, y]| (i as usize, x, y));
+    Ok(sim_step(sim))
+}
+
+#[tauri::command]
+fn graph_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    *state.graph.lock().map_err(|e| e.to_string())? = None;
+    Ok(())
+}
+
+/// Watch the vault in the background and emit `vault-changed` when something
+/// moved. Replaces any watcher from a previous vault; the old debounce thread
+/// notices `alive` and exits.
+#[tauri::command]
+fn watch_vault(
+    root: String,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let path = vault_path(&state, &root)?;
+    {
+        let slot = state.watcher.lock().map_err(|e| e.to_string())?;
+        if slot.as_ref().map(|w| w.root == path).unwrap_or(false) {
+            return Ok(());
+        }
+    }
+    let flag = Arc::new(AtomicBool::new(false));
+    let debounce_flag = flag.clone();
+    let alive = Arc::new(AtomicBool::new(true));
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if res.is_ok() {
+            debounce_flag.store(true, Ordering::Relaxed);
+        }
+    })
+    .map_err(|e| format!("Vault watcher could not start: {e}"))?;
+    watcher
+        .watch(&path, RecursiveMode::Recursive)
+        .map_err(|e| format!("Vault watcher could not watch {}: {e}", path.display()))?;
+    let previous = state
+        .watcher
+        .lock()
+        .map_err(|e| e.to_string())?
+        .replace(VaultWatch { watcher, root: path.clone(), alive: alive.clone() });
+    if let Some(old) = previous {
+        old.alive.store(false, Ordering::Relaxed);
+    }
+    thread::spawn(move || {
+        while alive.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(250));
+            if flag.compare_exchange(true, false, Ordering::Acquire, Ordering::Acquire).is_ok() {
+                if app.emit("vault-changed", ()).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    Ok(())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1160,10 +1982,18 @@ pub fn run() {
             vault_index,
             get_backlinks,
             toggle_task,
+            set_task_due,
             rename_note,
             read_canvas,
             write_canvas,
-            list_canvas
+            list_canvas,
+            get_folder_metadata,
+            save_attachment,
+            read_asset,
+            graph_seed,
+            graph_tick,
+            graph_stop,
+            watch_vault
         ])
         .manage(AppState::default())
         .run(tauri::generate_context!())
@@ -1600,5 +2430,203 @@ mod tests {
         let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.dirty).unwrap();
         assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn frontmatter_fields_fold_lists_and_drop_tags() {
+        let fields = frontmatter_fields(
+            "status: doing\nowner:\n  - Ada\n  - Grace\ntags: work, deep\nnote: \"long\"\n  continues here\n",
+        );
+        assert_eq!(fields[0].key, "status");
+        assert_eq!(fields[0].value, "doing");
+        assert_eq!(fields[1].key, "owner");
+        assert_eq!(fields[1].value, "Ada, Grace");
+        assert_eq!(fields[2].key, "note");
+        assert_eq!(fields[2].value, "\"long\", continues here", "quotes stay, exactly as the preview shows them");
+        assert_eq!(fields.len(), 3, "tags belongs to the tag column, not a column of its own");
+    }
+
+    #[test]
+    fn metadata_rows_describe_every_note() {
+        let root = temp_vault("meta");
+        write(&root.join("Journal.md"), "---\nstatus: done\n---\nBody body\n");
+        write(
+            &root.join("Projects/Deep/Nested.md"),
+            "---\nstatus: idea\ntags: #deep\n---\nNested body\n- [ ] 📅 2026-12-11 Dig\n",
+        );
+        write(&root.join("Alpha.md"), "# Alpha\nplain note, no frontmatter\n");
+        write(&root.join("Projects/Beta.md"), "---\nowner: ada\n---\n- [x] 📅 2026-01-02 Shipped\n");
+        write(&root.join("Gamma.md"), "---\nstatus: idea\n---\n- [ ] Dig deeper\n");
+        let state = AppState::default();
+        let cache = metadata_for(&root, &state, false).unwrap();
+        let row = |name: &str| cache.rows.iter().find(|r| r.name == name).expect("row").clone();
+        assert_eq!(cache.rows.len(), 5);
+        assert_eq!(row("Journal.md").folder, "");
+        assert_eq!(row("Journal.md").fields[0].value, "done");
+        assert_eq!(row("Journal.md").words, 6, "frontmatter counts as words, as the stats do");
+        assert_eq!(row("Alpha.md").fields, Vec::<MetaField>::new(), "no frontmatter, no columns");
+        let nested = row("Nested.md");
+        assert_eq!(nested.folder, "Projects/Deep");
+        assert_eq!(nested.tags, vec!["deep".to_string()]);
+        assert_eq!(nested.open_tasks, 1);
+        assert_eq!(nested.done_tasks, 0);
+        let beta = row("Beta.md");
+        assert_eq!(beta.folder, "Projects");
+        assert_eq!(beta.done_tasks, 1);
+        assert_eq!(beta.open_tasks, 0);
+        assert_eq!(rows_in_folder(&cache.rows, "Projects").len(), 2, "the folder and its subfolder");
+        assert_eq!(rows_in_folder(&cache.rows, "Projects/Deep").len(), 1);
+        // Writing a note invalidates the rows, because the index behind them rebuilds.
+        fs::write(root.join("Journal.md"), "---\nstatus: open\n---\nBody\n").unwrap();
+        let rebuilt = metadata_for(&root, &state, false).unwrap();
+        assert!(!Arc::ptr_eq(&cache, &rebuilt));
+        assert_eq!(
+            rebuilt.rows.iter().find(|r| r.name == "Journal.md").unwrap().fields[0].value,
+            "open"
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn metadata_view_reads_a_large_vault_in_one_go() {
+        let root = std::env::temp_dir().join(format!("zephyr-meta-{}-{}", std::process::id(), now_ms()));
+        for i in 0..900 {
+            let folder = if i % 3 == 0 { "Projects" } else { "" };
+            let body = format!("---\nstatus: step{}\nowner: ada\ntags: work\n---\nNote {i}\n", i % 4);
+            write(&root.join(folder).join(format!("Note{i}.md")), &body);
+        }
+        let state = AppState::default();
+        let started = Instant::now();
+        let cache = metadata_for(&root, &state, false).unwrap();
+        let ms = started.elapsed().as_millis();
+        assert_eq!(cache.rows.len(), 900);
+        assert!(cache.rows.iter().all(|r| r.fields.len() == 2), "tags is not a column");
+        assert_eq!(rows_in_folder(&cache.rows, "Projects").len(), 300);
+        assert!(ms < 600, "the database view crawled: {ms}ms");
+        assert!(Arc::ptr_eq(&cache, &metadata_for(&root, &state, false).unwrap()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tasks_scrape_and_rewrite_due_dates() {
+        let root = temp_vault("due");
+        write(&root.join("Board.md"), "- [ ] Ship Zephyr\n- [x] 📅 2026-01-02 Shipped\n");
+        let index = build_index(&root);
+        let ship = index.tasks.iter().find(|t| t.text == "Ship Zephyr").expect("task");
+        assert_eq!(ship.due, None);
+        let shipped = index.tasks.iter().find(|t| t.text.contains("Shipped")).expect("task");
+        assert_eq!(shipped.due.as_deref(), Some("2026-01-02"));
+
+        let mut line = "- [ ] Ship Zephyr".to_string();
+        assert!(set_task_due_line(&mut line, Some("2026-12-11")));
+        assert_eq!(line, "- [ ] Ship Zephyr 📅 2026-12-11");
+        assert!(set_task_due_line(&mut line, Some("2027-01-05")), "a move replaces the date");
+        assert_eq!(line, "- [ ] Ship Zephyr 📅 2027-01-05");
+        assert!(set_task_due_line(&mut line, None));
+        assert_eq!(line, "- [ ] Ship Zephyr");
+        let mut prose = "just prose".to_string();
+        assert!(!set_task_due_line(&mut prose, Some("2026-12-11")));
+        assert_eq!(valid_date("2026-12-1"), None);
+        assert_eq!(valid_date("2026-12-11"), Some("2026-12-11".to_string()));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn base64_round_trips_every_length() {
+        for len in 0..200 {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 13) as u8).collect();
+            assert_eq!(base64_decode(&base64_encode(&bytes)).expect("decoded"), bytes);
+        }
+        assert!(base64_decode("!!!! not base64").is_err());
+        assert!(base64_decode("AAAAB").is_err(), "a lone leftover nibble is not base64");
+    }
+
+    #[test]
+    fn attachments_land_beside_the_note_and_read_back() {
+        let root = temp_vault("attach");
+        write(&root.join("Projects/Beta.md"), "# Beta\n");
+        let note = root.join("Projects/Beta.md");
+        let png: Vec<u8> = [0x89u8, 80, 78, 71, 13, 10, 26, 10]
+            .into_iter()
+            .chain((0..40u8).map(|i| i))
+            .collect();
+        let saved = save_attachment_at(&note, "screenshot 2026?!png", &png).expect("saved");
+        assert_eq!(saved.mime, "image/png");
+        assert_eq!(saved.bytes, png.len());
+        assert!(saved.rel.starts_with(".attachments/"));
+        let file = PathBuf::from(&saved.path);
+        assert_eq!(file.parent().unwrap(), note.parent().unwrap().join(".attachments"));
+        let name = file.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with(".png") && !name.contains(' ') && !name.contains('?'));
+        let stamp = timestamp_stamp();
+        assert!(name.len() > stamp.len(), "names are timestamped: {name}");
+        assert_eq!(name[..10], stamp[..10], "stamped with today at least");
+        let asset = read_asset_at(&file).expect("asset");
+        assert_eq!(asset.mime, "image/png");
+        assert_eq!(base64_decode(&asset.data).expect("decoded"), png);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn attachments_are_bounded_and_named_sensibly() {
+        let root = temp_vault("bounds");
+        write(&root.join("Alpha.md"), "# Alpha\n");
+        let note = root.join("Alpha.md");
+        assert!(save_attachment_at(&note, "x.png", &[]).is_err());
+        assert!(save_attachment_at(&note, "x.png", &vec![0u8; MAX_ATTACHMENT_BYTES + 1]).is_err());
+        assert_eq!(safe_attachment_name("../../evil/../a b.png", "image/png"), "a-b.png");
+        assert_eq!(safe_attachment_name("no-extension", "image/webp"), "no-extension.webp");
+        assert_eq!(safe_attachment_name("!!!", "image/png"), "paste.png");
+        assert!(read_asset_at(&root.join("missing.png")).is_err());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn timestamp_stamp_is_shaped_like_a_date() {
+        let stamp = timestamp_stamp();
+        let parts: Vec<&str> = stamp.split('-').collect();
+        assert_eq!(parts.len(), 4, "{stamp}");
+        assert!(parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())));
+        assert_eq!(parts[0].len(), 4);
+        assert_eq!(parts[3].len(), 6);
+    }
+
+    #[test]
+    fn graph_layout_spreads_nodes_far_past_the_old_cap() {
+        let ids: Vec<String> = (0..900).map(|i| format!("note-{i}")).collect();
+        let edges: Vec<usize> = (0..899).flat_map(|i| [i, i + 1]).collect();
+        let mut sim = make_sim(ids, edges).expect("sim");
+        let first = sim_step(&mut sim);
+        assert_eq!(first.positions.len(), 1800);
+        assert!(first.positions.iter().all(|v| v.is_finite()));
+        for _ in 0..40 {
+            sim_step(&mut sim);
+        }
+        let dist = |a: usize, b: usize| {
+            let dx = sim.pos[2 * a] - sim.pos[2 * b];
+            let dy = sim.pos[2 * a + 1] - sim.pos[2 * b + 1];
+            (dx * dx + dy * dy).sqrt()
+        };
+        assert!(dist(0, 1) > 20.0, "springs hold a chain apart, not collapsed");
+        assert!(dist(0, 800) > 200.0, "repulsion pushes the far end away");
+        assert!(sim.alpha < 1.0, "the layout cools");
+    }
+
+    #[test]
+    fn graph_tick_pins_a_dragged_node() {
+        let ids: Vec<String> = (0..6).map(|i| format!("n{i}")).collect();
+        let edges: Vec<usize> = (0..5).flat_map(|i| [i, i + 1]).collect();
+        let mut sim = make_sim(ids, edges).expect("sim");
+        sim.hold = Some((2, 123.0, -45.0));
+        let tick = sim_step(&mut sim);
+        assert_eq!(tick.positions[4], 123.0);
+        assert_eq!(tick.positions[5], -45.0);
+        assert!(tick.alpha >= 0.12, "a drag keeps the layout warm");
+    }
+
+    #[test]
+    fn graph_seed_refuses_the_ceiling() {
+        let ids: Vec<String> = (0..MAX_GRAPH_NODES + 1).map(|i| format!("n{i}")).collect();
+        assert!(make_sim(ids, vec![]).is_err());
     }
 }
