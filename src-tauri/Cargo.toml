@@ -2,6 +2,7 @@
 name = "zephyr"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 # Two binaries: the app and zephyr-cli. `cargo run` and `cargo tauri dev` mean the app.
 default-run = "zephyr"
 

@@ -209,3 +209,7 @@ Measured on one dev box (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.5
 ## Not built yet
 
 A plugin system, on purpose: Zephyr stays built-in only. The earlier feature backlog is all built: database view, kanban hub with drag-to-reschedule, visual table-cell editor, pasted attachments, graph physics in Rust, and ` ```kanban `/` ```calendar ` embeds.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
