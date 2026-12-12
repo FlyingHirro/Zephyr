@@ -51,11 +51,36 @@
     };
     let appliedView = null;
 
-    let saveTimer = 0, searchTimer = 0, previewTimer = 0, indexTimer = 0, canvasTimer = 0;
+    // Per-document pending writes and their timers belong to the save engine
+    // (core/documents.js); these are the page's own view-refresh timers.
+    let searchTimer = 0, previewTimer = 0, indexTimer = 0;
     let outlineTimer = 0;
+    let metaTimer = 0;
     let graph = null;
     let drawing = null;
-    let metaTimer = 0;
+
+    // ---------- the save engine ----------
+    // One engine owns destination + bytes + version + pending timer per document.
+    // Every save goes through it, so there is no code path that writes the old file
+    // with the new document's content.
+    const docs = window.documents;
+    const transport = {
+        read: (req) => docs.typeOf(req.path) === 'canvas'
+            ? invoke('read_canvas', { path: req.path })
+            : invoke('read_file', { path: req.path }),
+        write: (req) => req.type === 'canvas'
+            ? invoke('save_canvas', { path: req.path, doc: req.doc, expectedRevision: req.expectedRevision })
+            : invoke('write_file', { path: req.path, content: req.content, expectedRevision: req.expectedRevision }),
+        create: (req) => req.type === 'canvas'
+            ? invoke('create_file', { path: req.path, content: JSON.stringify(req.doc) })
+            : invoke('create_file', { path: req.path, content: req.content }),
+        journalRead: (req) => invoke('journal_read', { path: req.path }),
+        journalDiscard: (req) => invoke('journal_discard', { path: req.path }),
+    };
+    let navSeq = 0;      // a response is valid only for the navigation that asked for it
+    let keptDrafts = []; // journaled drafts the backend is holding, listed in Settings
+    let closing = false;
+    const isStale = (seq) => seq !== navSeq;
 
     // The graph's forces run in Rust (graph_seed / graph_tick / graph_stop): a
     // spatial hash plus rayon keeps a big vault moving, and there is no canvas
@@ -94,7 +119,6 @@
     };
     let prefs = Q.loadPrefs(store, DEFAULT_PREFS);
     let graphTag = null;      // graph narrowed to one tag, if asked
-    let diskMtime = 0;        // mtime the open file had when we read it
     let colorPick = -1;       // canvas colour cycle position
 
     const findBar = $('find-bar');
@@ -117,7 +141,6 @@
     const metaOf = (path) =>
         (state.index && state.index.files.find(f => f.path === path)) ||
         state.canvases.find(c => c.path === path) || {};
-    const diskMtimeOf = (path) => metaOf(path).mtime_ms || 0;
 
     const recentRank = (path) => {
         if (Q.pins(store, state.root).has(path)) return -1;
@@ -245,8 +268,7 @@
         if (!s) return;
         if (s.tab) switchTab(s.tab);
         if (!s.file || !metaOf(s.file)) return;
-        if (s.file.endsWith('.canvas')) await openCanvas(s.file);
-        else await openFile(s.file);
+        await navigate(s.file);
         editor.selectionStart = editor.selectionEnd = s.caret || 0;
         if (s.scrollTop) editor.scrollTop = s.scrollTop;
         if (s.view && s.view !== 'edit') setView(s.view);
@@ -286,6 +308,7 @@
             box.classList.remove('hidden');
             const close = (value) => {
                 box.classList.add('hidden');
+                $('modal-extra').textContent = '';
                 $('modal-ok').onclick = null;
                 $('modal-cancel').onclick = null;
                 closeDialog = null;
@@ -311,6 +334,51 @@
 
     function confirmBox(title, message) {
         return modal(title, el('div', undefined, message), 'Delete', true);
+    }
+
+    // A dialog with real choices: each button answers with its action, Cancel answers
+    // null. The first action is the primary button so the dialog still reads normally.
+    function modalChoice(title, bodyNode, actions) {
+        return new Promise((resolve) => {
+            const box = $('modal');
+            $('modal-title').textContent = title;
+            const body = $('modal-body');
+            body.textContent = '';
+            body.appendChild(bodyNode);
+            const extra = $('modal-extra');
+            extra.textContent = '';
+            let done = false;
+            const close = (value) => {
+                if (done) return;
+                done = true;
+                box.classList.add('hidden');
+                extra.textContent = '';
+                $('modal-ok').onclick = null;
+                $('modal-cancel').onclick = null;
+                closeDialog = null;
+                resolve(value);
+            };
+            actions.forEach((action) => {
+                const button = el('button', 'ghost-btn' + (action.danger ? ' danger' : ''), action.label);
+                button.onclick = () => close(action);
+                extra.appendChild(button);
+            });
+            const ok = $('modal-ok');
+            ok.textContent = actions[0].label;
+            ok.className = 'primary-btn' + (actions[0].danger ? ' danger' : '');
+            ok.onclick = () => close(actions[0]);
+            $('modal-cancel').onclick = () => close(null);
+            closeDialog = () => close(null);
+            box.classList.remove('hidden');
+        });
+    }
+
+    function comparePane(label, text, sub) {
+        const pane = el('div', 'compare-pane');
+        pane.appendChild(el('div', 'compare-head', label));
+        if (sub) pane.appendChild(el('div', 'compare-sub', sub));
+        pane.appendChild(el('pre', 'compare-text', text === null || text === undefined ? '(nothing on disk)' : text));
+        return pane;
     }
 
     function fail(err) {
@@ -351,6 +419,9 @@
     // ---------- vault ----------
 
     async function pickVault() {
+        // Unsaved work is resolved before the backend changes the active vault,
+        // so a draft can never be aimed at the new vault's matching path.
+        if (!(await settleEverything('Opening a different vault'))) return;
         let chosen = null;
         try {
             // The backend shows the picker and remembers the folder: every
@@ -361,12 +432,30 @@
             return;
         }
         if (!chosen) return;
+        // Everything that belonged to the old vault is dropped at once: sessions,
+        // believed revisions, pending timers and caches.
+        navSeq++;
+        docs.closeAll();
+        clearTimeout(searchTimer); clearTimeout(previewTimer);
+        clearTimeout(indexTimer); clearTimeout(outlineTimer); clearTimeout(metaTimer);
         state.root = chosen;
         state.file = null;
         state.canvas = null;
         state.view = 'edit';
-        clearTimeout(canvasTimer);
+        state.prevView = 'edit';
+        state.index = null;
+        state.canvases = [];
+        state.meta = null;
+        state.metaFolder = '';
+        state.metaFilter = '';
+        state.tagFilter = null;
+        graphTag = null;
+        keptDrafts = [];
+        assetUrls.clear();
+        editor.value = '';
+        editor.readOnly = false;
         fileTitle.textContent = '—';
+        refreshSaveBadge();
         applyView();
         await refresh(true);
         await restoreSession();
@@ -413,7 +502,7 @@
         row.title = canvas
             ? f.path
             : `${f.path}\n${f.words} words · ${f.tags.length ? f.tags.join(' ') : 'no tags'}`;
-        row.onclick = () => canvas ? openCanvas(f.path) : openFile(f.path);
+        row.onclick = () => navigate(f.path);
         return row;
     }
 
@@ -469,21 +558,58 @@
         $('tree-collapse').classList.toggle('active', anyCollapsed);
     }
 
-    async function openFile(path) {
+    // ---------- navigation ----------
+    // One path decides the destination, resolves what is being left, reads the new
+    // document and renders it. Every caller — tree, links, search, switcher, graph,
+    // table, board, task jumps, session restore — goes through here.
+    async function navigate(path) {
+        if (!path) { fail('Nothing to open.'); return false; }
+        if (!state.root) { fail('Open a vault folder first (Ctrl+O).'); return false; }
+        const seq = ++navSeq;
+        if (!(await settleCurrent('switching documents'))) return false;
+        if (isStale(seq)) return false;
+        const type = docs.typeOf(path);
+        let read;
         try {
-            state.content = await invoke('read_file', { path });
-        } catch (e) { fail(e); return; }
-        state.canvas = null;
-        clearTimeout(canvasTimer);
+            read = type === 'canvas'
+                ? await invoke('read_canvas', { path })
+                : await invoke('read_file', { path });
+        } catch (e) {
+            // A failed read leaves the old document exactly where it was: no blank
+            // editor, no lost draft, no half-open title.
+            if (!isStale(seq)) fail(e);
+            return false;
+        }
+        if (isStale(seq)) return false;
         closeCellEditor(false);
+        const session = docs.open(path, type === 'canvas' ? read.doc : read.content,
+            type === 'canvas'
+                ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
+                : { type: 'note', revision: read.revision, eol: read.eol, final_newline: read.final_newline });
+        applyDocument(path, session);
+        return true;
+    }
+
+    function applyDocument(path, session) {
         state.file = path;
-        editor.value = state.content;
+        state.canvas = session.type === 'canvas' ? session.content : null;
         fileTitle.textContent = baseName(path);
+        canvasNameBtn.textContent = baseName(path);
         document.title = 'Zephyr — ' + baseName(path);
-        markSaved('Opened');
-        Q.pushRecent(store, state.root, path);
-        diskMtime = diskMtimeOf(path);
+        if (session.type === 'canvas') {
+            editor.value = '';
+            const view = ensureDrawing();
+            view.setData(session.content);
+            view.setReadOnly(session.readOnly);
+            view.setSnap(prefs.canvasSnap);
+            view.resize();
+            state.view = state.view === 'graph' ? 'edit' : state.view;
+        } else {
+            editor.value = session.content;
+        }
         setDiskBadge(false);
+        refreshSaveBadge();
+        Q.pushRecent(store, state.root, path);
         applyView();
         renderTree();
         renderLinks();
@@ -496,9 +622,10 @@
         applyChrome();
         hideSuggestions();
         if (!findBar.classList.contains('hidden')) runFind();
-        if (state.view !== 'edit') renderPreview();
+        if (state.view !== 'edit' && session.type === 'note') renderPreview();
         saveSession();
     }
+
 
     // ---------- saving ----------
 
@@ -516,50 +643,292 @@
         diskBadge.classList.toggle('hidden', !on);
     }
 
-    // Plain files on disk, so something else may edit them while you type: a
-    // newer mtime plus unsaved keystrokes means your next save would overwrite
-    // it. Say so rather than silently winning. If nothing is unsaved, reload.
-    async function checkDisk() {
-        if (!state.root || !state.file || state.canvas) return;
-        let idx;
-        try {
-            idx = await invoke('vault_index', { root: state.root, force: false });
-        } catch (_) { return; }
-        if (idx && state.index && idx.generated_ms !== state.index.generated_ms) {
-            state.index = idx;
-            renderStats();
-            renderTree();
-            renderLinks();
-            renderTasks();
-            renderTags();
-            renderOutline();
-            renderGraph();
+    // The badge states a real outcome. A preference (autosave on or off) is not a
+    // document state and never writes "Saved" by itself.
+    function refreshSaveBadge() {
+        const session = docs.current(state.file);
+        if (!session) {
+            saveState.className = 'save-state';
+            saveState.textContent = '';
+            return;
         }
-        const now = diskMtimeOf(state.file);
-        if (!now || !diskMtime || now <= diskMtime) { setDiskBadge(false); return; }
-        if (saveState.classList.contains('dirty')) setDiskBadge(true);
-        else {
-            // Reloading a file you have not edited should not move the caret or
-            // throw away the part of the note you were reading.
-            const caret = editor.selectionStart, scroll = editor.scrollTop;
-            await openFile(state.file);
-            editor.selectionStart = editor.selectionEnd = caret;
-            editor.scrollTop = scroll;
+        if (session.state === 'conflict') { saveState.className = 'save-state conflict'; saveState.textContent = 'changed outside — resolve'; }
+        else if (session.state === 'missing') { saveState.className = 'save-state conflict'; saveState.textContent = 'gone from disk — resolve'; }
+        else if (session.state === 'blocked') { saveState.className = 'save-state conflict'; saveState.textContent = 'save failed — resolve'; }
+        else if (session.dirty) markDirty();
+        else if (session.readOnly) { saveState.className = 'save-state'; saveState.textContent = 'read-only'; }
+        else markSaved(session.savedAt
+            ? 'Saved ' + new Date(session.savedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            : 'Opened');
+    }
+
+    // While a write is in flight the document cannot be edited, so no bytes can
+    // arrive that the response does not describe.
+    function lockEditor(on) {
+        editor.readOnly = on;
+        if (drawing) drawing.setLocked(on);
+        document.body.classList.toggle('writing', on);
+    }
+
+    async function writeDocument(session) {
+        lockEditor(true);
+        try {
+            const result = await docs.save(session, transport);
+            if (result.status === 'saved') afterSave(session);
+            return result;
+        } finally {
+            lockEditor(false);
         }
     }
 
+    function afterSave(session) {
+        setDiskBadge(false);
+        refreshSaveBadge();
+        // Bytes typed while the write was in flight are newer than what landed: the
+        // editor keeps them and the document stays unsaved.
+        if (session.type === 'note' && session.path === state.file && editor.value !== session.content) {
+            docs.touch(session, editor.value);
+            refreshSaveBadge();
+            notice('Kept as unsaved: you typed while it was writing');
+        }
+        clearTimeout(indexTimer);
+        indexTimer = setTimeout(() => refresh(true), 800);
+    }
+
+    async function saveDocument(session) {
+        const result = await writeDocument(session);
+        if (result.status === 'saved' || result.status === 'clean' || result.status === 'busy') return result;
+        await resolveConflict(session);
+        return result;
+    }
+
+    // Ctrl+S: one attempt per document, no save queued behind it.
     async function saveNow() {
-        if (!state.file) return;
-        if (state.canvas) return saveCanvasNow();
+        const session = docs.current(state.file);
+        if (!session) { fail('Nothing open — there is nowhere to save to.'); return; }
+        if (session.readOnly) { notice('That board is read-only: Zephyr will not write it'); return; }
+        docs.clearFlush(session);
+        const result = await writeDocument(session);
+        if (result.status === 'clean') { notice('Nothing to save'); return; }
+        if (result.status === 'busy') { notice('That document is already being written'); return; }
+        if (result.status === 'saved') { notice('Saved'); return; }
+        await resolveConflict(session);
+    }
+
+    // Leaving a document: its pending write lands, or the user decides what happens
+    // to the draft. Nothing is thrown away silently.
+    async function settleCurrent(reason) {
+        const session = docs.current(state.file);
+        if (!session) return true;
+        if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') {
+            return await resolveConflict(session);
+        }
+        if (!session.dirty) { docs.clearFlush(session); return true; }
+        if (!prefs.autosaveMs) {
+            const action = await leaveChoice(session, reason);
+            if (!action) return false;
+            if (action.kind === 'discard') { docs.close(session.path); return true; }
+        }
+        docs.clearFlush(session);
+        const result = await writeDocument(session);
+        if (result.status === 'saved' || result.status === 'clean') {
+            const left = docs.current(session.path);
+            return !left || !left.dirty;
+        }
+        return await resolveConflict(session);
+    }
+
+    function leaveChoice(session, reason) {
+        const body = el('div', undefined,
+            `${reason}: ${baseName(session.path)} has unsaved changes, and autosave is off, so nothing has been written yet.`);
+        return modalChoice('Unsaved changes', body, [
+            { kind: 'save', label: 'Save it' },
+            { kind: 'discard', label: 'Throw it away', danger: true },
+        ]);
+    }
+
+    // Plain files on disk, so something else may edit them while you type. A
+    // different revision plus unsaved keystrokes is a conflict, not a silent win.
+    async function checkDisk() {
+        if (!state.root || !state.file) return;
+        const session = docs.current(state.file);
+        if (!session) return;
+        // A conflict is never dismissed by the watcher: only the user resolves it.
+        if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') return;
+        let disk;
+        try { disk = await invoke('file_state', { path: state.file }); } catch (_) { return; }
+        if (docs.current(state.file) !== session) return;
+        if (!disk.exists) {
+            if (session.dirty) {
+                docs.markMissing(session, `${baseName(state.file)} was deleted outside Zephyr. Your draft is still here.`);
+                refreshSaveBadge();
+                await resolveConflict(session);
+            } else {
+                notice(`${baseName(state.file)} was deleted outside Zephyr`);
+                docs.close(state.file);
+                state.file = null;
+                state.canvas = null;
+                editor.value = '';
+                fileTitle.textContent = '—';
+                refreshSaveBadge();
+                applyView();
+                renderLinks();
+            }
+            return;
+        }
+        if (disk.revision === session.diskRevision) { setDiskBadge(false); refreshSaveBadge(); return; }
+        if (session.dirty) {
+            setDiskBadge(true);
+            refreshSaveBadge();
+            notice('Changed outside Zephyr while you were typing — click “changed on disk” to resolve');
+            return;
+        }
+        // Nothing unsaved: adopt the outside version, keeping the caret and the scroll.
+        const next = await docs.reload(session, transport).catch(() => null);
+        if (next) adopt(next);
+    }
+
+    // A document the engine already knows about, painted again without a new read.
+    function adopt(session) {
+        if (session.path !== state.file) return;
+        if (session.type === 'canvas') {
+            state.canvas = session.content;
+            const view = ensureDrawing();
+            view.setData(session.content);
+            view.setReadOnly(session.readOnly);
+            view.setSnap(prefs.canvasSnap);
+            view.resize();
+        } else {
+            const caret = editor.selectionStart, scroll = editor.scrollTop;
+            editor.value = session.content;
+            editor.selectionStart = editor.selectionEnd = caret;
+            editor.scrollTop = scroll;
+            if (state.view !== 'edit') renderPreview();
+            renderOutline();
+        }
+        setDiskBadge(false);
+        refreshSaveBadge();
+        updateEditorStats();
+        updateCaret();
+    }
+
+    async function showCompare(session, kept) {
+        const cmp = docs.compare(session);
+        const body = el('div', 'compare');
+        body.appendChild(comparePane('Your draft', cmp.mine, cmp.editRevision));
+        body.appendChild(comparePane('On disk', cmp.theirs, cmp.diskRevision));
+        body.appendChild(comparePane('Last saved by Zephyr', cmp.saved, cmp.savedRevision));
+        if (kept) body.appendChild(comparePane('Kept by the backend', kept.content, `${kept.message} · ${new Date(kept.saved_ms).toLocaleString()}`));
+        await modalChoice('Three versions of this file', body, [{ kind: 'back', label: 'Back' }]);
+    }
+
+    // The conflict dialog keeps offering its four actions until one of them settles.
+    async function resolveConflict(session) {
+        if (session && docs.current(session.path) !== session) session = docs.current(session.path);
+        if (!session) return true;
+        if (session.state === 'missing') return await resolveMissing(session);
+        let kept = null;
+        try { kept = await docs.journal(session, transport); } catch (_) { kept = null; }
+        const body = el('div');
+        body.appendChild(el('div', undefined, session.lastError || 'The file on disk is not the version Zephyr read.'));
+        body.appendChild(el('div', 'sub', kept
+            ? 'Your draft is also kept in .zephyr-journal/ until this is resolved.'
+            : 'Nothing was written. Your draft is still in the editor.'));
+        for (;;) {
+            const action = await modalChoice('Outside change', body, [
+                { kind: 'compare', label: 'Compare' },
+                { kind: 'copy', label: 'Save a copy' },
+                { kind: 'disk', label: 'Reload the disk version', danger: true },
+                { kind: 'mine', label: 'Overwrite the disk', danger: true },
+            ]);
+            if (!action) return false;
+            if (action.kind === 'compare') { await showCompare(session, kept); continue; }
+            if (action.kind === 'copy') {
+                const copy = await docs.keepCopy(session, transport);
+                notice(copy.status === 'copied' ? `Copy written as ${baseName(copy.path)}` : `The copy did not land: ${copy.message}`);
+                if (copy.status === 'copied') await refresh(true);
+                continue;
+            }
+            if (action.kind === 'disk') {
+                const next = await docs.reload(session, transport).catch((e) => { fail(e); return null; });
+                if (!next) return false;
+                adopt(next);
+                notice('Reloaded the outside version; your draft was dropped deliberately');
+                const left = docs.current(next.path);
+                return !left || !left.dirty;
+            }
+            lockEditor(true);
+            const result = await docs.overwrite(session, transport);
+            lockEditor(false);
+            if (result.status === 'saved') { afterSave(session); notice('Overwritten deliberately'); return !session.dirty; }
+            notice(result.message || 'That write did not land.');
+        }
+    }
+
+    async function resolveMissing(session) {
+        const body = el('div', undefined,
+            `${baseName(session.path)} is no longer on disk. Your draft is still here, so nothing has been lost.`);
+        const action = await modalChoice('File is gone', body, [
+            { kind: 'write', label: 'Write it back' },
+            { kind: 'close', label: 'Close this document', danger: true },
+        ]);
+        if (!action) return false;
+        if (action.kind === 'write') {
+            const result = await docs.recreate(session, transport);
+            if (result.status === 'created') {
+                refreshSaveBadge();
+                await refresh(true);
+                notice('Written back');
+                return true;
+            }
+            fail(result.message || 'It could not be written back.');
+            return false;
+        }
+        docs.close(session.path);
+        if (session.path === state.file) {
+            state.file = null;
+            state.canvas = null;
+            editor.value = '';
+            fileTitle.textContent = '—';
+            refreshSaveBadge();
+            applyView();
+            renderLinks();
+        }
+        await refresh(true);
+        return true;
+    }
+
+    // Everything unsaved, in order, until the disk agrees. Used by a vault switch
+    // and a window close: neither may move on while a document is unresolved.
+    async function settleEverything(reason) {
+        const pending = docs.dirty();
+        if (!pending.length) return true;
+        if (!prefs.autosaveMs) {
+            const body = el('div', undefined,
+                `${reason}: ${pending.length} document${pending.length === 1 ? '' : 's'} still have unsaved changes.`);
+            const action = await modalChoice('Unsaved changes', body, [
+                { kind: 'save', label: 'Save them all' },
+                { kind: 'discard', label: 'Throw them away', danger: true },
+            ]);
+            if (!action) return false;
+            if (action.kind === 'discard') { docs.closeAll(); refreshSaveBadge(); return true; }
+        }
+        lockEditor(true);
+        const result = await docs.flush(transport);
+        lockEditor(false);
+        if (result.ok) { refreshSaveBadge(); return true; }
+        notice('Nothing moved until the conflict is resolved');
+        const stuck = docs.current(result.unresolved[0]);
+        return stuck ? await resolveConflict(stuck) : false;
+    }
+
+    async function requestClose() {
+        if (closing) return;
+        closing = true;
         try {
-            await invoke('write_file', { path: state.file, content: editor.value });
-            state.content = editor.value;
-            diskMtime = diskMtimeOf(state.file);
-            setDiskBadge(false);
-            markSaved('Saved ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-            clearTimeout(indexTimer);
-            indexTimer = setTimeout(() => refresh(true), 800);
-        } catch (e) { fail(e); }
+            if (!(await settleEverything('Closing Zephyr'))) { notice('Still open: the unsaved draft is still here'); return; }
+            await invoke('close_window');
+        } catch (e) { fail(e); } finally { closing = false; }
     }
 
     function updateEditorStats() {
@@ -627,24 +996,20 @@
             a.onclick = () => {
                 const hit = findNote(a.dataset.note);
                 if (!hit) { createNote(a.dataset.note); return; }
-                openFile(hit.path).then(() => jumpToAnchor(a.dataset.anchor));
+                navigate(hit.path).then(() => jumpToAnchor(a.dataset.anchor));
             };
         });
-        // A task box in the preview ticks the file on disk, same as the panel.
+        // A task box in the preview ticks the same operation the panel uses, against
+        // the task text the index actually reported — not a line number alone.
         preview.querySelectorAll('li[data-line]').forEach((li) => {
             const box = li.querySelector('.task-box') || li;
             box.onclick = async (ev) => {
                 ev.stopPropagation();
                 if (!state.file) return;
-                try {
-                    await invoke('toggle_task', { path: state.file, line: Number(li.dataset.line) });
-                    state.content = await invoke('read_file', { path: state.file });
-                    editor.value = state.content;
-                    diskMtime = diskMtimeOf(state.file);
-                    markSaved('Saved');
-                    renderPreview();
-                    await refresh(true);
-                } catch (e) { fail(e); }
+                const line = Number(li.dataset.line);
+                const t = (state.index && state.index.tasks || []).find(x => x.file === state.file && x.line === line);
+                if (!t) { notice(`line ${line} is not a task in the index`); await refresh(true); return; }
+                await editTask(t, { done: !t.done });
             };
         });
         // #tags (inline or frontmatter chips) open the Tags panel on that tag.
@@ -687,7 +1052,7 @@
             else if (seg && seg !== '.') parts.push(seg);
         }
         const hit = findNote(parts.join('/')) || findNote(rel);
-        if (hit) openFile(hit.path);
+        if (hit) navigate(hit.path);
         else fail('No note matches the link: ' + href);
     }
 
@@ -718,7 +1083,18 @@
         boardView.classList.toggle('hidden', !boardOn);
         editor.classList.toggle('hidden', !paneOn || state.view === 'preview');
         preview.classList.toggle('hidden', !paneOn || state.view === 'edit');
-        emptyState.classList.toggle('hidden', !!state.root || !paneOn);
+        emptyState.classList.toggle('hidden', !paneOn || !!state.file);
+        $('empty-note').disabled = !state.root;
+        $('empty-switch').disabled = !state.root;
+        $('empty-canvas').disabled = !state.root;
+        // No destination means no editor: keystrokes here would have nowhere to go.
+        editor.disabled = !state.file;
+        editor.placeholder = state.file
+            ? 'Start writing… Markdown, [[wiki-links]], tasks, $latex$, mermaid'
+            : 'Nothing open — Ctrl+N writes a note, Ctrl+O opens a vault';
+        const readOnlyBoard = canvasOn && !!state.canvas && !!(docs.current(state.file) || {}).readOnly;
+        $('canvas-readonly').classList.toggle('hidden', !readOnlyBoard);
+        canvasHint.classList.toggle('hidden', !canvasOn || readOnlyBoard);
         wrapper.classList.toggle('split', state.view === 'split' && paneOn);
         $('toggle-preview').classList.toggle('active', state.view === 'preview');
         $('toggle-split').classList.toggle('active', state.view === 'split');
@@ -834,7 +1210,7 @@
             // Clicking a node leaves graph view and opens the note behind it.
             if (state.view === 'graph') state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
             applyView();
-            if (node.path) openFile(node.path);
+            if (node.path) navigate(node.path);
             else createNote(node.name);
         }, TAURI ? graphSim : null);
         if (graphTag && state.index && !state.index.tags.some(t => Q.tagMatches(t.tag, graphTag))) graphTag = null;
@@ -874,10 +1250,12 @@
     // ---------- canvas ----------
 
     function touchCanvas() {
+        const session = docs.current(state.file);
+        if (!session || session.readOnly) { notice('That board is read-only: Zephyr will not write it'); return; }
         state.canvas = drawing.getData();
-        markDirty();
-        clearTimeout(canvasTimer);
-        canvasTimer = setTimeout(saveCanvasNow, 700);
+        docs.touch(session, state.canvas);
+        refreshSaveBadge();
+        if (prefs.autosaveMs > 0) docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
         updateEditorStats();
         renderLinks();
     }
@@ -897,17 +1275,20 @@
                     drawing.redraw();
                     touchCanvas();
                 }),
-                onOpen: (link) => {
-                    const hit = findNote(String(link).replace(/\.md$/, ''));
-                    if (hit) openFile(hit.path);
-                    else fail(`No note named ${link} in this vault.`);
+                onOpen: (target) => {
+                    const text = String(target);
+                    if (/^(https?:|mailto:)/i.test(text)) { invoke('open_external', { url: text }).catch(fail); return; }
+                    const hit = findNote(text.replace(/\.md$/, ''));
+                    if (hit) navigate(hit.path);
+                    else fail(`No note named ${text} in this vault.`);
                 },
                 onLabel: (edge) => ask('Edge label', edge.label || '', 'Save').then((text) => {
                     if (text === null) return;
                     edge.label = text.trim();
                     drawing.redraw();
                     touchCanvas();
-                })
+                }),
+                onReadOnly: () => notice('That board is read-only: Zephyr will not write it')
             });
         }
         drawing.setSnap(prefs.canvasSnap);
@@ -915,49 +1296,8 @@
         return drawing;
     }
 
-    async function openCanvas(path) {
-        let doc;
-        try {
-            doc = await invoke('read_canvas', { path });
-        } catch (e) { fail(e); return; }
-        state.canvas = doc;
-        state.file = path;
-        state.content = '';
-        state.view = state.view === 'graph' ? 'edit' : state.view;
-        clearTimeout(saveTimer);
-        fileTitle.textContent = baseName(path);
-        canvasNameBtn.textContent = baseName(path);
-        document.title = 'Zephyr — ' + baseName(path);
-        markSaved('Opened');
-        Q.pushRecent(store, state.root, path);
-        diskMtime = diskMtimeOf(path);
-        setDiskBadge(false);
-        colorPick = -1;
-        const view = ensureDrawing();
-        view.setData(doc);
-        view.resize();
-        view.setSnap(prefs.canvasSnap);
-        applyView();
-        renderTree();
-        renderLinks();
-        renderTasks();
-        renderTags();
-        renderOutline();
-        renderGraph();
-        updateEditorStats();
-        updateCaret();
-        applyChrome();
-        saveSession();
-    }
-
-    async function saveCanvasNow() {
-        if (!state.file || !state.canvas || !drawing) return;
-        try {
-            await invoke('write_canvas', { path: state.file, doc: drawing.getData() });
-            state.canvas = drawing.getData();
-            markSaved('Saved ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-        } catch (e) { fail(e); }
-    }
+    // A canvas is opened by the same navigate() as a note: applyDocument() hands the
+    // document to the drawing view, and saving goes through the engine like any save.
 
     async function newCanvasFlow() {
         if (!state.root) { fail('Open a vault first (Ctrl+O).'); return; }
@@ -971,10 +1311,11 @@
             edges: []
         };
         try {
+            // Exclusive create: an existing board is reported, never replaced.
             await invoke('create_file', { path, content: JSON.stringify(starter) });
-            await refresh(true);
-            await openCanvas(path);
-        } catch (e) { fail(e); }
+        } catch (e) { fail(e); return; }
+        await refresh(true);
+        await navigate(path);
     }
 
     // ---------- outline, unresolved links, orphans ----------
@@ -1034,7 +1375,7 @@
             const row = el('div', 'link-item');
             row.appendChild(icon('i-pencil'));
             row.appendChild(el('span', undefined, baseName(o.name)));
-            row.onclick = () => openFile(o.path);
+            row.onclick = () => navigate(o.path);
             osc.appendChild(row);
         }
         outlinePanel.appendChild(osc);
@@ -1338,12 +1679,26 @@
     // Turning autosave off remembers the delay, so switching it back on returns
     // to the delay you had chosen instead of a flat 700 ms.
     let autosaveMemory = prefs.autosaveMs || 700;
+
+    // Autosave is a preference about timing, never a document state: turning it off
+    // keeps every draft, turning it on re-arms one pending write per document.
+    function applyAutosave() {
+        for (const session of docs.list()) {
+            docs.clearFlush(session);
+            if (prefs.autosaveMs > 0 && session.dirty && !session.readOnly) {
+                docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
+            }
+        }
+        refreshSaveBadge();
+        notice(prefs.autosaveMs ? `autosave ${prefs.autosaveMs}ms` : 'autosave off — Ctrl+S saves');
+        if (settingsOpen()) renderSettings();
+    }
+
     function toggleAutosave() {
         if (prefs.autosaveMs) { autosaveMemory = prefs.autosaveMs; prefs.autosaveMs = 0; }
         else prefs.autosaveMs = autosaveMemory || 700;
         Q.savePrefs(store, prefs);
-        markSaved(prefs.autosaveMs ? `Autosave ${prefs.autosaveMs}ms` : 'Autosave off — Ctrl+S saves');
-        if (!settingsOverlay.classList.contains('hidden')) renderSettings();
+        applyAutosave();
     }
 
     // ---------- command palette ----------
@@ -1372,7 +1727,8 @@
         { label: 'Find and replace in this note', keys: 'Ctrl+Shift+F', run: openFind },
         { label: 'Pin or unpin this note', keys: 'Ctrl+Shift+P', run: togglePin },
         { label: 'Rename this note', keys: 'Ctrl+R', run: startRename },
-        { label: 'Delete this note', keys: '', run: deleteFlow },
+        { label: 'Move this note to the trash', keys: '', run: deleteFlow },
+        { label: 'Close Zephyr', keys: 'Ctrl+Shift+X', run: requestClose },
         { label: 'Cycle theme: dark → void → light', keys: 'Ctrl+Shift+T', run: toggleTheme },
         { label: 'Zen mode', keys: 'Ctrl+Shift+Z', run: toggleZen },
         { label: 'Larger text', keys: 'Ctrl+Shift+E', run: () => cycleEditorSize(1) },
@@ -1465,7 +1821,17 @@
     $('toggle-outline').onclick = () => switchTab('outline');
     $('toggle-zen').onclick = toggleZen;
     $('pin-file').onclick = togglePin;
-    diskBadge.onclick = () => { if (state.file) openFile(state.file); };
+    // The badge is a decision, not a reload: comparing first is what keeps a draft
+    // from being thrown away by one click.
+    diskBadge.onclick = () => {
+        const session = docs.current(state.file);
+        if (!session) return;
+        if (session.state !== 'conflict' && session.state !== 'missing' && session.state !== 'blocked') {
+            session.state = 'conflict';
+            session.lastError = 'Something changed this file outside Zephyr while you were typing.';
+        }
+        resolveConflict(session);
+    };
 
     function settingsOpen() { return !settingsOverlay.classList.contains('hidden'); }
 
@@ -1660,14 +2026,13 @@
 
         const editing = el('div', 'settings-section');
         editing.appendChild(el('div', 'section-label', 'Editing'));
-        editing.appendChild(settingPick('Autosave', 'Ctrl+Shift+M toggles it',
+        editing.appendChild(settingPick('Autosave', 'notes and canvases · Ctrl+Shift+M toggles it',
             [['0', 'off — Ctrl+S only'], ['400', '400 ms'], ['700', '700 ms'], ['1500', '1.5 s'], ['3000', '3 s']],
             prefs.autosaveMs, (v) => {
                 prefs.autosaveMs = Number(v);
                 if (prefs.autosaveMs) autosaveMemory = prefs.autosaveMs;
                 Q.savePrefs(store, prefs);
-                renderSettings();
-                markSaved(prefs.autosaveMs ? `Autosave ${prefs.autosaveMs}ms` : 'Autosave off — Ctrl+S saves');
+                applyAutosave();
             }));
         editing.appendChild(settingRow('Link and tag suggestions', 'while typing [[ or #',
             chip(prefs.suggest ? 'on' : 'off', prefs.suggest, toggleSuggest, 'Note and tag names under the caret')));
@@ -1697,6 +2062,7 @@
             chip(prefs.graphFolderColors ? 'on' : 'off', prefs.graphFolderColors, toggleFolderColors,
                 'One colour per folder, with a legend beside the graph')));
         vault.appendChild(folderColourSection(chosen));
+        vault.appendChild(keptSection());
 
         const panes = el('div', 'settings-section');
         panes.appendChild(el('div', 'section-label', 'Graph and canvas'));
@@ -1719,6 +2085,7 @@
     function openSettings() {
         renderSettings();
         settingsOverlay.classList.remove('hidden');
+        loadKept();
     }
 
     function hideSettings() { settingsOverlay.classList.add('hidden'); }
@@ -1729,6 +2096,50 @@
         hideSuggestions();
         if (prefs.suggest) refreshSuggestions();
         if (settingsOpen()) renderSettings();
+    }
+
+    // Where the kept files live, and how to get rid of them or compare them.
+    async function loadKept() {
+        if (!state.root) { keptDrafts = []; return; }
+        try { keptDrafts = await invoke('journal_list'); } catch (_) { keptDrafts = []; }
+        if (settingsOpen()) renderSettings();
+    }
+
+    async function compareKept(entry) {
+        let disk = null;
+        try { disk = await invoke('read_file', { path: entry.path }); } catch (_) { disk = null; }
+        const body = el('div', 'compare');
+        body.appendChild(comparePane('Kept draft', entry.content,
+            `${entry.message} · ${new Date(entry.saved_ms).toLocaleString()}`));
+        body.appendChild(comparePane('On disk', disk ? disk.content : null, disk ? disk.revision : 'no file'));
+        await modalChoice('Kept draft', body, [{ kind: 'back', label: 'Back' }]);
+    }
+
+    function keptSection() {
+        const sec = el('div', 'settings-section');
+        sec.appendChild(el('div', 'section-label', 'Kept files'));
+        sec.appendChild(el('div', 'empty-note',
+            'A save that could not land is journaled under .zephyr-journal/; a deleted note moves to .trash/. Nothing is deleted outright.'));
+        if (!keptDrafts.length) sec.appendChild(el('div', 'empty-note', 'No kept drafts right now.'));
+        for (const entry of keptDrafts) {
+            const line = el('div', 'settings-row');
+            const head = el('div', 'settings-label');
+            head.appendChild(el('span', undefined, baseName(entry.path)));
+            head.appendChild(el('span', 'settings-hint',
+                `${entry.message} · ${new Date(entry.saved_ms).toLocaleString()}`));
+            line.appendChild(head);
+            line.appendChild(settingActions(
+                chip('compare', false, () => compareKept(entry), 'Show the kept draft beside the file on disk'),
+                chip('discard', false, async () => {
+                    await invoke('journal_discard', { path: entry.path }).catch(fail);
+                    await loadKept();
+                }, 'Throw this kept draft away')
+            ));
+            sec.appendChild(line);
+        }
+        sec.appendChild(settingRow('Kept drafts', `${keptDrafts.length} journaled`,
+            chip('reload', false, loadKept, 'Ask the backend what it is holding')));
+        return sec;
     }
 
     function resetFolderColors() {
@@ -1824,7 +2235,7 @@
                 const row = el('div', 'link-item' + (f.path === state.file ? ' active' : ''));
                 row.appendChild(icon('i-link'));
                 row.appendChild(el('span', undefined, baseName(f.path)));
-                row.onclick = () => openFile(f.path);
+                row.onclick = () => navigate(f.path);
                 sec.appendChild(row);
             }
             panel.appendChild(sec);
@@ -1837,7 +2248,172 @@
         panel.appendChild(sec);
     }
 
-    // ---------- tasks ----------
+    // ---------- one task operation ----------
+    // A task row is identified by path, line, the task text the index reported and a
+    // revision just read from disk. The backend changes the marker and the date token
+    // and nothing else; the answer is an outcome, never a silent success.
+
+    const DUE_MARK = '\u{1F4C5}';   // 📅 — the same token the backend looks for
+
+    // Only a marker at the start of the line counts, so a literal "[ ]" inside the
+    // task's own text is never touched.
+    function taskMarkerOf(line) {
+        const indent = line.length - line.trimStart().length;
+        const body = line.slice(indent);
+        let start = null;
+        if (body.startsWith('-') || body.startsWith('*') || body.startsWith('+')) {
+            const after = body.slice(1);
+            if (!after.trimStart().startsWith('[')) return null;
+            start = indent + 1 + (after.length - after.trimStart().length);
+        } else if (body.startsWith('[')) {
+            start = indent;
+        } else {
+            return null;
+        }
+        const rest = line.slice(start);
+        if (rest.startsWith('[ ]')) return { start, end: start + 3, done: false };
+        if (rest.startsWith('[x]') || rest.startsWith('[X]')) return { start, end: start + 3, done: true };
+        return null;
+    }
+
+    function taskTextOf(line) {
+        const hit = taskMarkerOf(line);
+        return hit === null ? null : line.slice(hit.end).trim();
+    }
+
+    function setTaskState(line, done) {
+        const hit = taskMarkerOf(line);
+        if (!hit) return null;
+        if (hit.done === done) return line;
+        return line.slice(0, hit.start) + (done ? '[x]' : '[ ]') + line.slice(hit.end);
+    }
+
+    // Replace, append or drop the calendar token, leaving the rest of the line alone.
+    function setDueToken(line, due) {
+        const at = line.indexOf(DUE_MARK);
+        if (at < 0) return due ? line.trimEnd() + ' ' + DUE_MARK + ' ' + due : line;
+        let i = at + DUE_MARK.length;
+        while (i < line.length && /\s/.test(line[i])) i += 1;
+        let j = i;
+        while (j < line.length && !/\s/.test(line[j])) j += 1;
+        return due ? line.slice(0, i) + due + line.slice(j)
+                   : line.slice(0, at).trimEnd() + line.slice(j);
+    }
+
+    function applyTaskText(line, opts) {
+        let updated = line;
+        if (opts.done !== undefined && opts.done !== null) {
+            const ticked = setTaskState(updated, !!opts.done);
+            if (ticked === null) return null;
+            updated = ticked;
+        }
+        // undefined/null leaves the date alone; "" clears it.
+        if (opts.due !== undefined && opts.due !== null) updated = setDueToken(updated, opts.due);
+        return updated;
+    }
+
+    // The active buffer takes the same change through the editor's normal path, so
+    // unrelated edits, the caret and the scroll position survive.
+    function editActiveTask(t, opts) {
+        const off = Q.lineOffset(editor.value, t.line);
+        const { start, end } = Q.lineBounds(editor.value, off);
+        const line = editor.value.slice(start, end);
+        if (taskMarkerOf(line) === null) {
+            notice(`line ${t.line} is not a task anymore: ${line.trim()}`);
+            return null;
+        }
+        if (t.text !== null && t.text !== undefined && taskTextOf(line) !== t.text) {
+            notice(`line ${t.line} now reads “${line.trim()}” — that row was stale`);
+            return null;
+        }
+        const updated = applyTaskText(line, opts);
+        if (updated === null) { notice(`line ${t.line} is not a task`); return null; }
+        if (updated === line) return 'unchanged';
+        const caret = editor.selectionStart, scroll = editor.scrollTop;
+        editor.value = editor.value.slice(0, start) + updated + editor.value.slice(end);
+        const shift = updated.length - line.length;
+        editor.selectionStart = editor.selectionEnd = caret > end ? caret + shift : Math.min(caret, start + updated.length);
+        editor.scrollTop = scroll;
+        editor.dispatchEvent(new Event('input'));
+        return 'buffered';
+    }
+
+    async function editTask(t, opts) {
+        if (!state.root || !t || !t.file) { fail('Open a vault first (Ctrl+O).'); return false; }
+        const session = docs.current(t.file);
+        if (t.file === state.file && session && session.dirty) {
+            const outcome = editActiveTask(t, opts);
+            if (outcome === null) { await refresh(true); return false; }
+            if (outcome === 'buffered') {
+                renderPreview();
+                renderOutline();
+                updateEditorStats();
+                updateCaret();
+                notice('Changed in the buffer — it stays unsaved until the save lands');
+            } else {
+                notice('Already as it should be');
+            }
+            if (state.tab === 'tasks') renderTasks();
+            if (state.view === 'board') renderBoard();
+            return true;
+        }
+        // Another document's unsaved bytes are not on disk yet: land them first, or
+        // the tick would write a version nobody is looking at.
+        if (session && session.dirty) {
+            docs.clearFlush(session);
+            const wrote = await writeDocument(session);
+            if (wrote.status !== 'saved') return await resolveConflict(session);
+        }
+        let disk;
+        try { disk = await invoke('file_state', { path: t.file }); } catch (e) { fail(e); return false; }
+        if (!disk.exists) {
+            fail(`${baseName(t.file)} is no longer on disk.`);
+            await refresh(true);
+            return false;
+        }
+        let outcome;
+        try {
+            outcome = await invoke('apply_task_edit', {
+                path: t.file,
+                line: t.line,
+                expectedText: t.text === undefined ? null : t.text,
+                expectedRevision: disk.revision,
+                done: opts.done === undefined ? null : opts.done,
+                due: opts.due === undefined ? null : opts.due
+            });
+        } catch (e) { fail(e); return false; }
+        if (outcome.status === 'saved' || outcome.status === 'unchanged') {
+            if (session && docs.current(t.file) === session) {
+                const next = await docs.reload(session, transport).catch(() => null);
+                if (next) adopt(next);
+            }
+            notice(outcome.status === 'unchanged' ? 'Already as it should be'
+                : opts.done !== undefined && opts.done !== null
+                    ? (opts.done ? 'Task ticked' : 'Task reopened')
+                    : opts.due === '' ? 'Due date cleared' : 'Due date set');
+            await refresh(true);
+            return true;
+        }
+        if (outcome.status === 'stale') {
+            notice(outcome.message || 'That row no longer matches the file');
+            await refresh(true);
+            return false;
+        }
+        if (outcome.status === 'conflict') {
+            notice('Something changed this note outside Zephyr');
+            const open = docs.current(t.file);
+            if (open) await resolveConflict(open);
+            await refresh(true);
+            return false;
+        }
+        if (outcome.status === 'missing') {
+            fail(`${baseName(t.file)} is no longer on disk.`);
+            await refresh(true);
+            return false;
+        }
+        fail(outcome.message || 'The task edit did not land.');
+        return false;
+    }
 
     function renderTasks() {
         const panel = $('panel-tasks');
@@ -1885,22 +2461,10 @@
                 jump.title = 'Open this note at line ' + t.line;
                 jump.onclick = (ev) => {
                     ev.stopPropagation();
-                    openFile(t.file).then(() => scrollEditorToLine(t.line, true));
+                    navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); });
                 };
                 row.appendChild(jump);
-                row.onclick = async () => {
-                    try {
-                        await invoke('toggle_task', { path: t.file, line: t.line });
-                        if (state.file === t.file) {
-                            state.content = await invoke('read_file', { path: t.file });
-                            editor.value = state.content;
-                            diskMtime = diskMtimeOf(t.file);
-                            markSaved('Saved');
-                            renderPreview();
-                        }
-                        await refresh(true);
-                    } catch (e) { fail(e); }
-                };
+                row.onclick = () => editTask(t, { done: !t.done });
                 group.appendChild(row);
             }
             panel.appendChild(group);
@@ -2024,7 +2588,7 @@
             row.open_tasks ? `${row.open_tasks} open` : row.done_tasks ? `${row.done_tasks} done` : '—'));
         line.appendChild(el('span', 'table-cell num', relTime(row.mtime_ms)));
         line.title = row.path;
-        line.onclick = () => openFile(row.path);
+        line.onclick = () => navigate(row.path);
         return line;
     }
 
@@ -2042,13 +2606,14 @@
         card.appendChild(el('div', 'table-card-foot',
             `${row.words} words · ${row.open_tasks} open tasks · ${relTime(row.mtime_ms)}`));
         card.title = row.path;
-        card.onclick = () => openFile(row.path);
+        card.onclick = () => navigate(row.path);
         return card;
     }
 
     // ---------- Kanban hub ----------
-    // Columns come from the 📅 date on each task. Dragging a card rewrites that
-    // date with set_task_due, or ticks the box with toggle_task, on disk.
+    // Columns come from the 📅 date on each task. Dragging a card runs the same
+    // single task operation: marker, date token, or both, against a row the index
+    // reported and a revision just read from disk.
 
     function dayOffset(days) {
         const d = new Date();
@@ -2116,7 +2681,7 @@
         foot.appendChild(el('span', 'sub', baseName(t.file)));
         card.appendChild(foot);
         card.title = `${t.file}:${t.line}`;
-        card.onclick = () => openFile(t.file).then(() => scrollEditorToLine(t.line, true));
+        card.onclick = () => navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); });
         card.addEventListener('dragstart', (ev) => {
             ev.dataTransfer.setData('text/plain', t.file);
             ev.dataTransfer.setData('text/zephyr-line', String(t.line));
@@ -2127,27 +2692,22 @@
         return card;
     }
 
+    // Dragging a card is the same single operation: marker, date token, or both.
+    // The card stays where it was when the edit does not land.
     async function moveTask(path, line, colId) {
-        const rule = BOARD_RULES[colId];
-        try {
-            if (colId === 'done') {
-                const t = (state.index.tasks || []).find(x => x.file === path && x.line === line);
-                if (t && !t.done) await invoke('toggle_task', { path, line });
-            } else if (rule) {
-                await invoke('set_task_due', { path, line, due: rule() });
-            } else {
-                await invoke('set_task_due', { path, line, due: null });
-            }
-            if (state.file === path) {
-                state.content = await invoke('read_file', { path });
-                editor.value = state.content;
-                diskMtime = diskMtimeOf(path);
-                markSaved('Saved');
-                renderPreview();
-            }
-            await refresh(true);
-            notice(colId === 'done' ? 'Task ticked' : `Due date set for the ${colId} column`);
-        } catch (e) { fail(e); }
+        const t = (state.index && state.index.tasks || []).find(x => x.file === path && x.line === line);
+        if (!t) { notice('That card no longer matches the file'); await refresh(true); return; }
+        if (colId === 'done') {
+            if (t.done) { notice('Already ticked'); return; }
+            await editTask(t, { done: true });
+            return;
+        }
+        if (t.done) {
+            // Backlog → Today: a finished task reopens and gets the column's date.
+            await editTask(t, { done: false, due: BOARD_RULES[colId] ? BOARD_RULES[colId]() : '' });
+            return;
+        }
+        await editTask(t, { due: BOARD_RULES[colId] ? BOARD_RULES[colId]() : '' });
     }
 
     // ---------- visual table-cell editor ----------
@@ -2348,13 +2908,15 @@
         await renameCurrent(renameInput.value);
     }
 
-    // A pending autosave must land before the rename: a debounced write firing
-    // mid-rename would recreate the old file beside the renamed one.
+    // A pending write must land before the rename: a timer firing mid-rename would
+    // recreate the old file beside the renamed one.
     async function flushPendingSave() {
-        const pending = saveState.classList.contains('dirty');
-        clearTimeout(saveTimer);
-        clearTimeout(canvasTimer);
-        if (pending) await saveNow();
+        const session = docs.current(state.file);
+        if (!session) return true;
+        docs.clearFlush(session);
+        if (!session.dirty) return true;
+        const result = await writeDocument(session);
+        return result.status === 'saved' || result.status === 'clean';
     }
 
     // One rename path for the header (Ctrl+R, double-click the title) and the
@@ -2363,13 +2925,14 @@
         const name = String(raw || '').trim();
         if (!name || !state.file || name === baseName(state.file)) return;
         try {
-            await flushPendingSave();
+            if (!(await flushPendingSave())) { fail('Nothing was renamed until the conflict is resolved.'); return; }
             const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
             const path = await invoke('rename_note', { path: state.file, newName: withExt });
-            state.file = path;
-            fileTitle.textContent = baseName(path);
-            canvasNameBtn.textContent = baseName(path);
-            document.title = 'Zephyr — ' + baseName(path);
+            docs.close(state.file);
+            state.file = null;
+            state.canvas = null;
+            Q.pushRecent(store, state.root, path);
+            await navigate(path);
             await refresh(true);
         } catch (e) { fail(e); }
     }
@@ -2392,24 +2955,27 @@
     }
 
     async function deleteFlow() {
-        if (!state.file) { fail('No note open.'); return; }
-        const ok = await confirmBox('Delete note', `Delete “${baseName(state.file)}” permanently? Plain files on disk, no trash.`);
+        if (!state.file) { fail('Nothing open.'); return; }
+        const ok = await confirmBox('Move to trash',
+            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
         if (!ok) return;
+        const session = docs.current(state.file);
+        if (session) docs.clearFlush(session);
         try {
-            await invoke('delete_file', { path: state.file });
+            const trash = await invoke('delete_file', { path: state.file });
+            if (session) docs.close(session.path);
             state.file = null;
-            state.content = '';
-            editor.value = '';
-            editor.classList.add('hidden');
-            emptyState.classList.remove('hidden');
-            fileTitle.textContent = '—';
-            saveState.textContent = '';
             state.canvas = null;
-            clearTimeout(canvasTimer);
+            editor.value = '';
+            fileTitle.textContent = '—';
+            refreshSaveBadge();
+            setDiskBadge(false);
             state.view = state.view === 'graph' ? 'edit' : state.view;
+            assetUrls.clear();
             await refresh(true);
             applyView();
             renderLinks();
+            notice(`moved to ${relPath(trash)}`);
         } catch (e) { fail(e); }
     }
 
@@ -2453,11 +3019,11 @@
                     }
                     line.onclick = (ev) => {
                         ev.stopPropagation();
-                        openFile(hit.file).then(() => scrollEditorToLine(m.line, true));
+                        navigate(hit.file).then((ok) => { if (ok) scrollEditorToLine(m.line, true); });
                     };
                     item.appendChild(line);
                 }
-                item.onclick = () => openFile(hit.file);
+                item.onclick = () => navigate(hit.file);
                 results.appendChild(item);
             }
         } catch (e) { fail(e); }
@@ -2537,7 +3103,7 @@
             row.appendChild(label);
             if (hit.pinned) row.appendChild(el('span', 'pin', '●'));
             row.appendChild(el('span', 'sub', `${hit.words} words`));
-            row.onclick = () => { switcher.classList.add('hidden'); openFile(hit.path); };
+            row.onclick = () => { switcher.classList.add('hidden'); navigate(hit.path); };
             switcherList.appendChild(row);
         });
     }
@@ -2545,7 +3111,7 @@
     function switcherEnter() {
         const hit = switcherHits[switcherSel];
         switcher.classList.add('hidden');
-        if (hit) openFile(hit.path);
+        if (hit) navigate(hit.path);
     }
 
     // ---------- templates ----------
@@ -2617,13 +3183,17 @@
     // ---------- events ----------
 
     editor.addEventListener('input', () => {
-        markDirty();
+        const session = docs.current(state.file);
+        // The editor is disabled when nothing is open, so there is nothing to record.
+        if (!session) { updateEditorStats(); return; }
+        if (session.readOnly) { notice('That document is read-only'); return; }
+        docs.touch(session, editor.value);
+        refreshSaveBadge();
         updateEditorStats();
         refreshSuggestions();
-        clearTimeout(saveTimer);
-        // Autosave is a preference: some people want the disk to follow them, some
-        // want nothing written until they say so.
-        if (prefs.autosaveMs > 0) saveTimer = setTimeout(saveNow, prefs.autosaveMs);
+        // Autosave is a preference about timing; the pending timer belongs to the
+        // document, so a new edit replaces the previous one instead of queueing.
+        if (prefs.autosaveMs > 0) docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
         if (state.view === 'split' || state.view === 'preview') {
             clearTimeout(previewTimer);
             previewTimer = setTimeout(renderPreview, 260);
@@ -2775,6 +3345,7 @@
             if (ev.key.toLowerCase() === 'v') { ev.preventDefault(); toggleTable(); return; }
             if (ev.key.toLowerCase() === 'g') { ev.preventDefault(); toggleBoard(); return; }
             if (ev.key.toLowerCase() === 'a') { ev.preventDefault(); openCellEditor(); return; }
+            if (ev.key.toLowerCase() === 'x') { ev.preventDefault(); requestClose(); return; }
             if (applyFormat(ev)) { ev.preventDefault(); return; }   // 'd' already lives in applyFormat
             return;
         }
@@ -2795,6 +3366,9 @@
 
     $('open-folder').onclick = pickVault;
     $('empty-open').onclick = pickVault;
+    $('empty-note').onclick = newNoteFlow;
+    $('empty-switch').onclick = openSwitcher;
+    $('empty-canvas').onclick = newCanvasFlow;
     $('new-note').onclick = newNoteFlow;
     $('new-canvas').onclick = newCanvasFlow;
     $('toggle-preview').onclick = togglePreview;
@@ -2824,6 +3398,10 @@
         return $('modal').classList.contains('hidden') && switcher.classList.contains('hidden')
             && templateMenu.classList.contains('hidden') && palette.classList.contains('hidden')
             && cellEdit.classList.contains('hidden');
+    }
+    // The window is only closed once every unsaved document has been resolved.
+    if (TAURI && TAURI.event && TAURI.event.listen) {
+        TAURI.event.listen('close-requested', () => { requestClose(); }).catch(() => {});
     }
     if (TAURI && TAURI.event && TAURI.event.listen) {
         TAURI.event.listen('vault-changed', () => {

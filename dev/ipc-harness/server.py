@@ -13,6 +13,7 @@ import base64
 import json
 import math
 import os
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,17 +24,27 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 VAULT = Path(os.environ.get("ZEPHYR_VAULT", SRC.parent / "examples" / "vault"))
 PORT = int(os.environ.get("ZEPHYR_PORT", "8123"))
 
-# .attachments holds pasted images: they belong to a note, not to the tree.
-IGNORED_DIRS = {"node_modules", ".git", ".obsidian", ".trash", ".attachments"}
+# .attachments holds pasted images, .trash deleted files and .zephyr-journal the
+# drafts Zephyr could not write: none of them are vault content.
+IGNORED_DIRS = {"node_modules", ".git", ".obsidian", ".trash", ".attachments", ".zephyr-journal"}
 MAX_SEARCH_FILES = 60
 MAX_MATCHES_PER_FILE = 6
 HEADINGS_CAP = 64
 MAX_CANVAS_NODES = 300
 MAX_CANVAS_EDGES = 600
-MAX_CANVAS_BYTES = 512_000
-MAX_CANVAS_TEXT = 2000
-MAX_CANVAS_LABEL = 120
-CANVAS_SHAPES = {"rounded", "square", "diamond", "ellipse"}
+# Same ceilings as lib.rs: past a ceiling the board is reported and opened
+# read-only, and an oversized write is refused before it touches disk.
+MAX_CANVAS_BYTES = 1_000_000
+MAX_CANVAS_TEXT = 5_000
+MAX_CANVAS_LABEL = 200
+CANVAS_SHAPES = {"rounded", "square", "diamond", "ellipse", "hexagon"}
+CANVAS_NODE_TYPES = {"text", "shape", "link", "file", "group"}
+# A draft that could not be saved is journaled up to this size, one entry per file.
+JOURNAL_DIR = ".zephyr-journal"
+JOURNAL_MAX_BYTES = 1_000_000
+# How much of the outside version is handed back for a comparison.
+MAX_CONFLICT_PREVIEW = 200_000
+CONFLICT = "conflict"
 # Attachments, the database view and the graph layout, same ceilings as lib.rs.
 ATTACHMENT_DIR = ".attachments"
 MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024
@@ -62,6 +73,340 @@ def mtime_ms(path: Path) -> int:
         return int(path.stat().st_mtime * 1000)
     except OSError:
         return 0
+
+
+# ---------- versions, guarded writes, journaled drafts ----------
+
+MASK = (1 << 64) - 1
+FWD_SEED = 0xcbf29ce4842223f5
+FWD_MUL = 0x100000001b3
+BACK_SEED = 0x9e3779b97f4a7c15
+BACK_MUL = 0x85ebca6b99ea9b77
+
+
+def revision_of(data: bytes) -> str:
+    """Mirror of lib.rs revision_of: the version of the exact bytes, forward and
+    backward FNV, so an outside edit that left the mtime alone is still a new version."""
+    forward = FWD_SEED
+    for b in data:
+        forward = ((forward ^ b) * FWD_MUL) & MASK
+    back = BACK_SEED
+    for b in reversed(data):
+        back = ((back ^ b) * BACK_MUL) & MASK
+    return f"v{len(data)}-{forward:016x}-{back:016x}"
+
+
+# Every Zephyr write goes through this gate, so two saves of one file cannot
+# interleave and a version check cannot be undercut by a concurrent write.
+write_gate = threading.Lock()
+tmp_counter = iter(range(1_000_000))
+
+
+def tmp_name(target: Path, counter: int) -> str:
+    # Nothing after the last dot, so a temp file never looks like a note or a canvas.
+    return f".zephyr-tmp-{target.name}-{counter}"
+
+
+def write_via_temp(target: Path, tmp: Path, data: bytes, expected) -> None:
+    """Mirror of lib.rs write_via_temp: create_new, write, flush, sync, keep the
+    target's mode, recheck the expected version, then replace without deleting the
+    original first."""
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        try:
+            os.fchmod(fd, target.stat().st_mode & 0o7777)
+        except OSError:
+            pass
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if expected is not None:
+        try:
+            again = revision_of(target.read_bytes())
+        except OSError:
+            again = None
+        if again != expected:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(CONFLICT)
+    os.replace(tmp, target)
+
+
+def conflict_outcome(disk: bytes, disk_rev: str, mine: str) -> dict:
+    preview = disk.decode("utf-8", "replace")[:MAX_CONFLICT_PREVIEW]
+    return {"status": CONFLICT, "revision": mine, "disk_revision": disk_rev,
+            "disk_content": preview,
+            "message": "The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.",
+            "bytes": len(disk), "mtime_ms": 0}
+
+
+def journal_path(target: Path) -> Path:
+    try:
+        flat = str(target.relative_to(VAULT))
+    except ValueError:
+        flat = target.name
+    return VAULT / JOURNAL_DIR / f"{flat.replace('/', '-').replace('\\', '-')}.zjournal"
+
+
+def journal_write(target: Path, content: str, message: str) -> None:
+    """Mirror of lib.rs journal_write: one entry per document, replaced by the next
+    failed save and removed once a save lands."""
+    file = journal_path(target)
+    if len(content.encode("utf-8")) > JOURNAL_MAX_BYTES:
+        return
+    (VAULT / JOURNAL_DIR).mkdir(parents=True, exist_ok=True)
+    entry = {"path": str(target), "message": message, "saved_ms": now_ms(), "content": content}
+    file.write_text(json.dumps(entry), encoding="utf-8")
+
+
+def journal_read_at(target: Path):
+    file = journal_path(target)
+    if not file.exists():
+        return None
+    return json.loads(file.read_text(encoding="utf-8"))
+
+
+def journal_clear(target: Path) -> None:
+    journal_path(target).unlink(missing_ok=True)
+
+
+def journal_entries() -> list[dict]:
+    dir_ = VAULT / JOURNAL_DIR
+    if not dir_.is_dir():
+        return []
+    out = []
+    for p in sorted(dir_.iterdir()):
+        if not p.is_file():
+            continue
+        try:
+            out.append(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            continue
+    return sorted(out, key=lambda e: e["path"])
+
+
+def save_at(path: Path, content: str, expected) -> dict:
+    """Mirror of lib.rs save_locked: the version check, the temp write and the replace
+    happen under one gate. Only "saved" and "created" mean the bytes landed."""
+    data = content.encode("utf-8")
+    mine = revision_of(data)
+    try:
+        disk = path.read_bytes()
+    except FileNotFoundError:
+        return {"status": "missing", "revision": mine, "disk_revision": None, "disk_content": None,
+                "message": f"There is no file at {path} anymore. Zephyr did not create one.",
+                "bytes": len(data), "mtime_ms": 0}
+    disk_rev = revision_of(disk)
+    if expected is not None and expected != disk_rev:
+        journal_write(path, content, "the file on disk changed before this save could land")
+        return conflict_outcome(disk, disk_rev, mine)
+    if disk == data:
+        journal_clear(path)
+        return {"status": "saved", "revision": disk_rev, "disk_revision": disk_rev,
+                "disk_content": None, "message": None, "bytes": len(data), "mtime_ms": mtime_ms(path)}
+    parent = path.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / tmp_name(path, next(tmp_counter))
+    try:
+        write_via_temp(path, tmp, data, expected)
+    except ValueError as exc:
+        tmp.unlink(missing_ok=True)
+        if str(exc) == CONFLICT:
+            journal_write(path, content, "the file on disk changed before this save could land")
+            return conflict_outcome(disk, disk_rev, mine)
+        raise
+    except OSError as exc:
+        tmp.unlink(missing_ok=True)
+        journal_write(path, content, f"could not replace {path}: {exc}")
+        raise
+    journal_clear(path)
+    state["dirty"] = True
+    return {"status": "saved", "revision": mine, "disk_revision": mine, "disk_content": None,
+            "message": None, "bytes": len(data), "mtime_ms": mtime_ms(path)}
+
+
+def create_at(path: Path, text: str) -> dict:
+    """Mirror of lib.rs create_at: exclusive creation, never an overwrite."""
+    data = text.encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    state["dirty"] = True
+    return {"status": "created", "revision": revision_of(data), "disk_revision": None,
+            "disk_content": None, "message": None, "bytes": len(data), "mtime_ms": mtime_ms(path)}
+
+
+def move_to_trash(target: Path) -> Path:
+    """Mirror of lib.rs move_to_trash: a delete moves the file into .trash, which the
+    index skips, so one careless click is not a data loss."""
+    name = target.name
+    dir_ = VAULT / ".trash"
+    dir_.mkdir(parents=True, exist_ok=True)
+    dest = dir_ / name
+    n = 2
+    while dest.exists():
+        if n > 100:
+            raise ValueError(f"too many files already named {name} in .trash")
+        dest = dir_ / f"{name}~{n}"
+        n += 1
+    os.rename(target, dest)
+    return dest
+
+
+def read_content_at(path: Path) -> dict:
+    """Mirror of lib.rs read_content_at: the text plus the version it was read at."""
+    data = path.read_bytes()
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path} is not UTF-8 text") from exc
+    return {"content": content, "revision": revision_of(data),
+            "eol": "crlf" if b"\r\n" in data else "lf",
+            "final_newline": data.endswith(b"\n"), "bytes": len(data), "mtime_ms": mtime_ms(path)}
+
+
+def disk_state_at(path: Path) -> dict:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return {"exists": False, "revision": "", "bytes": 0, "mtime_ms": 0}
+    return {"exists": True, "revision": revision_of(data), "bytes": len(data), "mtime_ms": mtime_ms(path)}
+
+
+# ---------- one task operation ----------
+
+def task_marker(line: str):
+    """Mirror of lib.rs task_marker: only a marker at the start of the line counts, so
+    a literal `[ ]` inside the task's own text is never touched."""
+    indent = len(line) - len(line.lstrip())
+    body = line[indent:]
+    if body[:1] in ("-", "*", "+"):
+        after = body[1:]
+        if not after.lstrip().startswith("["):
+            return None
+        marker_start = indent + 1 + (len(after) - len(after.lstrip()))
+    elif body.startswith("["):
+        marker_start = indent
+    else:
+        return None
+    rest = line[marker_start:]
+    if rest.startswith("[ ]"):
+        done = False
+    elif rest.startswith("[x]") or rest.startswith("[X]"):
+        done = True
+    else:
+        return None
+    return marker_start, marker_start + 3, done
+
+
+def task_text(line: str):
+    hit = task_marker(line)
+    return None if hit is None else line[hit[1]:].strip()
+
+
+def set_task_state(line: str, done: bool):
+    hit = task_marker(line)
+    if hit is None:
+        return None
+    start, end, current = hit
+    if current == done:
+        return line
+    return f"{line[:start]}{'[x]' if done else '[ ]'}{line[end:]}"
+
+
+def set_due_token(line: str, due):
+    """Mirror of lib.rs set_due_token: replace, append or drop the calendar token,
+    leaving everything else on the line exactly as it was."""
+    chars = list(line)
+    try:
+        at = chars.index("\N{CALENDAR}")
+    except ValueError:
+        return f"{line.rstrip()} \N{CALENDAR} {due}" if due is not None else line
+    i = at + 1
+    while i < len(chars) and chars[i].isspace():
+        i += 1
+    j = i
+    while j < len(chars) and not chars[j].isspace():
+        j += 1
+    if due is not None:
+        return "".join(chars[:i]) + due + "".join(chars[j:])
+    return "".join(chars[:at]).rstrip() + "".join(chars[j:])
+
+
+def line_body(content: str, line: int):
+    parts = content.split("\n")
+    if parts and parts[-1] == "":
+        parts.pop()
+    if line < 1 or line > len(parts):
+        return None
+    body = parts[line - 1]
+    return body[:-1] if body.endswith("\r") else body
+
+
+def splice_line(content: str, line: int, new_body: str):
+    """Mirror of lib.rs splice_line: only the line's body changes, so CRLF,
+    indentation and a missing final newline all survive."""
+    start = 0
+    for i, raw in enumerate(content.split("\n")):
+        end = start + len(raw)
+        if i + 1 == line:
+            body = raw[:-1] if raw.endswith("\r") else raw
+            return content[:start] + new_body + content[start + len(body):]
+        start = end + 1
+    return None
+
+
+def apply_task_edit_at(path: Path, line: int, expected_text, expected_revision, done, due) -> dict:
+    """Mirror of lib.rs apply_task_edit_at: the marker, the date, or both, against a
+    version the caller read and a task text the caller saw. A line number alone is
+    never trusted."""
+    def answer(status, revision, line_text, message):
+        return {"status": status, "revision": revision, "line": line,
+                "line_text": line_text, "message": message}
+
+    # Bytes, not text: read_text would quietly turn CRLF into LF and hand back a
+    # version the caller never read.
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return answer("missing", "", None, f"there is no file at {path}")
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path.name} is not UTF-8 text") from exc
+    disk_rev = revision_of(data)
+    if expected_revision is not None and expected_revision != disk_rev:
+        return answer("conflict", disk_rev, line_body(content, line),
+                      "the file changed since Zephyr read it; nothing was written")
+    old = line_body(content, line)
+    if old is None:
+        return answer("stale", disk_rev, None, f"line {line} is past the end of the file")
+    if task_marker(old) is None:
+        return answer("stale", disk_rev, old, f"line {line} is not a task: {old.strip()}")
+    if expected_text is not None and task_text(old) != expected_text:
+        return answer("stale", disk_rev, old, f'line {line} now reads "{old.strip()}"')
+    updated = old
+    if done is not None:
+        ticked = set_task_state(updated, bool(done))
+        if ticked is None:
+            raise ValueError("Not a task line")
+        updated = ticked
+    if due is not None:
+        updated = set_due_token(updated, due if due else None)
+    if updated == old:
+        return {"status": "unchanged", "revision": disk_rev, "line": line,
+                "line_text": old, "message": None}
+    next_text = splice_line(content, line, updated)
+    if next_text is None:
+        raise ValueError("Line not found")
+    with write_gate:
+        wrote = save_at(path, next_text, disk_rev)
+    return {"status": wrote["status"], "revision": wrote["revision"], "line": line,
+            "line_text": updated, "message": wrote["message"]}
 
 
 def trim_md(s: str) -> str:
@@ -186,7 +531,8 @@ def strip_due(line: str) -> str:
 
 
 def set_task_due_line(line: str, due) -> bool:
-    """Mirror of lib.rs set_task_due_line: rewrite, add or clear the 📅 token."""
+    """The older date-only rule from before one task operation existed: kept as a
+    reference for the token shape. apply_task_edit_at is what the commands use."""
     if not has_checkbox(line):
         return False
     base = strip_due(line)
@@ -329,8 +675,121 @@ def collect_canvas_files(root: Path) -> list[Path]:
     return out
 
 
+def canvas_endpoints(edge: dict) -> tuple[str, str]:
+    """Mirror of lib.rs edge_endpoints: whichever spelling the file used."""
+    return (str(edge.get("fromId") or edge.get("fromNode") or ""),
+            str(edge.get("toId") or edge.get("toNode") or ""))
+
+
+def finite(v, fallback=0.0) -> float:
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+        return float(v)
+    return fallback
+
+
+def inspect_canvas(doc: dict) -> tuple[list[str], bool]:
+    """Mirror of lib.rs inspect_canvas: nothing is dropped or re-shaped, so a board
+    Zephyr cannot write back byte-for-byte is reported instead of normalized."""
+    nodes_in = doc.get("nodes") or []
+    edges_in = doc.get("edges") or []
+    if len(nodes_in) > MAX_CANVAS_NODES:
+        raise ValueError(f"Canvas has {len(nodes_in)} nodes (max {MAX_CANVAS_NODES})")
+    if len(edges_in) > MAX_CANVAS_EDGES:
+        raise ValueError(f"Canvas has {len(edges_in)} edges (max {MAX_CANVAS_EDGES})")
+
+    ids = set()
+    problems: list[str] = []
+    read_only = False
+    for raw in nodes_in:
+        ident = str(raw.get("id", "")).strip()
+        if not ident:
+            raise ValueError("Canvas node without an id")
+        if ident in ids:
+            raise ValueError(f'Duplicate canvas node id "{ident}"')
+        ids.add(ident)
+        kind = str(raw.get("type") or "")
+        if kind not in CANVAS_NODE_TYPES:
+            read_only = True
+            problems.append(f'node "{ident}" is type "{kind}", which Zephyr does not draw')
+        shape = raw.get("shape")
+        if shape is not None and str(shape) not in CANVAS_SHAPES:
+            read_only = True
+            problems.append(f'node "{ident}" is shape "{shape}", which Zephyr does not draw')
+        if kind == "group":
+            # A group is a frame around other nodes: it carries no geometry.
+            continue
+        if not math.isfinite(finite(raw.get("x"), math.nan)) or not math.isfinite(finite(raw.get("y"), math.nan)):
+            read_only = True
+            problems.append(f'node "{ident}" has coordinates Zephyr cannot place')
+        w = finite(raw.get("width"), math.nan)
+        h = finite(raw.get("height"), math.nan)
+        if not math.isfinite(w) or not math.isfinite(h) or w <= 0.0 or h <= 0.0:
+            read_only = True
+            problems.append(f'node "{ident}" has no usable size')
+        text = raw.get("text")
+        if isinstance(text, str) and len(text) > MAX_CANVAS_TEXT:
+            read_only = True
+            problems.append(f'node "{ident}" holds {len(text)} characters (max {MAX_CANVAS_TEXT})')
+        label = raw.get("label")
+        if isinstance(label, str) and len(label) > MAX_CANVAS_LABEL:
+            read_only = True
+            problems.append(f'node "{ident}" has a label of {len(label)} characters (max {MAX_CANVAS_LABEL})')
+        if kind == "link" and not str(raw.get("link") or "").strip():
+            raise ValueError(f'Link node "{ident}" has no target')
+        if kind == "file" and not str(raw.get("file") or "").strip() and not str(raw.get("url") or "").strip():
+            raise ValueError(f'File node "{ident}" has no file or url')
+
+    for i, raw in enumerate(edges_in):
+        from_id, to_id = canvas_endpoints(raw)
+        ident = str(raw.get("id", "")).strip()
+        if not from_id.strip() or not to_id.strip():
+            raise ValueError(f'Edge "{ident}" has no endpoints')
+        if from_id not in ids or to_id not in ids:
+            raise ValueError(f'Edge "{ident}" points at a node that is not on the canvas')
+        label = raw.get("label")
+        if isinstance(label, str) and len(label) > MAX_CANVAS_LABEL:
+            read_only = True
+            problems.append(f'edge "{ident}" has a label of {len(label)} characters (max {MAX_CANVAS_LABEL})')
+        if not ident:
+            # An edge needs an id to be selectable; naming one adds a key, drops none.
+            problems.append(f'edge {i} has no id, so Zephyr names it "e{i}"')
+    return problems, read_only
+
+
+def canvas_read_at(path: Path) -> dict:
+    """Mirror of lib.rs read_canvas_at: the document exactly as the file holds it, the
+    version it was read at, and every problem Zephyr found. Geometry is never clamped
+    here: the view may clamp what it draws, the file keeps what it says."""
+    data = path.read_bytes()
+    if len(data) > MAX_CANVAS_BYTES:
+        raise ValueError(f"Canvas file is too large ({len(data)} bytes, max {MAX_CANVAS_BYTES})")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{path.name} is not UTF-8 text") from exc
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{path.name} is not a canvas file: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise ValueError(f"{path.name} is not a canvas file")
+    missing_type = []
+    for raw in doc.get("nodes") or []:
+        if isinstance(raw, dict) and not str(raw.get("type") or "").strip():
+            missing_type.append(f'node "{str(raw.get("id", "")).strip()}" has no type, so Zephyr reads it as text')
+            raw["type"] = "text"
+    problems, read_only = inspect_canvas(doc)
+    for i, raw in enumerate(doc.get("edges") or []):
+        if not isinstance(raw, dict):
+            continue
+        raw["id"] = f"e{i}" if not str(raw.get("id", "")).strip() else str(raw["id"]).strip()
+    return {"doc": doc, "revision": revision_of(data), "read_only": read_only,
+            "problems": missing_type + problems, "bytes": len(data)}
+
+
 def normalize_canvas(doc) -> dict:
-    """Mirror of lib.rs normalize_canvas: same errors, same clamps."""
+    """Old mirror of lib.rs normalize_canvas: kept only as a reference for the shape
+    of the previous clamping rules; the canvas commands no longer use it."""
     nodes_in = doc.get("nodes") or []
     edges_in = doc.get("edges") or []
     if len(nodes_in) > MAX_CANVAS_NODES:
@@ -569,26 +1028,9 @@ def cmd_get_folder_metadata(args):
     return {"root": cache["root"], "rows": rows}
 
 
-def cmd_set_task_due(args):
-    raw = args.get("due")
-    due = None
-    if raw is not None and str(raw).strip():
-        cleaned = str(raw).strip().lstrip("\N{CALENDAR}").strip()
-        date = valid_date(cleaned)
-        if date is None:
-            raise ValueError(f"Not a date: {raw}")
-        due = date
-    path = Path(args["path"])
-    lines = path.read_text(encoding="utf-8").splitlines()
-    index = max(args["line"] - 1, 0)
-    if index >= len(lines):
-        raise ValueError("Line not found")
-    updated = set_task_due_line(lines[index], due)
-    if updated is False:
-        raise ValueError("Not a task line")
-    lines[index] = updated
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    state["dirty"] = True
+def cmd_close_window(args):
+    """lib.rs closes the window once the page has resolved unsaved work. The harness
+    has no window, so it reports the request as honored."""
     return None
 
 
@@ -622,30 +1064,48 @@ def cmd_list_dir(args):
 
 
 def cmd_read_file(args):
-    return Path(args["path"]).read_text(encoding="utf-8")
+    return read_content_at(Path(args["path"]))
+
+
+def cmd_file_state(args):
+    return disk_state_at(Path(args["path"]))
 
 
 def cmd_write_file(args):
-    path = Path(args["path"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(args.get("content", ""), encoding="utf-8")
-    state["dirty"] = True
-    return None
+    # Tauri turns camelCase command arguments into snake_case; the harness sees the
+    # page's spelling verbatim, so both names are accepted.
+    expected = args.get("expected_revision") if "expected_revision" in args else args.get("expectedRevision")
+    with write_gate:
+        return save_at(Path(args["path"]), args.get("content") or "", expected)
 
 
 def cmd_delete_file(args):
-    Path(args["path"]).unlink()
+    path = Path(args["path"])
+    if not path.exists():
+        raise ValueError(f"There is no file at {path}")
+    with write_gate:
+        trash = move_to_trash(path)
     state["dirty"] = True
-    return None
+    return str(trash)
 
 
 def cmd_create_file(args):
     path = Path(args["path"])
-    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise ValueError("File already exists")
-    path.write_text(args.get("content") or "", encoding="utf-8")
-    state["dirty"] = True
+    return create_at(path, args.get("content") or "")
+
+
+def cmd_journal_list(args):
+    return journal_entries()
+
+
+def cmd_journal_read(args):
+    return journal_read_at(Path(args["path"]))
+
+
+def cmd_journal_discard(args):
+    journal_clear(Path(args["path"]))
     return None
 
 
@@ -716,24 +1176,25 @@ def cmd_rename_note(args):
 
 
 def cmd_read_canvas(args):
-    path = Path(args["path"])
-    raw = path.read_text(encoding="utf-8")
-    if len(raw) > MAX_CANVAS_BYTES:
-        raise ValueError(f"Canvas file is too large ({len(raw)} bytes, max {MAX_CANVAS_BYTES})")
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path.name} is not a canvas file: {exc}") from exc
-    return normalize_canvas(doc)
+    return canvas_read_at(Path(args["path"]))
 
 
-def cmd_write_canvas(args):
-    doc = normalize_canvas(args.get("doc") or {})
-    path = Path(args["path"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-    state["dirty"] = True
-    return None
+def cmd_save_canvas(args):
+    """Mirror of lib.rs save_canvas_doc: the candidate is checked against the ceilings,
+    then written through the guarded save. An oversized or unwritable board is refused
+    before the original is touched."""
+    doc = args.get("doc") or {}
+    problems, read_only = inspect_canvas(doc)
+    if read_only:
+        raise ValueError(
+            f"Zephyr cannot write this board safely: {problems[0] if problems else 'unsupported canvas'}")
+    text = json.dumps(doc, indent=2)
+    data = text.encode("utf-8")
+    if len(data) > MAX_CANVAS_BYTES:
+        raise ValueError(f"Canvas would be {len(data)} bytes (max {MAX_CANVAS_BYTES}); nothing was written")
+    expected = args.get("expected_revision") if "expected_revision" in args else args.get("expectedRevision")
+    with write_gate:
+        return save_at(Path(args["path"]), text, expected)
 
 
 def cmd_list_canvas(args):
@@ -746,22 +1207,21 @@ def cmd_list_canvas(args):
     return entries
 
 
-def cmd_toggle_task(args):
-    path = Path(args["path"])
-    lines = path.read_text(encoding="utf-8").splitlines()
-    line = args["line"] - 1
-    if line < 0 or line >= len(lines):
-        raise ValueError("Line not found")
-    text = lines[line]
-    if "[ ]" in text:
-        lines[line] = text.replace("[ ]", "[x]")
-    elif "[x]" in text or "[X]" in text:
-        lines[line] = text.replace("[x]", "[ ]").replace("[X]", "[ ]")
+def cmd_apply_task_edit(args):
+    raw = str(args.get("due") or "").strip()
+    if args.get("due") is None:
+        token = None
+    elif not raw:
+        token = ""
     else:
-        raise ValueError("Not a task line")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    state["dirty"] = True
-    return None
+        date = valid_date(raw.lstrip("\N{CALENDAR}").strip())
+        if date is None:
+            raise ValueError(f"Not a date: {args.get('due')}")
+        token = date
+    expected_text = args.get("expected_text") if "expected_text" in args else args.get("expectedText")
+    expected_rev = args.get("expected_revision") if "expected_revision" in args else args.get("expectedRevision")
+    return apply_task_edit_at(Path(args["path"]), int(args["line"]), expected_text,
+                             expected_rev, args.get("done"), token)
 
 
 def mime_for(name, bytes_: bytes) -> str:
@@ -1016,19 +1476,23 @@ def scoped(fn):
 COMMANDS = {
     "list_dir": cmd_list_dir,
     "read_file": cmd_read_file,
+    "file_state": cmd_file_state,
     "write_file": cmd_write_file,
     "delete_file": cmd_delete_file,
     "create_file": cmd_create_file,
+    "journal_list": cmd_journal_list,
+    "journal_read": cmd_journal_read,
+    "journal_discard": cmd_journal_discard,
     "search_files": cmd_search_files,
     "vault_index": cmd_vault_index,
     "get_backlinks": cmd_get_backlinks,
-    "toggle_task": cmd_toggle_task,
+    "apply_task_edit": cmd_apply_task_edit,
     "rename_note": cmd_rename_note,
     "read_canvas": cmd_read_canvas,
-    "write_canvas": cmd_write_canvas,
+    "save_canvas": cmd_save_canvas,
     "list_canvas": cmd_list_canvas,
     "get_folder_metadata": cmd_get_folder_metadata,
-    "set_task_due": cmd_set_task_due,
+    "close_window": cmd_close_window,
     "save_attachment": cmd_save_attachment,
     "read_asset": cmd_read_asset,
     "graph_seed": cmd_graph_seed,
@@ -1094,7 +1558,13 @@ class Handler(BaseHTTPRequestHandler):
             html = html.replace("<script", '<script src="harness-stub.js"></script>\n    <script', 1)
             return self._send(200, html.encode("utf-8"), MIME[".html"])
         candidate = (SRC / path.lstrip("/:")).resolve()
-        if candidate.parent != SRC.resolve() or not candidate.is_file():
+        # src/ has subdirectories now (src/core/documents.js), so the guard is
+        # "still inside src", not "directly in src".
+        try:
+            candidate.relative_to(SRC.resolve())
+        except ValueError:
+            return self._send(404, b"not found", "text/plain")
+        if not candidate.is_file():
             return self._send(404, b"not found", "text/plain")
         return self._send(200, candidate.read_bytes(), MIME.get(candidate.suffix, "application/octet-stream"))
 
@@ -1102,7 +1572,10 @@ class Handler(BaseHTTPRequestHandler):
         cmd = unquote(self.path[len("/ipc/"):]).split("?")[0]
         try:
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            args = json.loads(raw or b"{}")
+            # The page sends camelCase argument names, like Tauri's invoke does, and
+            # lib.rs takes snake_case, so the names are folded here.
+            args = {re.sub(r"([A-Z])", lambda m: "_" + m.group(1).lower(), key): value
+                    for key, value in (json.loads(raw or b"{}") or {}).items()}
             fn = COMMANDS.get(cmd)
             if fn is None:
                 raise ValueError(f"Unknown command: {cmd}")

@@ -20,6 +20,11 @@
         connect: 'rgba(86, 203, 184, 0.85)'
     };
     const MIN_W = 60, MIN_H = 30, MAX_W = 1200, MAX_H = 900;
+    // A board can carry geometry Zephyr never drew: an imported canvas may name a
+    // 40000px node. Those numbers stay exactly as the file wrote them; only what is
+    // painted is clamped, so a huge board still reads instead of being rewritten
+    // into something smaller.
+    const DRAW_W = 2000, DRAW_H = 2000;
     const GRID = 40;
     const HANDLE = 10;      // resize handle, in screen px
     const EDGE_HIT = 7;     // how close to an edge counts as clicking it (screen px)
@@ -39,6 +44,12 @@
         const h = handlers || {};
         const ctx = canvas.getContext('2d');
         let doc = { nodes: [], edges: [] };
+        // A read-only document (an oversized or malformed .canvas) and a write in
+        // flight both refuse edits. Looking around, selecting and following links
+        // stay allowed: read-only protects the file, not the reader.
+        let readOnly = false, locked = false;
+        const editable = () => !readOnly && !locked;
+        const refuse = () => { if (readOnly) h.onReadOnly && h.onReadOnly(); };
         let view = { x: 0, y: 0, scale: 1 };
         let selected = null, selEdge = null, hover = null, hoverHandle = false;
         let drag = null, pan = null, resizer = null, connect = null, mouse = { x: 0, y: 0 };
@@ -62,13 +73,23 @@
         const toWorld = (px, py) => ({ x: px / view.scale + view.x, y: py / view.scale + view.y });
         const toScreen = (wx, wy) => ({ x: (wx - view.x) * view.scale, y: (wy - view.y) * view.scale });
         const nodeById = (id) => doc.nodes.find(n => n.id === id);
+        // An edge keeps whichever spelling the file used. Both are read; neither is rewritten.
+        const endsOf = (e) => [String(e.fromId ?? e.fromNode ?? ''), String(e.toId ?? e.toNode ?? '')];
+        // Display geometry only: the raw numbers stay untouched in the document.
+        const box = (n) => ({
+            x: num(n.x, 0), y: num(n.y, 0),
+            w: clamp(num(n.width, 0), 0, DRAW_W), h: clamp(num(n.height, 0), 0, DRAW_H)
+        });
+        const fileName = (v) => String(v).replace(/\\/g, '/').split('/').pop();
 
         function bounds() {
             if (!doc.nodes.length) return null;
             let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
             for (const n of doc.nodes) {
-                x0 = Math.min(x0, n.x); y0 = Math.min(y0, n.y);
-                x1 = Math.max(x1, n.x + n.width); y1 = Math.max(y1, n.y + n.height);
+                if (n.type === 'group' && !Number.isFinite(n.width)) continue;
+                const g = box(n);
+                x0 = Math.min(x0, g.x); y0 = Math.min(y0, g.y);
+                x1 = Math.max(x1, g.x + g.w); y1 = Math.max(y1, g.y + g.h);
             }
             return { x0, y0, x1, y1 };
         }
@@ -98,11 +119,12 @@
 
         // Point on a node's border along the ray from its centre toward (wx, wy).
         function borderPoint(n, wx, wy) {
-            const cx = n.x + n.width / 2, cy = n.y + n.height / 2;
+            const g = box(n);
+            const cx = g.x + g.w / 2, cy = g.y + g.h / 2;
             const dx = wx - cx, dy = wy - cy;
             if (!dx && !dy) return { x: cx, y: cy };
-            const tx = dx ? (n.width / 2) / Math.abs(dx) : Infinity;
-            const ty = dy ? (n.height / 2) / Math.abs(dy) : Infinity;
+            const tx = dx ? (g.w / 2) / Math.abs(dx) : Infinity;
+            const ty = dy ? (g.h / 2) / Math.abs(dy) : Infinity;
             const t = Math.min(tx, ty);
             return { x: cx + dx * t, y: cy + dy * t };
         }
@@ -124,13 +146,33 @@
 
             ctx.font = `${Math.round(12 * view.scale)}px "Segoe UI", system-ui, sans-serif`;
 
+            // Groups are frames, so they go under the nodes they enclose.
+            for (const n of doc.nodes) {
+                if (n.type !== 'group') continue;
+                const g = box(n);
+                if (!g.w || !g.h) continue;
+                const sx = (g.x - view.x) * view.scale, sy = (g.y - view.y) * view.scale;
+                ctx.strokeStyle = colorOf(n.color, theme);
+                ctx.lineWidth = 1.4;
+                ctx.setLineDash([7, 5]);
+                ctx.beginPath();
+                ctx.roundRect(sx, sy, g.w, g.h, Math.min(12 * view.scale, g.w / 4, g.h / 4));
+                ctx.stroke();
+                ctx.setLineDash([]);
+                ctx.fillStyle = theme.label;
+                ctx.textAlign = 'left';
+                if (n.label) ctx.fillText(String(n.label), sx + 10 * view.scale, sy + 15 * view.scale);
+            }
+
             for (const e of doc.edges) {
-                const a = nodeById(e.fromId), b = nodeById(e.toId);
+                const [fromId, toId] = endsOf(e);
+                const a = nodeById(fromId), b = nodeById(toId);
                 if (!a || !b) continue;
-                const ac = { x: a.x + a.width / 2, y: a.y + a.height / 2 };
-                const bc = { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+                const ag = box(a), bg = box(b);
+                const ac = { x: ag.x + ag.w / 2, y: ag.y + ag.h / 2 };
+                const bc = { x: bg.x + bg.w / 2, y: bg.y + bg.h / 2 };
                 const p1 = borderPoint(a, bc.x, bc.y), p2 = borderPoint(b, ac.x, ac.y);
-                const lit = selEdge === e.id || (selected && (e.fromId === selected || e.toId === selected));
+                const lit = selEdge === e.id || (selected && (fromId === selected || toId === selected));
                 ctx.strokeStyle = e.color ? colorOf(e.color, theme) : (lit ? theme.edgeLit : theme.edge);
                 ctx.lineWidth = lit ? 2.2 : 1.4;
                 const sx1 = (p1.x - view.x) * view.scale, sy1 = (p1.y - view.y) * view.scale;
@@ -157,8 +199,10 @@
             }
 
             for (const n of doc.nodes) {
-                const sx = (n.x - view.x) * view.scale, sy = (n.y - view.y) * view.scale;
-                const sw = n.width * view.scale, sh = n.height * view.scale;
+                if (n.type === 'group') continue;   // painted above, under the nodes
+                const g = box(n);
+                const sx = (g.x - view.x) * view.scale, sy = (g.y - view.y) * view.scale;
+                const sw = g.w * view.scale, sh = g.h * view.scale;
                 const stroke = colorOf(n.color, theme);
                 const isSel = selected === n.id, isHover = hover === n.id;
                 ctx.fillStyle = isSel ? theme.selFill : theme.fill;
@@ -172,6 +216,12 @@
                     ctx.moveTo(sx + sw / 2, sy); ctx.lineTo(sx + sw, sy + sh / 2);
                     ctx.lineTo(sx + sw / 2, sy + sh); ctx.lineTo(sx, sy + sh / 2);
                     ctx.closePath();
+                } else if (shape === 'hexagon') {
+                    const notch = Math.min(sw, sh) * 0.22;
+                    ctx.moveTo(sx + notch, sy); ctx.lineTo(sx + sw - notch, sy);
+                    ctx.lineTo(sx + sw, sy + sh / 2); ctx.lineTo(sx + sw - notch, sy + sh);
+                    ctx.lineTo(sx + notch, sy + sh); ctx.lineTo(sx, sy + sh / 2);
+                    ctx.closePath();
                 } else if (shape === 'square') {
                     ctx.rect(sx, sy, sw, sh);
                 } else {
@@ -180,8 +230,13 @@
                 ctx.fill();
                 ctx.stroke();
 
-                const text = n.link ? n.link.replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop() : (n.text || '');
-                ctx.fillStyle = n.link ? theme.linkText : theme.text;
+                // A file node points at a vault file, a url node at the outside world;
+                // both read as a name, neither is editable text.
+                const text = n.link ? fileName(n.link).replace(/\.md$/, '')
+                    : n.file ? fileName(n.file)
+                    : n.url ? String(n.url)
+                    : (n.text || '');
+                ctx.fillStyle = n.link || n.file || n.url ? theme.linkText : theme.text;
                 ctx.textAlign = 'left';
                 const pad = 10 * view.scale;
                 const lines = wrapText(text, sw - pad * 2);
@@ -233,14 +288,17 @@
         function nodeAt(wx, wy) {
             for (let i = doc.nodes.length - 1; i >= 0; i--) {
                 const n = doc.nodes[i];
-                if (wx >= n.x && wx <= n.x + n.width && wy >= n.y && wy <= n.y + n.height) return n;
+                if (n.type === 'group') continue;   // a frame is not a thing to grab
+                const g = box(n);
+                if (wx >= g.x && wx <= g.x + g.w && wy >= g.y && wy <= g.y + g.h) return n;
             }
             return null;
         }
 
         // Screen-space corner of the selected node: the resize handle.
         function handleAt(n, p) {
-            const c = toScreen(n.x + n.width, n.y + n.height);
+            const g = box(n);
+            const c = toScreen(g.x + g.w, g.y + g.h);
             return Math.abs(p.x - c.x) <= HANDLE && Math.abs(p.y - c.y) <= HANDLE;
         }
 
@@ -249,10 +307,12 @@
             const tol = EDGE_HIT / view.scale;
             let best = null, bestDist = tol;
             for (const e of doc.edges) {
-                const a = nodeById(e.fromId), b = nodeById(e.toId);
+                const [fromId, toId] = endsOf(e);
+                const a = nodeById(fromId), b = nodeById(toId);
                 if (!a || !b) continue;
-                const ax = a.x + a.width / 2, ay = a.y + a.height / 2;
-                const dx = b.x + b.width / 2 - ax, dy = b.y + b.height / 2 - ay;
+                const ag = box(a), bg = box(b);
+                const ax = ag.x + ag.w / 2, ay = ag.y + ag.h / 2;
+                const dx = bg.x + bg.w / 2 - ax, dy = bg.y + bg.h / 2 - ay;
                 const len2 = dx * dx + dy * dy;
                 const t = len2 ? clamp(((wx - ax) * dx + (wy - ay) * dy) / len2, 0, 1) : 0;
                 const dist = Math.hypot(wx - (ax + dx * t), wy - (ay + dy * t));
@@ -274,17 +334,22 @@
             const w = toWorld(p.x, p.y);
             const hit = nodeAt(w.x, w.y);
             const sel = selected ? nodeById(selected) : null;
-            if (sel && !ev.shiftKey && handleAt(sel, p)) {
+            if (editable() && sel && !ev.shiftKey && handleAt(sel, p)) {
                 resizer = { id: sel.id, sx: p.x, sy: p.y, w: sel.width, h: sel.height, moved: false };
                 canvas.style.cursor = 'nwse-resize';
                 return;
             }
-            if (ev.shiftKey && hit) {
+            if (editable() && ev.shiftKey && hit) {
                 connect = { fromId: hit.id };
                 selected = hit.id;
                 selEdge = null;
                 canvas.style.cursor = 'crosshair';
                 draw();
+                return;
+            }
+            if (hit && !editable()) {
+                refuse();
+                selected = hit.id; selEdge = null; draw();
                 return;
             }
             if (hit) drag = { id: hit.id, dx: w.x - hit.x, dy: w.y - hit.y, moved: false };
@@ -363,16 +428,20 @@
             const w = toWorld(local(ev).x, local(ev).y);
             const hit = nodeAt(w.x, w.y);
             if (hit) {
-                if (hit.link && h.onOpen) h.onOpen(hit.link);
-                else if (h.onEdit) h.onEdit(hit);
+                const target = hit.link || hit.file || hit.url;
+                if (target && h.onOpen) { h.onOpen(String(target)); return; }
+                if (!editable()) { refuse(); return; }
+                if (h.onEdit) h.onEdit(hit);
             } else {
                 const edge = edgeAt(w.x, w.y);
                 if (edge) {
                     selected = null; selEdge = edge.id;
                     draw();
-                    h.onLabel && h.onLabel(edge);
+                    if (editable()) h.onLabel && h.onLabel(edge);
+                    else refuse();
                     return;
                 }
+                if (!editable()) { refuse(); return; }
                 h.onAdd && h.onAdd(snapTo(w.x), snapTo(w.y));
             }
         });
@@ -398,6 +467,7 @@
                 return;
             }
             if (ev.key === 'Delete' || ev.key === 'Backspace') {
+                if (!editable()) { refuse(); return; }
                 if (selected) {
                     removeNode(selected);
                     h.onChange && h.onChange();
@@ -420,6 +490,7 @@
         }
 
         function addNode(x, y, text) {
+            if (!editable()) { refuse(); return null; }
             const node = { id: nextId('n'), type: 'text', x, y, width: 220, height: 60, text: text || '' };
             doc.nodes.push(node);
             selected = node.id;
@@ -428,6 +499,7 @@
         }
 
         function removeNode(id) {
+            if (!editable()) { refuse(); return; }
             doc.nodes = doc.nodes.filter(n => n.id !== id);
             doc.edges = doc.edges.filter(e => e.fromId !== id && e.toId !== id);
             if (selected === id) selected = null;
@@ -437,6 +509,7 @@
 
         // Shift+drag lands here: same pair twice is not an edge worth keeping.
         function addEdge(fromId, toId) {
+            if (!editable()) { refuse(); return null; }
             if (!fromId || !toId || fromId === toId) return null;
             if (doc.edges.some(e => e.fromId === fromId && e.toId === toId)) return null;
             const edge = { id: nextId('e'), fromId, toId, label: null, color: null };
@@ -448,24 +521,32 @@
         }
 
         function removeEdge(id) {
+            if (!editable()) { refuse(); return; }
             doc.edges = doc.edges.filter(e => e.id !== id);
             if (selEdge === id) selEdge = null;
             draw();
         }
 
+        // Loading is not a rewrite: every field the file carried stays in the
+        // document, including types and shapes this editor does not draw, so saving
+        // an untouched board returns the same bytes it read.
         function setData(next) {
             doc = {
-                nodes: (next.nodes || []).map(n => ({
-                    id: String(n.id), type: n.type || 'text', shape: n.shape || 'rounded',
-                    x: num(n.x, 0), y: num(n.y, 0),
-                    width: clamp(num(n.width, 220), MIN_W, MAX_W),
-                    height: clamp(num(n.height, 60), MIN_H, MAX_H),
-                    text: n.text || '', link: n.link || null, color: n.color || null
-                })),
-                edges: (next.edges || []).map((e, i) => ({
-                    id: String(e.id || `e${i}`), fromId: String(e.fromId), toId: String(e.toId),
-                    label: e.label || null, color: e.color || null
-                }))
+                nodes: (next.nodes || []).map((n, i) => {
+                    const raw = { ...n };
+                    raw.id = String(n.id ?? `n${i + 1}`);
+                    raw.type = n.type || 'text';
+                    raw.x = num(n.x, 0);
+                    raw.y = num(n.y, 0);
+                    raw.width = num(n.width, n.type === 'group' ? 0 : 220);
+                    raw.height = num(n.height, n.type === 'group' ? 0 : 60);
+                    return raw;
+                }),
+                edges: (next.edges || []).map((e, i) => {
+                    const raw = { ...e };
+                    raw.id = String(e.id ?? `e${i + 1}`);
+                    return raw;
+                })
             };
             selected = null; selEdge = null; hover = null; hoverHandle = false;
             resizer = null; connect = null;
@@ -473,21 +554,11 @@
             draw();
         }
 
+        // Saving is not a rewrite either: every field the read kept goes back.
         function getData() {
             return {
-                nodes: doc.nodes.map(n => {
-                    const out = { id: n.id, type: n.type, x: Math.round(n.x), y: Math.round(n.y), width: Math.round(n.width), height: Math.round(n.height) };
-                    if (n.type === 'shape') out.shape = n.shape || 'rounded';
-                    if (n.link) out.link = n.link; else out.text = n.text || '';
-                    if (n.color) out.color = n.color;
-                    return out;
-                }),
-                edges: doc.edges.map(e => {
-                    const out = { id: e.id, fromId: e.fromId, toId: e.toId };
-                    if (e.label) out.label = e.label;
-                    if (e.color) out.color = e.color;
-                    return out;
-                })
+                nodes: doc.nodes.map((n) => ({ ...n })),
+                edges: doc.edges.map((e) => ({ ...e }))
             };
         }
 
@@ -497,6 +568,7 @@
 
         // Paint the selected node, or the selected edge, with a palette value.
         function setColor(value) {
+            if (!editable()) { refuse(); return null; }
             const v = value === null || value === undefined || value === '' ? null : String(value);
             if (selected) {
                 const n = nodeById(selected);
@@ -518,6 +590,7 @@
         }
 
         function nudge(dx, dy) {
+            if (!editable()) { refuse(); return false; }
             if (!selected) return false;
             const n = nodeById(selected);
             if (!n) return false;
@@ -531,6 +604,7 @@
         // A text node becomes a link node (the Obsidian way of pointing at a note),
         // and back again: the name returns as plain text.
         function linkSelected(target) {
+            if (!editable()) { refuse(); return false; }
             const n = selected ? nodeById(selected) : null;
             const name = String(target || '').trim();
             if (!n || !name) return false;
@@ -543,6 +617,7 @@
         }
 
         function unlinkSelected() {
+            if (!editable()) { refuse(); return false; }
             const n = selected ? nodeById(selected) : null;
             if (!n || n.type !== 'link') return false;
             n.text = String(n.link || '').replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop();
@@ -554,6 +629,7 @@
         }
 
         function duplicateSelected() {
+            if (!editable()) { refuse(); return null; }
             const n = selected ? nodeById(selected) : null;
             if (!n) return null;
             const copy = { ...n, id: nextId('n'), x: snapTo(n.x + GRID), y: snapTo(n.y + GRID) };
@@ -567,6 +643,9 @@
 
         function setTheme(next) { theme = { ...DARK_THEME, ...(next || {}) }; draw(); }
         function setSnap(on) { snap = !!on; draw(); }
+        // Read-only comes from the backend's read; locked covers a write in flight.
+        function setReadOnly(on) { readOnly = !!on; if (readOnly) { drag = null; resizer = null; connect = null; draw(); } }
+        function setLocked(on) { locked = !!on; if (locked) { drag = null; resizer = null; connect = null; draw(); } }
 
         window.addEventListener('resize', resize);
         resize();
@@ -579,6 +658,7 @@
             selectedEdge: () => selEdge,
             selectionKind, setColor, nudge, duplicateSelected,
             linkSelected, unlinkSelected, setTheme, setSnap,
+            setReadOnly, setLocked, isReadOnly: () => readOnly,
             colors: () => ({ ...PALETTE }),
             stats: () => ({ nodes: doc.nodes.length, edges: doc.edges.length }),
             camera: () => ({ ...view })

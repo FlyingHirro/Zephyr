@@ -324,6 +324,9 @@ body.no-panel #right-panel { display: none; }
 .save-state { font-size: 11px; color: var(--dim); font-family: var(--font-mono); white-space: nowrap; }
 .save-state.dirty { color: var(--accent-2); }
 .save-state.saved { color: var(--accent); }
+/* An unresolved outside change is a decision the user still owes, not a tint. */
+.save-state.conflict { color: var(--danger); }
+body.writing #editor { opacity: 0.86; }
 
 /* Four clusters: reading, layout, note tools, file ops. The hairlines are what
    stop ten icons from reading as one long fence. */
@@ -541,6 +544,8 @@ li.done { color: var(--dim); }
 .primary-btn:active { transform: translateY(1px); }
 .primary-btn.danger { background: var(--danger); color: var(--on-danger); }
 
+.empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 12px; }
+.empty-note { margin-top: 10px; font-size: 11px; color: var(--dim); }
 .empty-keys { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 20px; margin-top: 10px; font-size: 11px; color: var(--dim); }
 kbd {
     font-family: var(--font-mono);
@@ -880,6 +885,25 @@ body.no-panel #resize-panel { display: none; }
     margin-top: 10px;
 }
 .modal-body input:focus { border-color: var(--accent); }
+.modal-extra { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 12px; }
+.modal-extra:empty { display: none; }
+
+/* A conflict has three versions, and choosing needs all three on screen. */
+.compare { display: grid; gap: 10px; }
+.compare-pane { border: 1px solid var(--line); background: var(--surface-2); border-radius: 6px; padding: 8px 10px; }
+.compare-head { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.compare-sub { font-size: 10.5px; color: var(--dim); font-family: var(--font-mono); margin-top: 2px; }
+.compare-text {
+    margin-top: 6px;
+    max-height: 200px;
+    overflow: auto;
+    white-space: pre-wrap;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text);
+}
+
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 18px; }
 
 .hidden { display: none !important; }

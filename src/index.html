@@ -70,7 +70,7 @@
                     <span id="current-file" class="file-title">—</span>
                     <input id="rename-input" class="hidden" type="text" spellcheck="false" />
                     <span id="save-state" class="save-state"></span>
-                    <span id="stat-disk" class="disk-badge hidden" title="The file changed on disk while you were typing. Click to reload it.">changed on disk</span>
+                    <span id="stat-disk" class="disk-badge hidden" title="Something changed this file outside Zephyr while you were typing — click to compare, save a copy or reload">changed on disk</span>
                 </div>
                 <div class="editor-actions">
                     <button id="toggle-preview" class="icon-btn" title="Preview (Ctrl+P)"><svg class="i"><use href="#i-eye"/></svg></button>
@@ -87,7 +87,7 @@
                     <button id="templates" class="icon-btn" title="Templates (Ctrl+T)"><svg class="i"><use href="#i-template"/></svg></button>
                     <span class="action-sep"></span>
                     <button id="rename-file" class="icon-btn" title="Rename (Ctrl+R)"><svg class="i"><use href="#i-pencil"/></svg></button>
-                    <button id="delete-file" class="icon-btn danger" title="Delete this note (asks first)"><svg class="i"><use href="#i-trash"/></svg></button>
+                    <button id="delete-file" class="icon-btn danger" title="Move this note to the vault's .trash folder (asks first — nothing is deleted outright)"><svg class="i"><use href="#i-trash"/></svg></button>
                 </div>
             </header>
 
@@ -118,6 +118,12 @@
                     <h2>A quiet place for your notes</h2>
                     <p>Plain <code>.md</code> files on disk. No database, no cloud, no Electron.</p>
                     <button class="primary-btn" id="empty-open">Open a vault</button>
+                    <div class="empty-actions">
+                        <button class="ghost-btn" id="empty-note" disabled>New note</button>
+                        <button class="ghost-btn" id="empty-switch" disabled>Open a note</button>
+                        <button class="ghost-btn" id="empty-canvas" disabled>New canvas</button>
+                    </div>
+                    <p class="empty-note">Nothing open means nowhere to save: typing here would be lost, so the editor stays off.</p>
                     <div class="empty-keys">
                         <span><kbd>Ctrl</kbd>+<kbd>O</kbd> vault</span>
                         <span><kbd>Ctrl</kbd>+<kbd>N</kbd> new note</span>
@@ -135,6 +141,7 @@
                     <input id="canvas-name-input" class="hidden" type="text" spellcheck="false" aria-label="Canvas name" />
                 </div>
                 <div id="canvas-hint" class="pane-tip hidden">Double-click space: add node · Shift+drag: link · drag a corner: resize · double-click a link: label · <kbd>Del</kbd>: remove</div>
+                <div id="canvas-readonly" class="pane-tip hidden">Read-only board: Zephyr will not write it. Fix the file, or copy it out, then reopen.</div>
                 <canvas id="graph-canvas" class="hidden" tabindex="0"></canvas>
                 <div id="graph-tip" class="pane-tip hidden">Drag: pan · wheel: zoom · double-click: fit · click a node: open · one colour per folder</div>
                 <div id="graph-hint" class="graph-hint hidden">Open a vault to draw the graph</div>
@@ -206,6 +213,8 @@
         <div class="overlay-box narrow">
             <div class="overlay-head" id="modal-title"></div>
             <div class="modal-body" id="modal-body"></div>
+            <!-- The actions a real decision needs: Compare · Save a copy · Reload · Overwrite. -->
+            <div class="modal-extra" id="modal-extra"></div>
             <div class="modal-actions">
                 <button class="ghost-btn" id="modal-cancel">Cancel</button>
                 <button class="primary-btn" id="modal-ok">OK</button>
@@ -236,6 +245,7 @@
     <script src="markdown.js"></script>
     <script src="graph.js"></script>
     <script src="canvas.js"></script>
+    <script src="core/documents.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

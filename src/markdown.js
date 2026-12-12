@@ -668,7 +668,7 @@
                 if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
                 const done = task[1].toLowerCase() === 'x';
                 // data-line lets the preview tick this box by calling the same
-                // toggle_task the task panel uses, at the real file line.
+                // apply_task_edit the task panel uses, at the real file line.
                 html += `<li class="${done ? 'done' : ''}" data-line="${offset + i + 1}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${parseInline(task[2])}</li>`;
                 i++;
                 continue;
