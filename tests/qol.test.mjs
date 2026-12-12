@@ -607,13 +607,20 @@ test('a successful replace reports in the status bar, not in a modal', () => {
     assert.ok(html.includes('id="stat-notice"'), 'the notice needs a slot in the status bar');
 });
 
-test('opening a note or canvas refreshes every panel', () => {
-    for (const name of ['openFile', 'openCanvas']) {
-        const body = fnBody(appSrc, name);
-        for (const render of ['renderTree()', 'renderLinks()', 'renderTasks()', 'renderTags()', 'renderOutline()', 'renderGraph()']) {
-            assert.ok(body.includes(render), `${name} leaves ${render} showing the previous file`);
-        }
+test('one navigation path opens a note or a canvas and refreshes every panel', () => {
+    // There is no second open routine: whatever the caller was, the destination is
+    // rendered by applyDocument, which repaints every panel it owns.
+    assert.ok(!/function openFile\s*\(/.test(appSrc), 'a second open path would drift from the first');
+    assert.ok(!/function openCanvas\s*\(/.test(appSrc), 'canvas opening must not be a separate route');
+    const nav = fnBody(appSrc, 'navigate');
+    assert.ok(nav.includes('docs.open('), 'navigate must hand the read to the save engine');
+    assert.ok(nav.includes('applyDocument('), 'navigate must render what it read');
+    const body = fnBody(appSrc, 'applyDocument');
+    for (const render of ['renderTree()', 'renderLinks()', 'renderTasks()', 'renderTags()', 'renderOutline()', 'renderGraph()']) {
+        assert.ok(body.includes(render), `applyDocument leaves ${render} showing the previous file`);
     }
+    assert.ok(body.includes('view.setReadOnly(session.readOnly)'), 'a board nobody can write must be shown read-only');
+    assert.ok(body.includes('saveSession()'), 'where you are is remembered as you move');
 });
 
 test('re-picking the same vault puts you back where you left off', () => {
@@ -628,7 +635,12 @@ test('autosave toggling keeps the delay you chose', () => {
 });
 
 test('renaming updates the window title', () => {
-    assert.ok(fnBody(appSrc, 'renameCurrent').includes("document.title = 'Zephyr — '"));
+    // The rename closes the old document and re-opens the new one through the same
+    // navigation path, so the title, the panels and the save session all follow.
+    const rename = fnBody(appSrc, 'renameCurrent');
+    assert.ok(rename.includes('docs.close('), 'the renamed-away document must not stay open');
+    assert.ok(rename.includes('await navigate('), 'the rename re-opens through navigate');
+    assert.ok(fnBody(appSrc, 'applyDocument').includes("document.title = 'Zephyr — '"));
 });
 
 test('the vault button does not lie about its shortcut', () => {

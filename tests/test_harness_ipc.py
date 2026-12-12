@@ -121,8 +121,10 @@ class HarnessIPCTest(unittest.TestCase):
         self.assertEqual(first["generated_ms"], again["generated_ms"])
         self.assertEqual(first, again)
 
-        self.invoke("write_file", {"path": str(self.vault / "Gamma.md"),
-                                   "content": "# Gamma\n\n- [ ] third note\n"})
+        # Gamma.md is a new note: a guarded save answers "missing" for a file that
+        # is not on disk yet, so a new note goes through the exclusive create.
+        self.invoke("create_file", {"path": str(self.vault / "Gamma.md"),
+                                    "content": "# Gamma\n\n- [ ] third note\n"})
         time.sleep(0.01)
         rebuilt = self.invoke("vault_index", {"root": str(self.vault)})["result"]
         self.assertGreater(rebuilt["generated_ms"], first["generated_ms"])
@@ -144,17 +146,103 @@ class HarnessIPCTest(unittest.TestCase):
         # substring of the name, not the other way round).
         self.assertEqual(result["result"][0]["score"], 21)
 
-    def test_toggle_task_writes_the_checkbox_back(self):
+    def test_one_task_operation_ticks_only_the_marker(self):
         path = self.vault / "Alpha.md"
-        self.invoke("toggle_task", {"path": str(path), "line": 5})
+        read = self.invoke("read_file", {"path": str(path)})["result"]
+        ticked = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 5, "expectedText": "buy milk",
+            "expectedRevision": read["revision"], "done": True, "due": None})["result"]
+        self.assertEqual(ticked["status"], "saved")
         self.assertIn("- [x] buy milk", path.read_text(encoding="utf-8"))
-        self.invoke("toggle_task", {"path": str(path), "line": 5})
+        reopened = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 5, "expectedText": "buy milk",
+            "expectedRevision": ticked["revision"], "done": False, "due": None})["result"]
+        self.assertEqual(reopened["status"], "saved")
         self.assertIn("- [ ] buy milk", path.read_text(encoding="utf-8"))
 
-    def test_toggle_task_rejects_non_task_lines(self):
-        result = self.invoke("toggle_task", {"path": str(self.vault / "Alpha.md"), "line": 1})
-        self.assertFalse(result["ok"])
-        self.assertIn("Not a task line", result["error"])
+    def test_a_task_row_that_no_longer_matches_is_reported_not_written(self):
+        path = self.vault / "Alpha.md"
+        read = self.invoke("read_file", {"path": str(path)})["result"]
+        wrong_text = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 5, "expectedText": "buy coffee",
+            "expectedRevision": read["revision"], "done": True, "due": None})["result"]
+        self.assertEqual(wrong_text["status"], "stale")
+        self.assertIn("buy milk", wrong_text["line_text"])
+        self.assertIn("- [ ] buy milk", path.read_text(encoding="utf-8"))
+
+        heading = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 1, "expectedText": "Alpha",
+            "expectedRevision": read["revision"], "done": True, "due": None})["result"]
+        self.assertEqual(heading["status"], "stale")
+        self.assertIn("not a task", heading["message"])
+
+        off = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 99, "expectedText": None,
+            "expectedRevision": read["revision"], "done": True, "due": None})["result"]
+        self.assertEqual(off["status"], "stale")
+        self.assertIn("past the end", off["message"])
+
+    def test_a_save_against_a_version_nobody_read_is_a_result_not_an_overwrite(self):
+        path = self.vault / "Alpha.md"
+        mine = self.invoke("read_file", {"path": str(path)})["result"]
+        self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nchanged outside.\n"})
+        outcome = self.invoke("write_file", {
+            "path": str(path), "content": "# Alpha\n\nmy draft\n",
+            "expectedRevision": mine["revision"]})["result"]
+        self.assertEqual(outcome["status"], "conflict")
+        self.assertIn("changed since Zephyr read it", outcome["message"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "# Alpha\n\nchanged outside.\n")
+
+        # The draft a save could not land is journaled, listed, and discardable.
+        kept = self.invoke("journal_read", {"path": str(path)})["result"]
+        self.assertIn("my draft", kept["content"])
+        listed = self.invoke("journal_list")["result"]
+        self.assertEqual([entry["path"] for entry in listed], [str(path)])
+        self.invoke("journal_discard", {"path": str(path)})
+        self.assertIsNone(self.invoke("journal_read", {"path": str(path)})["result"])
+
+        # A save carrying the version that is actually on disk lands.
+        fresh = self.invoke("read_file", {"path": str(path)})["result"]
+        saved = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nkept\n",
+                                           "expectedRevision": fresh["revision"]})["result"]
+        self.assertEqual(saved["status"], "saved")
+        self.assertEqual(self.invoke("file_state", {"path": str(path)})["result"]["revision"],
+                         saved["revision"])
+
+    def test_no_version_is_the_deliberate_overwrite(self):
+        path = self.vault / "Alpha.md"
+        mine = self.invoke("read_file", {"path": str(path)})["result"]
+        self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nchanged outside.\n"})
+        forced = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nmine wins\n",
+                                            "expectedRevision": None})["result"]
+        self.assertEqual(forced["status"], "saved")
+        self.assertIn("mine wins", path.read_text(encoding="utf-8"))
+        self.assertIsNone(self.invoke("journal_read", {"path": str(path)})["result"])
+
+    def test_create_file_is_exclusive(self):
+        made = self.invoke("create_file", {"path": str(self.vault / "New.md"), "content": "# New\n"})
+        self.assertTrue(made["ok"])
+        self.assertEqual(made["result"]["status"], "created")
+        again = self.invoke("create_file", {"path": str(self.vault / "New.md"), "content": "overwrite"})
+        self.assertFalse(again["ok"])
+        self.assertIn("already exists", again["error"])
+        self.assertEqual((self.vault / "New.md").read_text(encoding="utf-8"), "# New\n")
+
+    def test_delete_moves_the_note_to_the_trash_folder(self):
+        path = self.vault / "Alpha.md"
+        body = path.read_text(encoding="utf-8")
+        trash = self.invoke("delete_file", {"path": str(path)})["result"]
+        self.assertFalse(path.exists())
+        self.assertEqual(Path(trash).parent, self.vault / ".trash")
+        self.assertEqual(Path(trash).read_text(encoding="utf-8"), body)
+        # A second delete of the same path reports it instead of pretending.
+        self.assertFalse(self.invoke("delete_file", {"path": str(path)})["ok"])
+        # The trash folder is not vault content.
+        index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        self.assertEqual(index["stats"]["notes"], 1)
+
+    def test_close_window_is_a_command_the_page_can_ask_for(self):
+        self.assertTrue(self.invoke("close_window")["ok"])
 
     def test_rename_note_rejects_collisions_and_paths(self):
         collision = self.invoke("rename_note", {"path": str(self.vault / "Alpha.md"),
@@ -211,33 +299,62 @@ class HarnessIPCTest(unittest.TestCase):
         index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
         self.assertEqual(index["stats"]["notes"], 2)
 
-    def test_canvas_round_trip_clamps_geometry_and_backs_up_the_shape(self):
+    def test_canvas_read_is_lossless_and_a_save_goes_through_the_gate(self):
         path = self.vault / "Board.canvas"
         path.write_text(json.dumps({
             "nodes": [
                 {"id": "a", "type": "shape", "shape": "hexagon", "x": 10 ** 9, "y": -10 ** 9,
-                 "width": 5000, "height": 4, "text": "decide", "color": "2"},
+                 "width": 5000, "height": 4, "text": "decide", "color": "2", "strokeWidth": 3},
                 {"id": "b", "type": "link", "x": 1, "y": 2, "width": 160, "height": 50, "link": "Alpha.md"},
+                {"id": "c", "type": "file", "file": "img/diagram.png", "x": 40, "y": 40,
+                 "width": 120, "height": 90},
+                {"id": "g", "type": "group", "label": "this week", "x": 0, "y": 0,
+                 "width": 600, "height": 300},
             ],
-            "edges": [{"id": "", "fromId": "a", "toId": "b", "label": "go"}],
+            "edges": [{"id": "", "fromNode": "a", "toNode": "b", "label": "go", "width": 2}],
         }), encoding="utf-8")
 
         read = self.invoke("read_canvas", {"path": str(path)})
         self.assertTrue(read["ok"])
-        nodes = read["result"]["nodes"]
-        self.assertEqual(nodes[0]["x"], 8000.0)
-        self.assertEqual(nodes[0]["y"], -8000.0)
-        self.assertEqual(nodes[0]["width"], 1200.0)
-        self.assertEqual(nodes[0]["height"], 30.0)
-        self.assertEqual(nodes[0]["shape"], "rounded")   # unknown shape falls back
-        self.assertEqual(nodes[1]["link"], "Alpha.md")
-        self.assertEqual(read["result"]["edges"][0]["id"], "e0")
+        doc = read["result"]["doc"]
+        # Nothing is clamped, renamed or dropped: the file keeps the numbers it wrote.
+        self.assertEqual(doc["nodes"][0]["x"], 10 ** 9)
+        self.assertEqual(doc["nodes"][0]["width"], 5000)
+        self.assertEqual(doc["nodes"][0]["shape"], "hexagon")
+        self.assertEqual(doc["nodes"][0]["strokeWidth"], 3)
+        self.assertEqual(doc["nodes"][2]["file"], "img/diagram.png")
+        self.assertEqual(doc["nodes"][3]["type"], "group")
+        self.assertEqual(doc["edges"][0]["fromNode"], "a")
+        self.assertEqual(doc["edges"][0]["width"], 2)
+        # An edge without an id gets one, so it can be selected; no key is dropped.
+        self.assertEqual(doc["edges"][0]["id"], "e0")
+        self.assertEqual(read["result"]["read_only"], False)
+        # Naming an unnamed edge is a problem worth telling the user about, and it
+        # says what changed rather than hiding it.
+        self.assertEqual(read["result"]["problems"], ['edge 0 has no id, so Zephyr names it "e0"'])
 
-        self.invoke("write_canvas", {"path": str(path), "doc": read["result"]})
+        saved = self.invoke("save_canvas", {"path": str(path), "doc": doc,
+                                            "expectedRevision": read["result"]["revision"]})["result"]
+        self.assertEqual(saved["status"], "saved")
         again = self.invoke("read_canvas", {"path": str(path)})["result"]
-        self.assertEqual(len(again["nodes"]), 2)
-        self.assertEqual(again["nodes"][0]["text"], "decide")
-        self.assertEqual(again["nodes"][0]["color"], "2")
+        self.assertEqual(again["doc"], doc)
+
+    def test_a_board_zephyr_cannot_write_is_read_read_only(self):
+        path = self.vault / "Odd.canvas"
+        path.write_text(json.dumps({"nodes": [
+            {"id": "a", "type": "sticky", "x": 0, "y": 0, "width": 200, "height": 60, "text": "hi"},
+            {"id": "b", "type": "shape", "shape": "star", "x": 0, "y": 0, "width": 200, "height": 60},
+        ], "edges": []}), encoding="utf-8")
+        read = self.invoke("read_canvas", {"path": str(path)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertEqual(len(read["problems"]), 2)
+        # Read-only still reads: the document is exactly what the file holds.
+        self.assertEqual(read["doc"]["nodes"][1]["shape"], "star")
+        refused = self.invoke("save_canvas", {"path": str(path), "doc": read["doc"],
+                                             "expectedRevision": read["revision"]})
+        self.assertFalse(refused["ok"])
+        self.assertIn("cannot write this board", refused["error"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["nodes"][0]["type"], "sticky")
 
     def test_canvas_rejects_duplicate_ids_dangling_edges_and_junk(self):
         dup = self.vault / "dup.canvas"
@@ -391,7 +508,7 @@ class FeatureIPCTest(unittest.TestCase):
         first = self.invoke("get_folder_metadata", {"root": str(self.vault), "force": True})["result"]
         again = self.invoke("get_folder_metadata", {"root": str(self.vault)})["result"]
         self.assertEqual(first["rows"], again["rows"])
-        self.invoke("write_file", {"path": str(self.vault / "Gamma.md"), "content": "---\nstatus: new\n---\n# Gamma\n"})
+        self.invoke("create_file", {"path": str(self.vault / "Gamma.md"), "content": "---\nstatus: new\n---\n# Gamma\n"})
         time.sleep(0.01)
         rebuilt = self.invoke("get_folder_metadata", {"root": str(self.vault)})["result"]
         self.assertEqual([r["name"] for r in rebuilt["rows"]], ["Alpha.md", "Beta.md", "Gamma.md"])
@@ -400,26 +517,69 @@ class FeatureIPCTest(unittest.TestCase):
         tasks = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]["tasks"]
         self.assertEqual({t["due"] for t in tasks}, {"2026-12-11", "2026-12-09", None})
 
-    def test_set_task_due_rewrites_adds_and_clears(self):
+    def test_task_date_is_rewritten_added_and_cleared(self):
         path = self.vault / "Alpha.md"
         # lib.rs counts lines from 1, frontmatter included: the tasks are 9 and 10.
-        self.assertTrue(self.invoke("set_task_due", {"path": str(path), "line": 9,
-                                                   "due": "2026-12-25"})["ok"])
+        read = self.invoke("read_file", {"path": str(path)})["result"]
+        moved = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 9,
+            "expectedText": "ship the table \N{CALENDAR} 2026-12-11",
+            "expectedRevision": read["revision"], "done": None, "due": "2026-12-25"})["result"]
+        self.assertEqual(moved["status"], "saved")
         self.assertIn("- [ ] ship the table \N{CALENDAR} 2026-12-25", path.read_text(encoding="utf-8"))
-        self.assertTrue(self.invoke("set_task_due", {"path": str(path), "line": 10, "due": None})["ok"])
+
+        cleared = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 10,
+            "expectedText": "write the parser \N{CALENDAR} 2026-12-09",
+            "expectedRevision": moved["revision"], "done": None, "due": ""})["result"]
+        self.assertEqual(cleared["status"], "saved")
         self.assertIn("- [x] write the parser", path.read_text(encoding="utf-8"))
         self.assertNotIn("\N{CALENDAR}", path.read_text(encoding="utf-8").splitlines()[9])
 
-    def test_set_task_due_rejects_bad_dates_and_plain_lines(self):
-        bad = self.invoke("set_task_due", {"path": str(self.vault / "Alpha.md"), "line": 9, "due": "soon"})
+        # Marker and date in one call: the row changes once, not twice.
+        both = self.invoke("apply_task_edit", {
+            "path": str(path), "line": 9,
+            "expectedText": "ship the table \N{CALENDAR} 2026-12-25",
+            "expectedRevision": cleared["revision"], "done": True, "due": "2026-12-30"})["result"]
+        self.assertEqual(both["status"], "saved")
+        self.assertIn("- [x] ship the table \N{CALENDAR} 2026-12-30", path.read_text(encoding="utf-8"))
+
+    def test_task_edit_rejects_bad_dates_plain_lines_and_a_stale_version(self):
+        path = self.vault / "Alpha.md"
+        read = self.invoke("read_file", {"path": str(path)})["result"]
+        bad = self.invoke("apply_task_edit", {"path": str(path), "line": 9,
+                                             "expectedText": "ship the table \N{CALENDAR} 2026-12-11",
+                                             "expectedRevision": read["revision"], "done": None,
+                                             "due": "soon"})
         self.assertFalse(bad["ok"])
         self.assertIn("Not a date", bad["error"])
-        plain = self.invoke("set_task_due", {"path": str(self.vault / "Alpha.md"), "line": 7, "due": "2026-12-11"})
-        self.assertFalse(plain["ok"])
-        self.assertIn("Not a task line", plain["error"])
-        off = self.invoke("set_task_due", {"path": str(self.vault / "Alpha.md"), "line": 99, "due": "2026-12-11"})
-        self.assertFalse(off["ok"])
-        self.assertIn("Line not found", off["error"])
+
+        plain = self.invoke("apply_task_edit", {"path": str(path), "line": 7,
+                                               "expectedText": None, "expectedRevision": read["revision"],
+                                               "done": None, "due": "2026-12-11"})["result"]
+        self.assertEqual(plain["status"], "stale")
+        self.assertIn("not a task", plain["message"])
+
+        rewritten = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nrewritten\n"})["result"]
+        contested = self.invoke("apply_task_edit", {"path": str(path), "line": 1,
+                                                   "expectedText": None, "expectedRevision": read["revision"],
+                                                   "done": True, "due": None})["result"]
+        self.assertEqual(contested["status"], "conflict")
+        self.assertEqual(contested["revision"], rewritten["revision"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "# Alpha\n\nrewritten\n")
+
+    def test_task_edit_keeps_crlf_and_a_missing_final_newline(self):
+        path = self.vault / "Crlf.md"
+        path.write_text("---\r\nstatus: doing\r\n---\r\n- [ ] ship \r\nno final newline", newline="")
+        read = self.invoke("read_file", {"path": str(path)})["result"]
+        self.assertEqual(read["eol"], "crlf")
+        self.assertEqual(read["final_newline"], False)
+        ticked = self.invoke("apply_task_edit", {"path": str(path), "line": 4,
+                                                 "expectedText": "ship", "expectedRevision": read["revision"],
+                                                 "done": True, "due": None})["result"]
+        self.assertEqual(ticked["status"], "saved")
+        self.assertEqual(path.read_bytes(),
+                         b"---\r\nstatus: doing\r\n---\r\n- [x] ship \r\nno final newline")
 
     def test_save_attachment_lands_beside_the_note(self):
         png = b"\x89PNG\r\n\x1a\n" + b"zephyr pixels"

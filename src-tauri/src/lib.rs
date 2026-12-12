@@ -7,28 +7,42 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
 pub mod cli;
 
 // .attachments holds pasted images: they belong to a note, not to the tree.
-const IGNORED_DIRS: [&str; 5] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments"];
+// .zephyr-journal holds drafts Zephyr could not write (see save_locked). None of
+// these are vault content, so the index and the file tree skip them.
+const JOURNAL_DIR: &str = ".zephyr-journal";
+const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments", JOURNAL_DIR];
 const MAX_SEARCH_FILES: usize = 60;
 const MAX_MATCHES_PER_FILE: usize = 6;
 // Canvas documents are JSON beside the notes: bounded so a stray file cannot
 // blow up the view or the memory footprint.
 const MAX_CANVAS_NODES: usize = 300;
 const MAX_CANVAS_EDGES: usize = 600;
-const MAX_CANVAS_BYTES: usize = 512_000;
-const MAX_CANVAS_TEXT: usize = 2000;
-const MAX_CANVAS_LABEL: usize = 120;
-const CANVAS_SHAPES: [&str; 4] = ["rounded", "square", "diamond", "ellipse"];
+// The ceilings sit where real boards actually live. Nothing is truncated or
+// re-shaped behind the user's back: past a ceiling the board is reported and
+// opened read-only, and an oversized write is refused before it touches disk.
+const MAX_CANVAS_BYTES: usize = 1_000_000;
+const MAX_CANVAS_TEXT: usize = 5_000;
+const MAX_CANVAS_LABEL: usize = 200;
+const CANVAS_SHAPES: [&str; 5] = ["rounded", "square", "diamond", "ellipse", "hexagon"];
+// Node types Zephyr can draw and write back byte-for-byte. Anything else is a problem.
+const CANVAS_NODE_TYPES: [&str; 5] = ["text", "shape", "link", "file", "group"];
+// A draft that could not be saved is journaled up to this size, one entry per file.
+const JOURNAL_MAX_BYTES: usize = 1_000_000;
+// How much of the outside version is handed back for a comparison.
+const MAX_CONFLICT_PREVIEW: usize = 200_000;
+const CONFLICT: &str = "conflict";
 // Pasted attachments land in a folder beside the note that references them, so
 // a note can carry its images without a cloud.
 const ATTACHMENT_DIR: &str = ".attachments";
@@ -130,10 +144,13 @@ pub struct SearchResult {
     pub matches: Vec<Match>,
 }
 
-/// A `.canvas` document node. Field names match Obsidian's `.canvas` JSON
-/// (`type`, `fromId`, `toId`) so their files load unchanged.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// A `.canvas` node. Field names match the JSON Canvas shapes (`type`, `fromId`,
+/// `fromNode`, `file`, `group`) so other tools' files load unchanged. Every key
+/// Zephyr does not know lands in `extra` and is written back verbatim, so editing
+/// one node cannot delete a property Zephyr never read.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CanvasNode {
+    #[serde(default)]
     pub id: String,
     #[serde(rename = "type", default)]
     pub kind: String,
@@ -147,34 +164,83 @@ pub struct CanvasNode {
     pub width: f64,
     #[serde(default)]
     pub height: f64,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// An edge. Both endpoint spellings are accepted, and whichever one the file used
+/// is the one written back: `fromId`/`toId` on Zephyr's own boards, `fromNode`/
+/// `toNode` on files from other tools.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CanvasEdge {
     #[serde(default)]
     pub id: String,
-    #[serde(rename = "fromId")]
-    pub from_id: String,
-    #[serde(rename = "toId")]
-    pub to_id: String,
-    #[serde(default)]
+    #[serde(rename = "fromId", default, skip_serializing_if = "Option::is_none")]
+    pub from_id: Option<String>,
+    #[serde(rename = "fromNode", default, skip_serializing_if = "Option::is_none")]
+    pub from_node: Option<String>,
+    #[serde(rename = "toId", default, skip_serializing_if = "Option::is_none")]
+    pub to_id: Option<String>,
+    #[serde(rename = "toNode", default, skip_serializing_if = "Option::is_none")]
+    pub to_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CanvasDoc {
     #[serde(default)]
     pub nodes: Vec<CanvasNode>,
     #[serde(default)]
     pub edges: Vec<CanvasEdge>,
+    /// `"canvas": "1.0"` and any other top-level key, kept verbatim.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CanvasDoc {
+    /// The `canvas` version key, if the file carries one.
+    pub fn canvas_hint(&self) -> Option<String> {
+        self.extra.get("canvas").and_then(|v| v.as_str()).map(|s| s.to_string())
+    }
+}
+
+/// The endpoints of an edge, whichever spelling the file uses.
+fn edge_endpoints(edge: &CanvasEdge) -> (String, String) {
+    (
+        edge.from_id.clone().or_else(|| edge.from_node.clone()).unwrap_or_default(),
+        edge.to_id.clone().or_else(|| edge.to_node.clone()).unwrap_or_default(),
+    )
+}
+
+/// What a canvas opens as: the document exactly as the file holds it, the version
+/// it was read at, and everything Zephyr could not round-trip.
+#[derive(Serialize, Clone, Debug)]
+pub struct CanvasRead {
+    pub doc: CanvasDoc,
+    pub revision: String,
+    /// True when editing this board would lose or distort data.
+    pub read_only: bool,
+    pub problems: Vec<String>,
+    pub bytes: usize,
 }
 
 #[derive(Serialize, Clone)]
@@ -255,6 +321,63 @@ pub struct Asset {
     pub bytes: usize,
 }
 
+/// What `read_file` hands back: the text, the version it was read at, and the
+/// newline shape, so a save can say which version it expected to replace.
+#[derive(Serialize, Clone, Debug)]
+pub struct FileContent {
+    pub content: String,
+    pub revision: String,
+    /// "crlf" when the file uses \r\n, "lf" otherwise.
+    pub eol: String,
+    pub final_newline: bool,
+    pub bytes: usize,
+    pub mtime_ms: u64,
+}
+
+/// What the disk holds right now, for the changed-on-disk check.
+#[derive(Serialize, Clone, Debug)]
+pub struct DiskState {
+    pub exists: bool,
+    pub revision: String,
+    pub bytes: usize,
+    pub mtime_ms: u64,
+}
+
+/// The result of a save. Only "saved" and "created" mean the bytes landed;
+/// "conflict" and "missing" are typed results rather than errors, so the page can
+/// offer Compare / Save a copy / Reload / Overwrite instead of assuming.
+#[derive(Serialize, Clone, Debug)]
+pub struct WriteOutcome {
+    pub status: String,
+    /// The version these bytes have, or the version found on disk.
+    pub revision: String,
+    pub disk_revision: Option<String>,
+    pub disk_content: Option<String>,
+    pub message: Option<String>,
+    pub bytes: usize,
+    pub mtime_ms: u64,
+}
+
+/// One task edit, checked against a known version and a known task text.
+#[derive(Serialize, Clone, Debug)]
+pub struct TaskEditOutcome {
+    /// "saved" | "unchanged" | "conflict" | "missing" | "stale"
+    pub status: String,
+    pub revision: String,
+    pub line: usize,
+    pub line_text: Option<String>,
+    pub message: Option<String>,
+}
+
+/// A draft Zephyr could not write, kept until the user resolves it.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct JournalEntry {
+    pub path: String,
+    pub message: String,
+    pub saved_ms: u64,
+    pub content: String,
+}
+
 /// One frame of the force-directed layout. Positions are flat `[x, y, ...]`,
 /// in the order the frontend seeded them.
 #[derive(Serialize, Clone)]
@@ -299,6 +422,14 @@ pub struct AppState {
     /// The notify watcher on the open vault.
     watcher: Mutex<Option<VaultWatch>>,
     dirty: Mutex<bool>,
+    /// Every Zephyr write goes through this gate, so two saves of one file cannot
+    /// interleave and a version check cannot be undercut by a concurrent write.
+    gate: Mutex<()>,
+    /// Counter for temporary-file names, so two saves never share one.
+    tmp: AtomicU64,
+    /// Set on the first close request: the page gets a chance to flush, and a
+    /// second request from the user is honored so nobody is trapped in the window.
+    close_asked: AtomicBool,
     /// The folder picked in the native dialog, canonicalized. Only `open_vault`
     /// sets it, and every file command refuses paths outside it, so a script
     /// that got into the webview still cannot touch the rest of the disk.
@@ -352,6 +483,254 @@ fn mtime_ms(path: &Path) -> u64 {
         .and_then(|m| m.modified())
         .map(|t| t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
         .unwrap_or(0)
+}
+
+// ---------- versions, guarded writes, journaled drafts ----------
+
+/// The version of a file's exact bytes. Content-derived, so an edit made by
+/// another program that left the modification time alone is still a new version.
+fn revision_of(bytes: &[u8]) -> String {
+    let len = bytes.len();
+    let mut forward: u64 = 0xcbf29ce4842223f5;
+    let mut back: u64 = 0x9e3779b97f4a7c15;
+    for b in bytes {
+        forward ^= *b as u64;
+        forward = forward.wrapping_mul(0x100000001b3);
+    }
+    for b in bytes.iter().rev() {
+        back ^= *b as u64;
+        back = back.wrapping_mul(0x85ebca6b99ea9b77);
+    }
+    format!("v{len}-{forward:016x}-{back:016x}")
+}
+
+fn read_content_at(path: &Path) -> Result<FileContent, String> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let content = String::from_utf8(bytes.clone())
+        .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
+    Ok(FileContent {
+        content,
+        revision: revision_of(&bytes),
+        eol: if bytes.windows(2).any(|w| w == b"\r\n") { "crlf".to_string() } else { "lf".to_string() },
+        final_newline: bytes.ends_with(b"\n"),
+        bytes: bytes.len(),
+        mtime_ms: mtime_ms(path),
+    })
+}
+
+fn disk_state_at(path: &Path) -> DiskState {
+    match fs::read(path) {
+        Ok(bytes) => DiskState { exists: true, revision: revision_of(&bytes), bytes: bytes.len(), mtime_ms: mtime_ms(path) },
+        Err(_) => DiskState { exists: false, revision: String::new(), bytes: 0, mtime_ms: 0 },
+    }
+}
+
+/// The version of one file, for a check that must not read the whole note.
+#[tauri::command]
+fn file_state(path: String, state: tauri::State<'_, AppState>) -> Result<DiskState, String> {
+    Ok(disk_state_at(&vault_path(&state, &path)?))
+}
+
+fn tmp_name(target: &Path, counter: u64) -> String {
+    let base = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // Nothing after the last dot, so a temp file never looks like a note or a canvas.
+    format!(".zephyr-tmp-{base}-{counter}")
+}
+
+/// Put `tmp` in place of `target` without deleting the original first.
+fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
+    }
+    #[cfg(windows)]
+    {
+        // Windows refuses to rename over an existing file, so the original is moved
+        // aside rather than deleted; if the swap fails it goes back, and the bytes
+        // the user had are never simply gone.
+        let backup = target
+            .parent()
+            .map(|p| p.join(format!(".zephyr-old-{}", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())))
+            .ok_or_else(|| "No parent directory".to_string())?;
+        fs::rename(target, &backup).map_err(|e| format!("could not move {} aside: {e}", target.display()))?;
+        if let Err(e) = fs::rename(tmp, target) {
+            fs::rename(&backup, target).ok();
+            fs::remove_file(tmp).ok();
+            return Err(format!("could not replace {}: {e}", target.display()));
+        }
+        fs::remove_file(&backup).ok();
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
+    }
+}
+
+/// The bytes land in a temporary file that is flushed and synced, the target is
+/// checked again while the write gate is held, then the temp replaces it.
+fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    if let Ok(mode) = target.metadata().map(|m| m.permissions()) {
+        file.set_permissions(mode).map_err(|e| e.to_string())?;
+    }
+    file.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    file.flush().map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    drop(file);
+    if let Some(want) = expected {
+        let again = fs::read(target).ok().map(|b| revision_of(&b));
+        if again.as_deref() != Some(want) {
+            return Err(CONFLICT.to_string());
+        }
+    }
+    replace_file(target, tmp)
+}
+
+fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str) -> WriteOutcome {
+    let preview: String = String::from_utf8_lossy(disk).chars().take(MAX_CONFLICT_PREVIEW).collect();
+    WriteOutcome {
+        status: CONFLICT.to_string(),
+        revision: mine.to_string(),
+        disk_revision: Some(disk_rev.to_string()),
+        disk_content: Some(preview),
+        message: Some("The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.".to_string()),
+        bytes: disk.len(),
+        mtime_ms: 0,
+    }
+}
+
+/// Where a draft that could not be written is kept: one entry per document,
+/// replaced by the next failed save and removed once a save lands.
+fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
+    // The vault is canonicalized and the page hands back the path as picked, so a
+    // prefix match can fail: the basename is good enough for a one-entry-per-file log.
+    let flat = target
+        .strip_prefix(vault)
+        .ok()
+        .map(|rel| rel.to_string_lossy().to_string())
+        .or_else(|| target.file_name().map(|n| n.to_string_lossy().to_string()))?;
+    Some(vault.join(JOURNAL_DIR).join(format!("{}.zjournal", flat.replace(['/', '\\'], "-"))))
+}
+
+fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
+    let Some(file) = journal_path(vault, target) else { return Ok(()); };
+    if content.len() > JOURNAL_MAX_BYTES {
+        return Err(format!("the draft is {} bytes (max {JOURNAL_MAX_BYTES}), too big to journal", content.len()));
+    }
+    fs::create_dir_all(vault.join(JOURNAL_DIR)).map_err(|e| e.to_string())?;
+    let entry = JournalEntry { path: target.to_string_lossy().to_string(), message: message.to_string(), saved_ms: now_ms(), content: content.to_string() };
+    let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+    fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<JournalEntry>, String> {
+    let Some(file) = journal_path(vault, target) else { return Ok(None); };
+    if !file.exists() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?))
+}
+
+fn journal_clear(vault: &Path, target: &Path) {
+    if let Some(file) = journal_path(vault, target) {
+        fs::remove_file(file).ok();
+    }
+}
+
+/// Every journaled draft in the vault, by path.
+fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
+    let dir = vault.join(JOURNAL_DIR);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(entry.path()) {
+            if let Ok(item) = serde_json::from_str::<JournalEntry>(&text) {
+                out.push(item);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
+}
+
+#[tauri::command]
+fn journal_list(state: tauri::State<'_, AppState>) -> Result<Vec<JournalEntry>, String> {
+    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    Ok(journal_entries(&vault))
+}
+
+#[tauri::command]
+fn journal_read(path: String, state: tauri::State<'_, AppState>) -> Result<Option<JournalEntry>, String> {
+    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    journal_read_at(&vault, &vault_path(&state, &path)?)
+}
+
+/// Drops the journaled draft for one file: the user chose to throw it away.
+#[tauri::command]
+fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    journal_clear(&vault, &vault_path(&state, &path)?);
+    Ok(())
+}
+
+/// Save `content` over `path`. The caller must already hold `state.gate`; the
+/// version check, the temp write and the replace happen under that one lock.
+fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
+    let bytes = content.as_bytes();
+    let mine = revision_of(bytes);
+    let disk = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WriteOutcome {
+                status: "missing".to_string(),
+                revision: mine,
+                disk_revision: None,
+                disk_content: None,
+                message: Some(format!("There is no file at {} anymore. Zephyr did not create one.", path.display())),
+                bytes: bytes.len(),
+                mtime_ms: 0,
+            });
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let disk_rev = revision_of(&disk);
+    if expected.is_some() && expected != Some(disk_rev.as_str()) {
+        journal_write(vault, path, content, "the file on disk changed before this save could land").ok();
+        return Ok(conflict_outcome(&disk, &disk_rev, &mine));
+    }
+    if disk == bytes {
+        journal_clear(vault, path);
+        return Ok(WriteOutcome { status: "saved".to_string(), revision: disk_rev.clone(), disk_revision: Some(disk_rev), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) });
+    }
+    let parent = path.parent().ok_or_else(|| "No parent directory".to_string())?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let tmp = parent.join(tmp_name(path, state.tmp.fetch_add(1, Ordering::Relaxed)));
+    if let Err(e) = write_via_temp(path, &tmp, bytes, expected) {
+        fs::remove_file(&tmp).ok();
+        journal_write(vault, path, content, &e).ok();
+        if e.starts_with(CONFLICT) {
+            return Ok(conflict_outcome(&disk, &disk_rev, &mine));
+        }
+        return Err(e);
+    }
+    journal_clear(vault, path);
+    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    Ok(WriteOutcome { status: "saved".to_string(), revision: mine.clone(), disk_revision: Some(mine), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) })
+}
+
+fn save_at(state: &AppState, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
+    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    save_locked(&vault, state, path, content, expected)
 }
 
 fn is_ignored(dir: &Path) -> bool {
@@ -606,45 +985,6 @@ fn valid_date(raw: &str) -> Option<String> {
     shape.then(|| raw.to_string())
 }
 
-/// True when the line carries a task checkbox, in any of the bullet shapes.
-fn has_checkbox(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    (trimmed.starts_with("- [") || trimmed.starts_with("* [") || trimmed.starts_with("+ ["))
-        && (trimmed.contains("[ ]") || trimmed.contains("[x]") || trimmed.contains("[X]"))
-}
-
-/// The line without its `📅` annotation (and the token after it).
-fn strip_due(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let Some(at) = chars.iter().position(|c| *c == '📅') else {
-        return line.trim_end().to_string();
-    };
-    let mut i = at + 1;
-    while i < chars.len() && chars[i].is_whitespace() {
-        i += 1;
-    }
-    while i < chars.len() && !chars[i].is_whitespace() {
-        i += 1;
-    }
-    let mut out = String::new();
-    out.extend(chars[..at].iter());
-    out.extend(chars[i..].iter());
-    out.trim_end().to_string()
-}
-
-/// Move a task's due date: rewrite the annotation, append one, or drop it.
-/// False when the line is not a task.
-fn set_task_due_line(line: &mut String, due: Option<&str>) -> bool {
-    if !has_checkbox(line) {
-        return false;
-    }
-    let base = strip_due(line);
-    *line = match due {
-        Some(date) => format!("{base} 📅 {date}"),
-        None => base,
-    };
-    true
-}
 
 fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
     let content = fs::read_to_string(path).ok()?;
@@ -959,42 +1299,121 @@ fn list_dir(dir: String, state: tauri::State<'_, AppState>) -> Result<Vec<FileEn
     Ok(entries)
 }
 
+/// Read a note, plus the version it was read at and the newline shape it uses.
 #[tauri::command]
-fn read_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+fn read_file(path: String, state: tauri::State<'_, AppState>) -> Result<FileContent, String> {
     let path = vault_path(&state, &path)?;
-    fs::read_to_string(&path).map_err(|e| e.to_string())
+    read_content_at(&path)
 }
 
+/// Save with the version the page read. A mismatch is a typed conflict, not an
+/// error, so the page can compare, save a copy, reload or overwrite deliberately.
 #[tauri::command]
-fn write_file(path: String, content: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+fn write_file(
+    path: String,
+    content: String,
+    expected_revision: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    fs::write(&path, content).map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
-    Ok(())
+    save_at(&state, &path, &content, expected_revision.as_deref())
 }
 
+/// A brand-new file, written only if the destination is free: exclusive creation,
+/// like the CLI's `add`, so a collision cannot overwrite another file.
 #[tauri::command]
-fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+fn create_file(
+    path: String,
+    content: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
-    fs::remove_file(&path).map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
-    Ok(())
-}
-
-#[tauri::command]
-fn create_file(path: String, content: Option<String>, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let path = vault_path(&state, &path)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
     if path.exists() {
         return Err("File already exists".to_string());
     }
-    fs::write(&path, content.unwrap_or_default()).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    create_at(&state, &path, &content.unwrap_or_default())
+}
+
+/// Exclusive creation: `create_new` means the file is never overwritten, and the
+/// bytes are flushed and synced before the outcome is reported.
+fn create_at(state: &AppState, path: &Path, text: &str) -> Result<WriteOutcome, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("{} already exists or could not be created: {e}", path.display()))?;
+    file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    file.sync_all().map_err(|e| e.to_string())?;
     *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    Ok(WriteOutcome {
+        status: "created".to_string(),
+        revision: revision_of(text.as_bytes()),
+        disk_revision: None,
+        disk_content: None,
+        message: None,
+        bytes: text.len(),
+        mtime_ms: mtime_ms(path),
+    })
+}
+
+/// The vault's trash folder: a deleted file is moved there rather than removed,
+/// and the index skips it, so one careless click is not a data loss.
+fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .ok_or_else(|| "No file name".to_string())?;
+    let dir = vault.join(".trash");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut target = dir.join(&name);
+    let mut n = 2;
+    while target.exists() {
+        if n > 100 {
+            return Err(format!("too many files already named {name} in .trash"));
+        }
+        target = dir.join(format!("{name}~{n}"));
+        n += 1;
+    }
+    fs::rename(path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(target)
+}
+
+#[tauri::command]
+fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let path = vault_path(&state, &path)?;
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "No vault is open".to_string())?;
+    // Under the write gate: a delete must not race with a save that would
+    // recreate the file the user just threw away.
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let trash = move_to_trash(&vault, &path)?;
+    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    Ok(trash.to_string_lossy().to_string())
+}
+
+/// Closes the window once the page has resolved unsaved work. The page calls this;
+/// a close the user asks for a second time is honored by the window event in `run`.
+#[tauri::command]
+fn close_window(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.close_asked.store(true, Ordering::Relaxed);
+    // The page has resolved its unsaved work, so closing is safe. Tauri hands out
+    // the windows as a map; whichever one this is, it closes.
+    let windows = app.webview_windows();
+    match windows.get("main").cloned().or_else(|| windows.values().next().cloned()) {
+        Some(window) => window.close().map_err(|e| e.to_string())?,
+        None => app.exit(0),
+    }
     Ok(())
 }
 
@@ -1141,33 +1560,204 @@ fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result
     Ok(target.to_string_lossy().to_string())
 }
 
-#[tauri::command]
-fn toggle_task(path: String, line: usize, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let path = vault_path(&state, &path)?;
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let Some(target) = lines.get_mut(line.saturating_sub(1)) else {
-        return Err("Line not found".to_string());
+/// The checkbox of a task line as a byte range, plus whether it is ticked. Only a
+/// marker at the start of the line counts, so a literal `[ ]` inside the task's own
+/// text is never touched.
+fn task_marker(line: &str) -> Option<(usize, usize, bool)> {
+    let indent = line.len() - line.trim_start().len();
+    let body = &line[indent..];
+    let marker_start = match body.chars().next() {
+        Some('-' | '*' | '+') => {
+            let after = &body[1..];
+            if !after.trim_start().starts_with('[') {
+                return None;
+            }
+            indent + 1 + (after.len() - after.trim_start().len())
+        }
+        Some(_) if body.starts_with('[') => indent,
+        _ => return None,
     };
-    if !toggle_task_line(target) {
-        return Err("Not a task line".to_string());
-    }
-    fs::write(&path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
-    Ok(())
-}
-
-/// Flip a checkbox line. Returns false when the line has no task checkbox.
-fn toggle_task_line(line: &mut String) -> bool {
-    if line.contains("[ ]") {
-        *line = line.replace("[ ]", "[x]");
-        true
-    } else if line.contains("[x]") || line.contains("[X]") {
-        *line = line.replace("[x]", "[ ]").replace("[X]", "[ ]");
+    let rest = &line[marker_start..];
+    let done = if rest.starts_with("[ ]") {
+        false
+    } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
         true
     } else {
-        false
+        return None;
+    };
+    Some((marker_start, marker_start + "[ ]".len(), done))
+}
+
+/// Tick or untick a task, leaving the rest of the line byte-for-byte intact.
+fn set_task_state(line: &str, done: bool) -> Option<String> {
+    let (start, end, current) = task_marker(line)?;
+    if current == done {
+        return Some(line.to_string());
     }
+    Some(format!("{}{}{}", &line[..start], if done { "[x]" } else { "[ ]" }, &line[end..]))
+}
+
+/// The task's text exactly as the index reports it (a `📅` token included), so the
+/// page can hand back what it believed the line said.
+fn task_text(line: &str) -> Option<String> {
+    let (_start, end, _done) = task_marker(line)?;
+    Some(line[end..].trim().to_string())
+}
+
+/// The `📅` token: replaced where it sits, appended when there is none, or dropped.
+/// Everything else on the line stays exactly as it was, including trailing spaces.
+fn set_due_token(line: &str, due: Option<&str>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let Some(at) = chars.iter().position(|c| *c == '📅') else {
+        return match due {
+            // The date goes after the text, so the text's trailing spaces move.
+            Some(date) => format!("{} 📅 {date}", line.trim_end()),
+            None => line.to_string(),
+        };
+    };
+    let mut i = at + 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let mut j = i;
+    while j < chars.len() && !chars[j].is_whitespace() {
+        j += 1;
+    }
+    match due {
+        Some(date) => {
+            let mut out: String = chars[..i].iter().collect();
+            out.push_str(date);
+            out.extend(chars[j..].iter());
+            out
+        }
+        None => {
+            // The marker and its token go, along with the space that separated them
+            // from the text. The text's own trailing whitespace stays put.
+            let head: String = chars[..at].iter().collect();
+            let mut out = head.trim_end().to_string();
+            out.extend(chars[j..].iter());
+            out
+        }
+    }
+}
+
+/// One 1-based line without its terminator, or None past the end of the file.
+fn line_body(content: &str, line: usize) -> Option<String> {
+    content
+        .split_inclusive('\n')
+        .enumerate()
+        .find(|(i, _)| i + 1 == line)
+        .map(|(_, raw)| raw.trim_end_matches('\n').trim_end_matches('\r').to_string())
+}
+
+/// Replace one 1-based line, keeping every other byte: line endings, CRLF,
+/// indentation and a missing final newline all survive.
+fn splice_line(content: &str, line: usize, new_body: &str) -> Option<String> {
+    let mut start = 0usize;
+    for (i, raw) in content.split_inclusive('\n').enumerate() {
+        if i + 1 == line {
+            // The replacement goes where the line's body was; the terminator and
+            // everything after it come straight from the original bytes.
+            let end = start + raw.trim_end_matches('\n').trim_end_matches('\r').len();
+            return Some(format!("{}{}{}", &content[..start], new_body, &content[end..]));
+        }
+        start += raw.len();
+    }
+    None
+}
+
+/// The one task operation: the marker, the due date, or both, against a version the
+/// caller read and a task text the caller saw. A line number alone is never trusted.
+fn apply_task_edit_at(
+    state: &AppState,
+    vault: &Path,
+    path: &Path,
+    line: usize,
+    expected_text: Option<&str>,
+    expected_revision: Option<&str>,
+    done: Option<bool>,
+    due: Option<&str>,
+) -> Result<TaskEditOutcome, String> {
+    let answer = |status: &str, revision: String, line_text: Option<String>, message: String| TaskEditOutcome {
+        status: status.to_string(),
+        revision,
+        line,
+        line_text,
+        message: Some(message),
+    };
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(answer("missing", String::new(), None, format!("there is no file at {}", path.display())));
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let disk_rev = revision_of(content.as_bytes());
+    if expected_revision.is_some() && expected_revision != Some(disk_rev.as_str()) {
+        return Ok(answer("conflict", disk_rev, line_body(&content, line), "the file changed since Zephyr read it; nothing was written".to_string()));
+    }
+    let Some(old) = line_body(&content, line) else {
+        return Ok(answer("stale", disk_rev, None, format!("line {line} is past the end of the file")));
+    };
+    if task_marker(&old).is_none() {
+        return Ok(answer("stale", disk_rev, Some(old.clone()), format!("line {line} is not a task: {}", old.trim())));
+    }
+    if let Some(want) = expected_text {
+        if task_text(&old).as_deref() != Some(want) {
+            return Ok(answer("stale", disk_rev, Some(old.clone()), format!("line {line} now reads {:?}", old.trim())));
+        }
+    }
+    let mut updated = old.clone();
+    if let Some(want_done) = done {
+        updated = set_task_state(&updated, want_done).ok_or_else(|| "Not a task line".to_string())?;
+    }
+    if let Some(token) = due {
+        updated = set_due_token(&updated, if token.is_empty() { None } else { Some(token) });
+    }
+    if updated == old {
+        return Ok(TaskEditOutcome { status: "unchanged".to_string(), revision: disk_rev, line, line_text: Some(old), message: None });
+    }
+    let next = splice_line(&content, line, &updated).ok_or_else(|| "Line not found".to_string())?;
+    let wrote = save_locked(vault, state, path, &next, Some(disk_rev.as_str()))?;
+    Ok(TaskEditOutcome {
+        status: wrote.status,
+        revision: wrote.revision,
+        line,
+        line_text: Some(updated),
+        message: wrote.message,
+    })
+}
+
+/// `due`: a date sets the token, an empty string removes it, nothing leaves it alone.
+#[tauri::command]
+fn apply_task_edit(
+    path: String,
+    line: usize,
+    expected_text: Option<String>,
+    expected_revision: Option<String>,
+    done: Option<bool>,
+    due: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<TaskEditOutcome, String> {
+    let raw = due.as_deref().map(|d| d.trim()).filter(|d| !d.is_empty());
+    let clear_due = due.is_some() && raw.is_none();
+    let set_due = raw
+        .map(|r| valid_date(r.trim_start_matches('📅').trim()).ok_or_else(|| format!("Not a date: {r}")))
+        .transpose()?;
+    let token: Option<String> = match (set_due, clear_due) {
+        (Some(date), _) => Some(date),
+        (None, true) => Some(String::new()),
+        (None, false) => None,
+    };
+    let path = vault_path(&state, &path)?;
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "No vault is open".to_string())?;
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    apply_task_edit_at(&state, &vault, &path, line, expected_text.as_deref(), expected_revision.as_deref(), done, token.as_deref())
 }
 
 fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
@@ -1188,9 +1778,10 @@ fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Validate and clamp a canvas document. Anything unusable is an error rather
-/// than a silent fix, so a hand-edited file tells the user what is wrong.
-fn normalize_canvas(doc: CanvasDoc) -> Result<CanvasDoc, String> {
+/// What a canvas can and cannot round-trip. Structural damage is an error; anything
+/// merely unsupported is reported and opens read-only, so no edit can quietly drop
+/// a type, a field, a length or an edge shape Zephyr does not understand.
+fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
     if doc.nodes.len() > MAX_CANVAS_NODES {
         return Err(format!("Canvas has {} nodes (max {MAX_CANVAS_NODES})", doc.nodes.len()));
     }
@@ -1199,102 +1790,173 @@ fn normalize_canvas(doc: CanvasDoc) -> Result<CanvasDoc, String> {
     }
 
     let mut ids = std::collections::HashSet::new();
-    let mut nodes = Vec::with_capacity(doc.nodes.len());
-    for mut n in doc.nodes {
-        let id = n.id.trim().to_string();
+    let mut problems = Vec::new();
+    let mut read_only = false;
+    for n in &doc.nodes {
+        let id = n.id.trim();
         if id.is_empty() {
             return Err("Canvas node without an id".to_string());
         }
-        if !ids.insert(id.clone()) {
+        if !ids.insert(id.to_string()) {
             return Err(format!("Duplicate canvas node id \"{id}\""));
         }
-        if !n.x.is_finite() {
-            n.x = 0.0;
-        }
-        if !n.y.is_finite() {
-            n.y = 0.0;
-        }
-        n.x = n.x.clamp(-8000.0, 8000.0);
-        n.y = n.y.clamp(-8000.0, 8000.0);
-        n.width = if n.width.is_finite() { n.width.clamp(60.0, 1200.0) } else { 220.0 };
-        n.height = if n.height.is_finite() { n.height.clamp(30.0, 900.0) } else { 60.0 };
-        if n.text.chars().count() > MAX_CANVAS_TEXT {
-            n.text = n.text.chars().take(MAX_CANVAS_TEXT).collect();
-        }
-        if n.kind != "shape" && n.kind != "link" {
-            n.kind = "text".to_string();
+        if !CANVAS_NODE_TYPES.contains(&n.kind.as_str()) {
+            read_only = true;
+            problems.push(format!("node \"{id}\" is type \"{}\", which Zephyr does not draw", n.kind));
         }
         if let Some(shape) = &n.shape {
             if !CANVAS_SHAPES.contains(&shape.as_str()) {
-                n.shape = Some("rounded".to_string());
+                read_only = true;
+                problems.push(format!("node \"{id}\" is shape \"{shape}\", which Zephyr does not draw"));
             }
         }
-        if n.kind == "shape" && n.shape.is_none() {
-            n.shape = Some("rounded".to_string());
+        if n.kind == "group" {
+            // A group is a frame around other nodes: it carries no geometry.
+            continue;
+        }
+        if !n.x.is_finite() || !n.y.is_finite() {
+            read_only = true;
+            problems.push(format!("node \"{id}\" has coordinates Zephyr cannot place"));
+        }
+        if !n.width.is_finite() || !n.height.is_finite() || n.width <= 0.0 || n.height <= 0.0 {
+            read_only = true;
+            problems.push(format!("node \"{id}\" has no usable size"));
+        }
+        if let Some(text) = &n.text {
+            if text.chars().count() > MAX_CANVAS_TEXT {
+                read_only = true;
+                problems.push(format!("node \"{id}\" holds {} characters (max {MAX_CANVAS_TEXT})", text.chars().count()));
+            }
+        }
+        if let Some(label) = &n.label {
+            if label.chars().count() > MAX_CANVAS_LABEL {
+                read_only = true;
+                problems.push(format!("node \"{id}\" has a label of {} characters (max {MAX_CANVAS_LABEL})", label.chars().count()));
+            }
         }
         if n.kind == "link" && n.link.as_ref().map(|l| l.trim().is_empty()).unwrap_or(true) {
             return Err(format!("Link node \"{id}\" has no target"));
         }
-        nodes.push(n);
+        if n.kind == "file"
+            && n.file.as_ref().map(|f| f.trim().is_empty()).unwrap_or(true)
+            && n.url.as_ref().map(|u| u.trim().is_empty()).unwrap_or(true)
+        {
+            return Err(format!("File node \"{id}\" has no file or url"));
+        }
     }
 
-    let mut edge_ids = std::collections::HashSet::new();
-    let mut edges = Vec::with_capacity(doc.edges.len());
-    for (i, mut e) in doc.edges.into_iter().enumerate() {
-        if !ids.contains(e.from_id.as_str()) || !ids.contains(e.to_id.as_str()) {
+    for (i, e) in doc.edges.iter().enumerate() {
+        let (from, to) = edge_endpoints(e);
+        if from.trim().is_empty() || to.trim().is_empty() {
+            return Err(format!("Edge \"{}\" has no endpoints", e.id.trim()));
+        }
+        if !ids.contains(from.as_str()) || !ids.contains(to.as_str()) {
             return Err(format!("Edge \"{}\" points at a node that is not on the canvas", e.id.trim()));
         }
-        let id = if e.id.trim().is_empty() {
-            format!("e{i}")
-        } else {
-            e.id.trim().to_string()
-        };
-        if !edge_ids.insert(id.clone()) {
-            return Err(format!("Duplicate canvas edge id \"{id}\""));
-        }
-        e.id = id;
         if let Some(label) = &e.label {
             if label.chars().count() > MAX_CANVAS_LABEL {
-                e.label = Some(label.chars().take(MAX_CANVAS_LABEL).collect());
+                read_only = true;
+                problems.push(format!("edge \"{}\" has a label of {} characters (max {MAX_CANVAS_LABEL})", e.id.trim(), label.chars().count()));
             }
         }
-        edges.push(e);
+        if e.id.trim().is_empty() {
+            // An edge needs an id to be selectable. Naming one adds a key, drops none.
+            problems.push(format!("edge {i} has no id, so Zephyr names it \"e{i}\""));
+        }
     }
+    Ok((problems, read_only))
+}
 
-    Ok(CanvasDoc { nodes, edges })
+/// Open a canvas: the document exactly as the file holds it, the version it was
+/// read at, and every problem Zephyr found. Geometry is never clamped here; the
+/// view may clamp what it draws, the file keeps what it says.
+fn read_canvas_at(path: String) -> Result<CanvasRead, String> {
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_CANVAS_BYTES {
+        return Err(format!("Canvas file is too large ({} bytes, max {MAX_CANVAS_BYTES})", bytes.len()));
+    }
+    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+        format!("{} is not UTF-8 text", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone()))
+    })?;
+    let mut doc: CanvasDoc = serde_json::from_str(&text).map_err(|e| {
+        format!("{} is not a canvas file: {e}", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone()))
+    })?;
+    // A node with no `type` is a text node by the shape every tool writes; saying
+    // so is honest, and the type Zephyr writes back is the one it read.
+    let mut missing_type = Vec::new();
+    for n in doc.nodes.iter_mut() {
+        if n.kind.trim().is_empty() {
+            let id = n.id.trim().to_string();
+            missing_type.push(format!("node \"{id}\" has no type, so Zephyr reads it as text"));
+            n.kind = "text".to_string();
+        }
+    }
+    let (problems, read_only) = inspect_canvas(&doc)?;
+    // Edges without an id still need one to be selectable; the problems say it happened.
+    for (i, e) in doc.edges.iter_mut().enumerate() {
+        if e.id.trim().is_empty() {
+            e.id = format!("e{i}");
+        } else {
+            e.id = e.id.trim().to_string();
+        }
+    }
+    Ok(CanvasRead {
+        doc,
+        revision: revision_of(&bytes),
+        read_only,
+        problems: missing_type.into_iter().chain(problems).collect(),
+        bytes: bytes.len(),
+    })
 }
 
 #[tauri::command]
-fn read_canvas(path: String, state: tauri::State<'_, AppState>) -> Result<CanvasDoc, String> {
+fn read_canvas(path: String, state: tauri::State<'_, AppState>) -> Result<CanvasRead, String> {
     vault_path(&state, &path)?;
     read_canvas_at(path)
 }
 
-fn read_canvas_at(path: String) -> Result<CanvasDoc, String> {
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    if content.len() > MAX_CANVAS_BYTES {
-        return Err(format!("Canvas file is too large ({} bytes, max {MAX_CANVAS_BYTES})", content.len()));
+/// Serialize a candidate document, refusing anything Zephyr could not reopen.
+fn serialize_canvas(doc: &CanvasDoc) -> Result<String, String> {
+    let (problems, read_only) = inspect_canvas(doc)?;
+    if read_only {
+        return Err(problems
+            .first()
+            .map(|p| format!("Zephyr cannot write this board safely: {p}"))
+            .unwrap_or_else(|| "unsupported canvas".to_string()));
     }
-    let doc: CanvasDoc = serde_json::from_str(&content)
-        .map_err(|e| format!("{} is not a canvas file: {e}", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path)))?;
-    normalize_canvas(doc)
+    serde_json::to_string_pretty(doc).map_err(|e| e.to_string())
+}
+
+/// Write a canvas only while the disk still holds `expected`, and only after the
+/// candidate has been checked. An oversized candidate is rejected before the
+/// original is touched; nothing is ever truncated to fit.
+fn save_canvas_doc(vault: &Path, state: &AppState, path: &Path, doc: CanvasDoc, expected: Option<&str>) -> Result<WriteOutcome, String> {
+    let json = serialize_canvas(&doc)?;
+    if json.len() > MAX_CANVAS_BYTES {
+        return Err(format!("this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it", json.len()));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    save_locked(vault, state, path, &json, expected)
 }
 
 #[tauri::command]
-fn write_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    vault_path(&state, &path)?;
-    write_canvas_doc(&path, doc, &state.dirty)
-}
-
-fn write_canvas_doc(path: &str, doc: CanvasDoc, dirty: &Mutex<bool>) -> Result<(), String> {
-    let doc = normalize_canvas(doc)?;
-    if let Some(parent) = Path::new(&path).parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
-    *dirty.lock().map_err(|e| e.to_string())? = true;
-    Ok(())
+fn save_canvas(
+    path: String,
+    doc: CanvasDoc,
+    expected_revision: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<WriteOutcome, String> {
+    let path = vault_path(&state, &path)?;
+    let vault = state
+        .vault
+        .lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| "No vault is open".to_string())?;
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    save_canvas_doc(&vault, &state, &path, doc, expected_revision.as_deref())
 }
 
 #[tauri::command]
@@ -1487,35 +2149,6 @@ fn get_folder_metadata(
     }))
 }
 
-/// Move a task's due date from the Kanban (or anywhere): rewrite the `📅` token,
-/// add one, or clear it.
-#[tauri::command]
-fn set_task_due(
-    path: String,
-    line: usize,
-    due: Option<String>,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
-    let due = match due.as_ref().map(|d| d.trim()).filter(|d| !d.is_empty()) {
-        Some(raw) => Some(
-            valid_date(raw.trim_start_matches('📅').trim())
-                .ok_or_else(|| format!("Not a date: {raw}"))?,
-        ),
-        None => None,
-    };
-    let path = vault_path(&state, &path)?;
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let mut lines: Vec<String> = content.lines().map(|l| l.to_string()).collect();
-    let Some(target) = lines.get_mut(line.saturating_sub(1)) else {
-        return Err("Line not found".to_string());
-    };
-    if !set_task_due_line(target, due.as_deref()) {
-        return Err("Not a task line".to_string());
-    }
-    fs::write(&path, format!("{}\n", lines.join("\n"))).map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
-    Ok(())
-}
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -1970,22 +2603,41 @@ pub fn run() {
                 eprintln!("zephyr-startup-probe: page loaded");
             }
         })
+        // A close request goes to the page first: Zephyr flushes unsaved work and
+        // answers with close_window. A second request is honored, so a save that
+        // cannot land never traps anyone in the window.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let already_asked = window.state::<AppState>().close_asked.swap(true, Ordering::Acquire);
+                if already_asked {
+                    return;
+                }
+                api.prevent_close();
+                let _ = window.app_handle().emit("close-requested", ());
+                // The page answers with close_window once it has flushed; if it never
+                // does, the user's next request closes the window anyway.
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             open_vault,
             open_external,
+            close_window,
             list_dir,
             read_file,
+            file_state,
             write_file,
             delete_file,
             create_file,
+            journal_list,
+            journal_read,
+            journal_discard,
             search_files,
             vault_index,
             get_backlinks,
-            toggle_task,
-            set_task_due,
+            apply_task_edit,
             rename_note,
             read_canvas,
-            write_canvas,
+            save_canvas,
             list_canvas,
             get_folder_metadata,
             save_attachment,
@@ -2055,18 +2707,268 @@ mod tests {
     }
 
     #[test]
-    fn toggle_flips_both_directions_and_rejects_plain_lines() {
-        let mut open = "- [ ] ship".to_string();
-        assert!(toggle_task_line(&mut open));
-        assert_eq!(open, "- [x] ship");
-        assert!(toggle_task_line(&mut open));
-        assert_eq!(open, "- [ ] ship");
-        let mut upper = "- [X] done".to_string();
-        assert!(toggle_task_line(&mut upper));
-        assert_eq!(upper, "- [ ] done");
-        let mut plain = "just prose".to_string();
-        assert!(!toggle_task_line(&mut plain));
-        assert_eq!(plain, "just prose");
+    fn task_marker_only_reads_the_leading_checkbox() {
+        assert_eq!(task_marker("- [ ] ship"), Some((2, 5, false)));
+        assert_eq!(task_marker("  * [x] nested"), Some((4, 7, true)));
+        assert_eq!(task_marker("+ [X] plus"), Some((2, 5, true)));
+        assert_eq!(task_marker("[ ] bare"), Some((0, 3, false)));
+        // A checkbox inside the task's own text is not the marker.
+        assert_eq!(task_marker("- [ ] write the literal [ ] marker"), Some((2, 5, false)));
+        assert_eq!(task_marker("just prose"), None);
+        assert_eq!(task_marker("- ship it"), None);
+        assert_eq!(task_marker("- [ ]"), Some((2, 5, false)));
+        assert_eq!(task_marker(""), None);
+    }
+
+    #[test]
+    fn ticking_a_task_leaves_the_rest_of_the_line_alone() {
+        assert_eq!(set_task_state("- [ ] ship", true).as_deref(), Some("- [x] ship"));
+        assert_eq!(set_task_state("- [X] ship", false).as_deref(), Some("- [ ] ship"));
+        // Already in the requested state: the line comes back unchanged.
+        assert_eq!(set_task_state("- [x] ship", true).as_deref(), Some("- [x] ship"));
+        assert_eq!(set_task_state("- [ ] write the literal [ ] marker", true).as_deref(), Some("- [x] write the literal [ ] marker"));
+        assert_eq!(set_task_state("   - [ ] indented  ", true).as_deref(), Some("   - [x] indented  "));
+        assert_eq!(set_task_state("just prose", true), None);
+        assert_eq!(task_text("- [x] 📅 2026-01-02 Shipped").as_deref(), Some("📅 2026-01-02 Shipped"));
+        assert_eq!(task_text("- [ ] write [ ] literally"), Some("write [ ] literally".to_string()));
+    }
+
+    #[test]
+    fn due_token_moves_replaces_or_clears_without_touching_the_text() {
+        assert_eq!(set_due_token("- [ ] Ship", Some("2026-12-11")), "- [ ] Ship 📅 2026-12-11");
+        assert_eq!(set_due_token("- [ ] Ship 📅 2026-12-11", Some("2027-01-05")), "- [ ] Ship 📅 2027-01-05");
+        assert_eq!(set_due_token("- [ ] Ship 📅 2026-12-11", None), "- [ ] Ship");
+        assert_eq!(set_due_token("- [ ] Ship 📅 2026-12-11 later", None), "- [ ] Ship later");
+        assert_eq!(set_due_token("- [ ] Ship  📅  2026-12-11", Some("2027-01-05")), "- [ ] Ship  📅  2027-01-05");
+        assert_eq!(set_due_token("- [ ] Ship", None), "- [ ] Ship");
+        assert_eq!(valid_date("2026-12-1"), None);
+        assert_eq!(valid_date("2026-12-11"), Some("2026-12-11".to_string()));
+    }
+
+    #[test]
+    fn splice_line_keeps_crlf_indentation_and_the_missing_final_newline() {
+        let crlf = "- [ ] a\r\n- [ ] b\r\n- [ ] c";
+        assert_eq!(line_body(crlf, 2).as_deref(), Some("- [ ] b"));
+        assert_eq!(splice_line(crlf, 2, "- [x] b").as_deref(), Some("- [ ] a\r\n- [x] b\r\n- [ ] c"));
+        assert_eq!(splice_line("- [ ] a\n", 1, "- [x] a").as_deref(), Some("- [x] a\n"));
+        assert_eq!(splice_line("- [ ] a", 1, "- [x] a").as_deref(), Some("- [x] a"));
+        assert_eq!(splice_line("- [ ] a", 2, "- [x] a"), None);
+    }
+
+    #[test]
+    fn tasks_scrape_due_dates_from_the_index() {
+        let root = temp_vault("due");
+        write(&root.join("Board.md"), "- [ ] Ship Zephyr\n- [x] 📅 2026-01-02 Shipped\n");
+        let index = build_index(&root);
+        let ship = index.tasks.iter().find(|t| t.text == "Ship Zephyr").expect("task");
+        assert_eq!(ship.due, None);
+        let shipped = index.tasks.iter().find(|t| t.text.contains("Shipped")).expect("task");
+        assert_eq!(shipped.due.as_deref(), Some("2026-01-02"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// A state with a vault already chosen, which is what every file command needs.
+    fn vault_state(root: &Path) -> AppState {
+        let state = AppState::default();
+        *state.vault.lock().unwrap() = Some(root.canonicalize().unwrap());
+        state
+    }
+
+    #[test]
+    fn a_task_edit_checks_the_version_and_the_text_it_believes_it_sees() {
+        let root = temp_vault("task-edit");
+        // CRLF, an indented subtask, a trailing space and no final newline:
+        // none of that may move when a checkbox or a date changes.
+        let note = root.join("Board.md");
+        write(&note, "- [ ] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        let rev = revision_of(fs::read(&note).unwrap().as_slice());
+
+        // The text the index reports for this line, due token included.
+        let flip = apply_task_edit_at(&state, &vault, &note, 1, Some("Ship 📅 2026-01-02"), Some(&rev), Some(true), None).unwrap();
+        assert_eq!(flip.status, "saved");
+        assert_eq!(flip.line_text.as_deref(), Some("- [x] Ship 📅 2026-01-02  "));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+
+        // The date moves, and the marker stays as it is.
+        let disk = disk_state_at(&note);
+        let moved = apply_task_edit_at(&state, &vault, &note, 1, None, Some(disk.revision.as_str()), None, Some("2027-03-04")).unwrap();
+        assert_eq!(moved.status, "saved");
+        assert_eq!(moved.line_text.as_deref(), Some("- [x] Ship 📅 2027-03-04  "));
+        let cleared = apply_task_edit_at(&state, &vault, &note, 1, None, None, None, Some("")).unwrap();
+        assert_eq!(cleared.status, "saved");
+        assert_eq!(cleared.line_text.as_deref(), Some("- [x] Ship  "));
+
+        // A line that is not a task, and a line past the end.
+        assert_eq!(apply_task_edit_at(&state, &vault, &note, 4, None, None, Some(true), None).unwrap().status, "stale");
+        assert_eq!(apply_task_edit_at(&state, &vault, &note, 9, None, None, Some(true), None).unwrap().status, "stale");
+
+        // The text moved under the caller: the line is reported, not rewritten.
+        let stale = apply_task_edit_at(&state, &vault, &note, 1, Some("Ship Zephyr"), None, Some(false), None).unwrap();
+        assert_eq!(stale.status, "stale");
+        assert_eq!(stale.line_text.as_deref(), Some("- [x] Ship  "));
+        // The message shows the line trimmed; line_text keeps the bytes as they are.
+        assert_eq!(stale.message.as_deref(), Some("line 1 now reads \"- [x] Ship\""));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+
+        // An already-ticked task is untouched, and says so.
+        let same = apply_task_edit_at(&state, &vault, &note, 3, Some("Done"), None, Some(true), None).unwrap();
+        assert_eq!(same.status, "unchanged");
+        assert_eq!(same.message, None);
+
+        // A version that is not what the disk holds: conflict, and nothing written.
+        let before = fs::read_to_string(&note).unwrap();
+        let clash = apply_task_edit_at(&state, &vault, &note, 3, Some("Done"), Some("v0-0000000000000000-0000000000000000"), Some(false), None).unwrap();
+        assert_eq!(clash.status, "conflict");
+        assert_eq!(clash.revision, revision_of(before.as_bytes()));
+        assert_eq!(fs::read_to_string(&note).unwrap(), before);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn revisions_come_from_the_bytes_not_the_clock() {
+        assert_eq!(revision_of(b"hello"), revision_of(b"hello"));
+        assert_ne!(revision_of(b"hello"), revision_of(b"hell o"));
+        assert_ne!(revision_of(b"hello"), revision_of(b"helloo"));
+        assert!(revision_of(b"").starts_with("v0-"));
+        assert_eq!(revision_of(b"hello").len(), 3 + 16 + 1 + 16);
+    }
+
+    #[test]
+    fn a_save_checks_the_version_it_thinks_it_read() {
+        let root = temp_vault("guarded");
+        let note = root.join("Alpha.md");
+        write(&note, "one\n");
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        let mine = "two\n";
+        let saved = save_at(&state, &note, mine, Some(&revision_of(b"one\n"))).unwrap();
+        assert_eq!(saved.status, "saved");
+        assert_eq!(saved.revision, revision_of(mine.as_bytes()));
+        assert_eq!(fs::read_to_string(&note).unwrap(), mine);
+
+        // Something else rewrote the file: the save is refused, the draft is kept.
+        fs::write(&note, "three\n").unwrap();
+        let clash = save_at(&state, &note, "four\n", Some(&revision_of(mine.as_bytes()))).unwrap();
+        assert_eq!(clash.status, "conflict");
+        assert_eq!(clash.disk_revision.as_deref(), Some(revision_of(b"three\n").as_str()));
+        assert_eq!(clash.disk_content.as_deref(), Some("three\n"));
+        assert_eq!(fs::read_to_string(&note).unwrap(), "three\n");
+        let journaled = journal_read_at(&vault, &note).unwrap().expect("draft kept");
+        assert_eq!(journaled.content, "four\n");
+
+        // Overwriting deliberately clears the journal.
+        let forced = save_at(&state, &note, "five\n", None).unwrap();
+        assert_eq!(forced.status, "saved");
+        assert!(journal_read_at(&vault, &note).unwrap().is_none());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "five\n");
+
+        // Same bytes as the disk: reported as saved without touching anything.
+        let noop = save_at(&state, &note, "five\n", Some(&revision_of(b"five\n"))).unwrap();
+        assert_eq!(noop.status, "saved");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_and_never_leaves_a_temp_behind() {
+        let root = temp_vault("temp-write");
+        let note = root.join("Alpha.md");
+        write(&note, "one\n");
+        #[cfg(unix)]
+        std::fs::hard_link(&note, root.join("hard.md")).unwrap();
+        let state = vault_state(&root);
+        save_at(&state, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // The temp is renamed over the note, so the note's old inode is never
+            // deleted: the second name still holds the bytes that were there before,
+            // and the note itself points at the new ones.
+            assert_eq!(fs::read_to_string(&note).unwrap(), "two\n");
+            assert_eq!(fs::read_to_string(root.join("hard.md")).unwrap(), "one\n");
+            assert_eq!(fs::metadata(&note).unwrap().nlink(), 1);
+            assert_eq!(fs::metadata(root.join("hard.md")).unwrap().nlink(), 1);
+        }
+        let leftovers: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".zephyr-"))
+            .collect();
+        assert_eq!(leftovers, Vec::<String>::new(), "temporary files left behind");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_save_to_a_vanished_file_does_not_create_one() {
+        let root = temp_vault("vanished");
+        let note = root.join("Alpha.md");
+        write(&note, "one\n");
+        let state = vault_state(&root);
+        fs::remove_file(&note).unwrap();
+        let gone = save_at(&state, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
+        assert_eq!(gone.status, "missing");
+        assert!(!note.exists(), "Zephyr recreated a file the user deleted");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_new_file_is_created_exclusively() {
+        let root = temp_vault("create");
+        let note = root.join("New.md");
+        let state = vault_state(&root);
+        let made = create_at(&state, &note, "fresh\n").unwrap();
+        assert_eq!(made.status, "created");
+        assert_eq!(fs::read_to_string(&note).unwrap(), "fresh\n");
+        assert!(create_at(&state, &note, "clobbered\n").is_err());
+        assert_eq!(fs::read_to_string(&note).unwrap(), "fresh\n", "an existing file was overwritten");
+        // A folder that does not exist yet is made, not escaped.
+        let nested = root.join("Deep/Newer.md");
+        assert_eq!(create_at(&state, &nested, "x\n").unwrap().status, "created");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_delete_moves_the_file_to_the_trash_the_index_skips() {
+        let root = temp_vault("trash");
+        write(&root.join("Alpha.md"), "one\n");
+        write(&root.join("Beta.md"), "two\n");
+        let vault = root.canonicalize().unwrap();
+        assert_eq!(build_index(&vault).stats.notes, 2);
+        let trashed = move_to_trash(&vault, &vault.join("Alpha.md")).unwrap();
+        assert_eq!(trashed.file_name().unwrap().to_string_lossy(), "Alpha.md");
+        assert!(!vault.join("Alpha.md").exists());
+        assert_eq!(fs::read_to_string(&trashed).unwrap(), "one\n", "the bytes are recoverable");
+        assert_eq!(build_index(&vault).stats.notes, 1, ".trash is not vault content");
+        // Deleting the same name twice does not overwrite the first copy.
+        write(&root.join("Alpha.md"), "three\n");
+        let again = move_to_trash(&vault, &vault.join("Alpha.md")).unwrap();
+        assert_eq!(again.file_name().unwrap().to_string_lossy(), "Alpha.md~2");
+        assert_eq!(fs::read_to_string(&trashed).unwrap(), "one\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn disk_state_and_note_reads_report_the_version_without_guessing() {
+        let root = temp_vault("disk-state");
+        write(&root.join("Crlf.md"), "a\r\nb\r\n");
+        let hit = disk_state_at(&root.join("Crlf.md"));
+        assert!(hit.exists);
+        assert_eq!(hit.revision, revision_of("a\r\nb\r\n".as_bytes()));
+        assert_eq!(hit.bytes, 6);
+        let miss = disk_state_at(&root.join("Ghost.md"));
+        assert!(!miss.exists);
+        assert_eq!(miss.revision, "");
+        let crlf = read_content_at(&root.join("Crlf.md")).unwrap();
+        assert_eq!(crlf.eol, "crlf");
+        assert!(crlf.final_newline);
+        write(&root.join("Lf.md"), "a\nb");
+        let lf = read_content_at(&root.join("Lf.md")).unwrap();
+        assert_eq!(lf.eol, "lf");
+        assert!(!lf.final_newline);
+        assert!(read_content_at(&root.join("Ghost.md")).is_err());
+        fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -2342,33 +3244,75 @@ mod tests {
     }
 
     #[test]
-    fn canvas_round_trip_clamps_geometry_and_keeps_links() {
-        let root = temp_vault("canvas");
+    fn canvas_read_keeps_the_file_as_it_is_and_names_unnamed_edges() {
+        let root = temp_vault("canvas-read");
         let path = root.join("Board.canvas");
         fs::write(
             &path,
-            r#"{"nodes":[{"id":"a","type":"shape","shape":"hexagon","x":1e9,"y":-1e9,"width":5000,"height":4,"text":"decide","color":"2"},{"id":"b","type":"link","x":10,"y":20,"width":160,"height":50,"link":"welcome.md"}],"edges":[{"id":"","fromId":"a","toId":"b","label":"go"}]}"#,
+            r#"{"canvas":"1.0","nodes":[{"id":"a","type":"shape","shape":"hexagon","x":1e9,"y":-1e9,"width":5000,"height":4,"text":"decide","color":"2","zephyrNote":"keep me"},{"id":"b","type":"link","x":10,"y":20,"width":160,"height":50,"link":"welcome.md"},{"id":"c","type":"file","file":"Notes/Beta.md","x":0,"y":0,"width":120,"height":60},{"id":"d","type":"group","x":-40,"y":-40,"width":600,"height":300,"label":"Plan","group":"b"}],"edges":[{"id":"","fromNode":"a","toNode":"b","label":"go","suggestedStyle":3}]}"#,
         )
         .unwrap();
-        let doc = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
-        assert_eq!(doc.nodes.len(), 2);
-        assert_eq!(doc.nodes[0].x, 8000.0);
-        assert_eq!(doc.nodes[0].y, -8000.0);
-        assert_eq!(doc.nodes[0].width, 1200.0);
-        assert_eq!(doc.nodes[0].height, 30.0);
-        assert_eq!(doc.nodes[0].kind, "shape");
-        assert_eq!(doc.nodes[0].shape.as_deref(), Some("rounded"));
-        assert_eq!(doc.nodes[1].kind, "link");
-        assert_eq!(doc.nodes[1].link.as_deref(), Some("welcome.md"));
-        assert_eq!(doc.edges[0].id, "e0");
-        assert_eq!(doc.edges[0].to_id, "b");
+        let read = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
+        assert!(!read.read_only, "supported shapes and types were flagged: {:?}", read.problems);
+        assert_eq!(read.revision, revision_of(fs::read(&path).unwrap().as_slice()));
+        assert_eq!(read.doc.canvas_hint().as_deref(), Some("1.0"));
+        assert_eq!(read.doc.nodes.len(), 4);
+        // Geometry is not clamped on the way in: the file keeps what it says.
+        assert_eq!(read.doc.nodes[0].x, 1e9);
+        assert_eq!(read.doc.nodes[0].width, 5000.0);
+        assert_eq!(read.doc.nodes[0].shape.as_deref(), Some("hexagon"));
+        assert_eq!(read.doc.nodes[0].extra.get("zephyrNote").and_then(|v| v.as_str()), Some("keep me"));
+        assert_eq!(read.doc.nodes[2].file.as_deref(), Some("Notes/Beta.md"));
+        assert_eq!(read.doc.nodes[3].kind, "group");
+        assert_eq!(read.doc.nodes[0].text.as_deref(), Some("decide"));
+        assert_eq!(read.doc.nodes[1].text, None, "a node with no text does not gain one");
+        assert_eq!(edge_endpoints(&read.doc.edges[0]), ("a".to_string(), "b".to_string()));
+        assert_eq!(read.doc.edges[0].from_node.as_deref(), Some("a"), "the file's own spelling is kept");
+        assert_eq!(read.doc.edges[0].from_id, None);
+        assert_eq!(read.doc.edges[0].extra.get("suggestedStyle").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(read.doc.edges[0].id, "e0");
+        assert_eq!(read.problems, vec!["edge 0 has no id, so Zephyr names it \"e0\"".to_string()]);
 
-        let state = AppState::default();
-        write_canvas_doc(path.to_string_lossy().as_ref(), doc.clone(), &state.dirty).unwrap();
+        // Writing the same document back keeps every field, including the unknown ones.
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        let wrote = save_canvas_doc(&vault, &state, &path, read.doc.clone(), Some(&read.revision)).unwrap();
+        assert_eq!(wrote.status, "saved");
         let again = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
-        assert_eq!(again.nodes.len(), 2);
-        assert_eq!(again.edges.len(), 1);
-        assert_eq!(again.nodes[0].text, "decide");
+        assert!(!again.read_only, "a board Zephyr wrote itself was unreadable: {:?}", again.problems);
+        assert_eq!(again.doc.nodes.len(), 4);
+        assert_eq!(again.doc.nodes[0].x, 1e9);
+        assert_eq!(again.doc.nodes[0].extra.get("zephyrNote").and_then(|v| v.as_str()), Some("keep me"));
+        assert_eq!(again.doc.nodes[0].shape.as_deref(), Some("hexagon"));
+        assert_eq!(again.doc.nodes[3].kind, "group");
+        assert_eq!(again.doc.edges[0].from_node.as_deref(), Some("a"));
+        assert_eq!(again.doc.edges[0].from_id, None);
+        assert_eq!(again.doc.edges[0].extra.get("suggestedStyle").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(again.doc.canvas_hint().as_deref(), Some("1.0"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unsupported_canvas_opens_read_only_and_is_never_written_back() {
+        let root = temp_vault("canvas-readonly");
+        let path = root.join("Alien.canvas");
+        let long = "a very long text that Zephyr would otherwise shorten";
+        let original = format!(
+            r#"{{"nodes":[{{"id":"a","type":"mindmap","x":0,"y":0,"width":100,"height":40}},{{"id":"b","type":"shape","shape":"star","x":10,"y":10,"width":80,"height":40,"text":"{long}"}}],"edges":[]}}"#
+        );
+        fs::write(&path, &original).unwrap();
+        let read = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
+        assert!(read.read_only);
+        assert_eq!(read.problems.len(), 2, "{:?}", read.problems);
+        assert!(read.problems[0].contains("mindmap"));
+        assert!(read.problems[1].contains("star"));
+        // Nothing Zephyr does not understand gets clamped or dropped on the way in.
+        assert_eq!(read.doc.nodes[1].text.as_deref(), Some(long));
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        let err = save_canvas_doc(&vault, &state, &path, read.doc.clone(), Some(&read.revision)).unwrap_err();
+        assert!(err.contains("cannot write this board"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original, "a refused write touched the file");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -2387,6 +3331,18 @@ mod tests {
         fs::write(&linkless, r#"{"nodes":[{"id":"a","type":"link","x":0,"y":0,"link":"   "}]}"#).unwrap();
         assert!(read_canvas_at(linkless.to_string_lossy().to_string()).unwrap_err().contains("has no target"));
 
+        let fileless = root.join("fileless.canvas");
+        fs::write(&fileless, r#"{"nodes":[{"id":"a","type":"file","x":0,"y":0,"width":80,"height":40}]}"#).unwrap();
+        assert!(read_canvas_at(fileless.to_string_lossy().to_string()).unwrap_err().contains("has no file or url"));
+
+        let nameless = root.join("nameless.canvas");
+        fs::write(&nameless, r#"{"nodes":[{"id":"   ","x":0,"y":0}]}"#).unwrap();
+        assert!(read_canvas_at(nameless.to_string_lossy().to_string()).unwrap_err().contains("without an id"));
+
+        let edgeless = root.join("edgeless.canvas");
+        fs::write(&edgeless, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e"}]}"#).unwrap();
+        assert!(read_canvas_at(edgeless.to_string_lossy().to_string()).unwrap_err().contains("has no endpoints"));
+
         let huge = root.join("huge.canvas");
         let junk = "x".repeat(MAX_CANVAS_BYTES + 1);
         fs::write(&huge, format!("{{\"nodes\":[],\"junk\":\"{junk}\"}}")).unwrap();
@@ -2402,6 +3358,34 @@ mod tests {
         }
         fs::write(&many, format!("{{\"nodes\":[{node_json}],\"edges\":[]}}")).unwrap();
         assert!(read_canvas_at(many.to_string_lossy().to_string()).unwrap_err().contains("max"));
+
+        // A candidate too big to write is refused before the original is touched.
+        let board = root.join("Board.canvas");
+        fs::write(&board, r#"{"nodes":[{"id":"a","x":0,"y":0,"width":100,"height":40,"text":"small"}],"edges":[]}"#).unwrap();
+        let before = fs::read_to_string(&board).unwrap();
+        // A node with no `type` is read as text, and said to be.
+        let opened = read_canvas_at(board.to_string_lossy().to_string()).unwrap();
+        assert!(!opened.read_only);
+        assert_eq!(opened.problems, vec!["node \"a\" has no type, so Zephyr reads it as text".to_string()]);
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        let mut fat = read_canvas_at(board.to_string_lossy().to_string()).unwrap().doc;
+        fat.nodes[0].text = Some("z".repeat(MAX_CANVAS_TEXT));
+        for i in 1..MAX_CANVAS_NODES {
+            fat.nodes.push(CanvasNode {
+                id: format!("n{i}"),
+                kind: "text".to_string(),
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 40.0,
+                text: Some("z".repeat(MAX_CANVAS_TEXT)),
+                ..CanvasNode::default()
+            });
+        }
+        let err = save_canvas_doc(&vault, &state, &board, fat, None).unwrap_err();
+        assert!(err.contains("did not write it"), "{err}");
+        assert_eq!(fs::read_to_string(&board).unwrap(), before, "an oversized canvas clobbered the file");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -2508,30 +3492,6 @@ mod tests {
     }
 
     #[test]
-    fn tasks_scrape_and_rewrite_due_dates() {
-        let root = temp_vault("due");
-        write(&root.join("Board.md"), "- [ ] Ship Zephyr\n- [x] 📅 2026-01-02 Shipped\n");
-        let index = build_index(&root);
-        let ship = index.tasks.iter().find(|t| t.text == "Ship Zephyr").expect("task");
-        assert_eq!(ship.due, None);
-        let shipped = index.tasks.iter().find(|t| t.text.contains("Shipped")).expect("task");
-        assert_eq!(shipped.due.as_deref(), Some("2026-01-02"));
-
-        let mut line = "- [ ] Ship Zephyr".to_string();
-        assert!(set_task_due_line(&mut line, Some("2026-12-11")));
-        assert_eq!(line, "- [ ] Ship Zephyr 📅 2026-12-11");
-        assert!(set_task_due_line(&mut line, Some("2027-01-05")), "a move replaces the date");
-        assert_eq!(line, "- [ ] Ship Zephyr 📅 2027-01-05");
-        assert!(set_task_due_line(&mut line, None));
-        assert_eq!(line, "- [ ] Ship Zephyr");
-        let mut prose = "just prose".to_string();
-        assert!(!set_task_due_line(&mut prose, Some("2026-12-11")));
-        assert_eq!(valid_date("2026-12-1"), None);
-        assert_eq!(valid_date("2026-12-11"), Some("2026-12-11".to_string()));
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
     fn base64_round_trips_every_length() {
         for len in 0..200 {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 7 + 13) as u8).collect();
@@ -2628,5 +3588,27 @@ mod tests {
     fn graph_seed_refuses_the_ceiling() {
         let ids: Vec<String> = (0..MAX_GRAPH_NODES + 1).map(|i| format!("n{i}")).collect();
         assert!(make_sim(ids, vec![]).is_err());
+    }
+
+    #[test]
+    fn the_journal_is_not_vault_content_and_holds_one_draft_per_file() {
+        assert!(IGNORED_DIRS.contains(&JOURNAL_DIR));
+        assert!(IGNORED_DIRS.contains(&".trash"));
+        assert!(is_ignored(Path::new("/v/.zephyr-journal")));
+        let root = temp_vault("journal-scope");
+        write(&root.join("Alpha.md"), "one\n");
+        let vault = root.canonicalize().unwrap();
+        journal_write(&vault, &vault.join("Alpha.md"), "draft\n", "disk changed").unwrap();
+        assert_eq!(build_index(&vault).stats.notes, 1, "the journal leaked into the index");
+        assert_eq!(collect_md_files(&vault).len(), 1, "the journal folder looked like notes");
+        let listed = journal_entries(&vault);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].content, "draft\n");
+        assert!(journal_path(&vault, &vault.join("Alpha.md")).unwrap().ends_with("Alpha.md.zjournal"));
+        journal_clear(&vault, &vault.join("Alpha.md"));
+        assert!(journal_read_at(&vault, &vault.join("Alpha.md")).unwrap().is_none());
+        let err = journal_write(&vault, &vault.join("Alpha.md"), &"x".repeat(JOURNAL_MAX_BYTES + 1), "too big").unwrap_err();
+        assert!(err.contains("too big to journal"), "{err}");
+        fs::remove_dir_all(&root).ok();
     }
 }

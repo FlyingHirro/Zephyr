@@ -195,4 +195,97 @@ painted.length = 0;
 qol.setTheme({ bg: '#f5f7fa' });
 check('a light theme repaints the canvas', painted.includes('#f5f7fa'), painted.slice(0, 6).join(' '));
 
+// ---------- reading and writing a board the editor never drew ----------
+// A .canvas from elsewhere can carry geometry, node types, shapes and edge keys
+// Zephyr does not paint. Those stay exactly as the file wrote them; only what is
+// drawn is clamped.
+const oddListeners = {};
+const oddCanvas = {
+    getContext: () => ctx,
+    addEventListener: (type, fn) => { oddListeners[type] = fn; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+};
+const odd = globalThis.window.ZephyrCanvas.create(oddCanvas, { onChange: () => {} });
+odd.setData({
+    nodes: [
+        { id: 'big', type: 'shape', shape: 'hexagon', x: 10 ** 9, y: -(10 ** 9),
+          width: 5000, height: 4, text: 'decide', color: '2', strokeWidth: 3 },
+        { id: 'file', type: 'file', file: 'img/diagram.png', x: 10, y: 10, width: 120, height: 90 },
+        { id: 'grp', type: 'group', label: 'this week', x: 0, y: 0, width: 600, height: 300 }
+    ],
+    edges: [{ id: 'e1', fromNode: 'big', toNode: 'file', label: 'go', width: 2 }]
+});
+const oddDoc = () => odd.getData();
+check('geometry is kept raw, not clamped', oddDoc().nodes[0].x === 10 ** 9 && oddDoc().nodes[0].width === 5000,
+    JSON.stringify(oddDoc().nodes[0]));
+check('an unknown shape stays named', oddDoc().nodes[0].shape === 'hexagon');
+check('a field the editor does not draw survives the round trip', oddDoc().nodes[0].strokeWidth === 3);
+check('a file node keeps its file', oddDoc().nodes[1].file === 'img/diagram.png');
+check('a group keeps its type and label', oddDoc().nodes[2].type === 'group' && oddDoc().nodes[2].label === 'this week');
+check('an edge spelled fromNode/toNode is read', odd.stats().edges === 1, `got ${odd.stats().edges}`);
+check('an edge key the editor does not use survives', oddDoc().edges[0].width === 2 && oddDoc().edges[0].fromNode === 'big');
+const snapshot = odd.getData();
+snapshot.nodes[0].x = 1;
+check('getData hands out copies, not the live document', oddDoc().nodes[0].x === 10 ** 9);
+
+// A huge node is still reachable: the paint is clamped, the geometry is not.
+odd.select('big');
+check('a node the size of a city block can still be selected', odd.selected() === 'big');
+
+// ---------- read-only and write-in-flight ----------
+let refusals = 0;
+const roListeners = {};
+const roCanvas = {
+    getContext: () => ctx,
+    addEventListener: (type, fn) => { roListeners[type] = fn; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+};
+const ro = globalThis.window.ZephyrCanvas.create(roCanvas, {
+    onChange: () => { refusals -= 1; },      // would mean a write nobody asked for
+    onReadOnly: () => { refusals += 1; }
+});
+const roDoc = () => ro.getData();
+const fireRo = (type, ev) => roListeners[type]({ preventDefault: () => {}, ...ev });
+ro.setData({ nodes: [{ id: 'k', type: 'text', x: 100, y: 100, width: 120, height: 60, text: 'keep' }], edges: [] });
+ro.setReadOnly(true);
+check('a read-only board reports itself', ro.isReadOnly() === true);
+ro.select('k');
+check('looking around is still allowed', ro.selected() === 'k');
+ro.nudge(40, 0);
+ro.setColor('2');
+ro.linkSelected('Alpha');
+ro.duplicateSelected();
+ro.removeNode('k');
+const untouched = roDoc();
+check('nothing on a read-only board moves', untouched.nodes[0].x === 100 && untouched.nodes[0].y === 100);
+check('a read-only board keeps its text and colour', untouched.nodes[0].text === 'keep' && !untouched.nodes[0].color);
+check('a read-only board gains no nodes', untouched.nodes.length === 1);
+check('the editor is told why the edit was refused', refusals > 0, `refusals ${refusals}`);
+let askedToAdd = 0;
+ro.setReadOnly(true);
+const roWithAdd = globalThis.window.ZephyrCanvas.create(roCanvas, {
+    onAdd: () => { askedToAdd += 1; },
+    onReadOnly: () => { refusals += 1; }
+});
+roWithAdd.setData({ nodes: [{ id: 'k', type: 'text', x: 100, y: 100, width: 120, height: 60, text: 'keep' }], edges: [] });
+roWithAdd.setReadOnly(true);
+fireRo('dblclick', { clientX: 600, clientY: 400 });
+check('double-clicking empty space does not add to a read-only board', askedToAdd === 0 && roWithAdd.getData().nodes.length === 1);
+ro.setReadOnly(false);
+ro.select('k');
+ro.nudge(40, 0);
+check('the same board is editable once it is no longer read-only', ro.getData().nodes[0].x === 140);
+
+// A write in flight is not a read-only document: it is a momentary lock, and the
+// board is still writable afterwards.
+ro.setLocked(true);
+ro.nudge(40, 0);
+check('a write in flight refuses edits', ro.getData().nodes[0].x === 140);
+check('a lock is not read-only', ro.isReadOnly() === false);
+ro.setLocked(false);
+ro.nudge(40, 0);
+check('the board is editable again when the write lands', ro.getData().nodes[0].x === 180);
+
 
