@@ -66,9 +66,12 @@ GRAPH_REPULSION_RANGE2 = GRAPH_CELL * GRAPH_CELL
 state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": None,
          # lib.rs close_state, and how many close requests the page has been given.
          "close_state": CLOSE_IDLE, "close_requests": 0,
-         # A dev-only delay for read_file/read_canvas, so a browser test can watch
-         # what happens while a document is still loading.
-         "slow_read_ms": 0}
+         # Dev-only fault injection, so a browser test can watch the windows that
+         # normal testing never hits: a command arriving late, or a filesystem call
+         # failing while something is already in flight.
+         "slow_ms": 0,
+         "slow_commands": ["read_file", "read_canvas", "file_state"],
+         "fail_times": {}}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
@@ -1105,10 +1108,23 @@ def cmd_close_requested(args):
 
 
 def cmd_harness_delay(args):
-    """Harness-only: make the next reads arrive late, so a test can observe the window
-    where a document is still loading."""
-    state["slow_read_ms"] = int(args.get("ms") or 0)
-    return state["slow_read_ms"]
+    """Harness-only: make the next calls arrive late, so a browser test can observe the
+    window where a document is still loading or a save is still in flight.
+    `commands` defaults to the reads; a test can name write_file, rename_note and so on."""
+    state["slow_ms"] = int(args.get("ms") or 0)
+    commands = args.get("commands")
+    state["slow_commands"] = list(commands) if commands else ["read_file", "read_canvas", "file_state"]
+    return {"ms": state["slow_ms"], "commands": state["slow_commands"]}
+
+
+def cmd_harness_fail(args):
+    """Harness-only: make the next `times` calls of `commands` fail like a filesystem
+    error would, so a test can watch what the app does when a write does not land."""
+    commands = args.get("commands") or []
+    times = int(args.get("times") or 1)
+    for name in commands:
+        state["fail_times"][str(name)] = times
+    return dict(state["fail_times"])
 
 
 def cmd_journal_save(args):
@@ -1605,8 +1621,10 @@ COMMANDS = {
     "get_folder_metadata": cmd_get_folder_metadata,
     "close_window": cmd_close_window,
     "close_cancel": cmd_close_cancel,
-    # Harness-only, so a browser test can make a read arrive late.
+    # Harness-only fault injection, so a browser test can make a call arrive late or
+    # fail like the filesystem would. Never part of the app.
     "harness_delay": cmd_harness_delay,
+    "harness_fail": cmd_harness_fail,
     "save_attachment": cmd_save_attachment,
     "read_asset": cmd_read_asset,
     "graph_seed": cmd_graph_seed,
@@ -1632,6 +1650,23 @@ STUB = """window.__TAURI__ = {
       const body = await res.json();
       if (!body.ok) throw new Error(body.error || 'IPC failed');
       return body.result;
+    }
+  },
+  // The app listens for close-requested and vault-changed, and guards on TAURI.event
+  // being there. Without this the harness never installs those listeners, so a test
+  // could not exercise the close path at all.
+  event: {
+    handlers: {},
+    listen: async (name, handler) => {
+      const list = window.__TAURI__.event.handlers[name] || [];
+      list.push(handler);
+      window.__TAURI__.event.handlers[name] = list;
+      return () => { window.__TAURI__.event.handlers[name] = []; };
+    },
+    emit: async (name, payload) => {
+      for (const handler of (window.__TAURI__.event.handlers[name] || [])) {
+        await handler({ event: name, payload });
+      }
     }
   }
 };
@@ -1693,12 +1728,15 @@ class Handler(BaseHTTPRequestHandler):
             fn = COMMANDS.get(cmd)
             if fn is None:
                 raise ValueError(f"Unknown command: {cmd}")
-            # A dev-only delay for reads, slept before the lock so a slow read does not
+            # Dev-only fault injection, slept before the lock so a slow call does not
             # block every other command. Browser tests use it to watch what happens
-            # while a document is still loading.
-            delay = state["slow_read_ms"] if cmd in ("read_file", "read_canvas") else 0
+            # while a read is still loading or a save is still in flight.
+            delay = state["slow_ms"] if cmd in state["slow_commands"] else 0
             if delay:
                 time.sleep(delay / 1000.0)
+            if state["fail_times"].get(cmd, 0) > 0:
+                state["fail_times"][cmd] -= 1
+                raise ValueError(f"Simulated filesystem failure for {cmd}")
             with lock:
                 result = fn(args)
             payload = {"ok": True, "result": result}

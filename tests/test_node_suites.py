@@ -37,6 +37,13 @@ REQUIRED = {
         "an overwrite authorizes the version the user was shown",
         "a plain re-read keeps the recovery draft",
         "a canvas copy goes through the validating creator",
+        # Round three: a reload that arrives after a keystroke, the badge's version,
+        # autosave that resumes, and a draft thrown away that stays open.
+        "an outside reload that arrives late does not overwrite newer keystrokes",
+        "conflict entered through the badge carries the version it will replace",
+        "a write that lands while newer keystrokes exist re-arms autosave",
+        "throwing a draft away keeps the document open and savable",
+        "a flush reports a rejected write instead of throwing",
     ],
     "tests/canvas.test.mjs": [
         "a field the editor does not draw survives the round trip",

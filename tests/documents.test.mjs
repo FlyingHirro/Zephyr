@@ -234,7 +234,11 @@ test('a failed read leaves the document where it was', async () => {
     docs.touch(session, 'draft\n');
     const ghost = docs.current('Ghost.md');
     assert.equal(ghost, null);
-    await assert.rejects(() => docs.reload(session, { ...disk, read: async () => { throw new Error('disk is busy'); } }));
+    // A failed read is a result, not an exception: the caller has nothing to adopt and
+    // the draft stays put.
+    const outcome = await docs.reload(session, { ...disk, read: async () => { throw new Error('disk is busy'); } });
+    assert.equal(outcome.status, 'blocked');
+    assert.equal(outcome.message, 'disk is busy');
     assert.equal(session.content, 'draft\n');
     assert.equal(session.dirty, true);
 });
@@ -245,7 +249,9 @@ test('reloading rebuilds the session instead of patching it', async () => {
     disk.files['Alpha.md'] = 'theirs\n';
     docs.touch(session, 'mine\n');
     await docs.save(session, disk);
-    const next = await docs.reload(session, disk);
+    const outcome = await docs.reload(session, disk);
+    assert.equal(outcome.status, 'reloaded');
+    const next = outcome.session;
     assert.notEqual(next.id, session.id);
     assert.equal(next.content, 'theirs\n');
     assert.equal(next.dirty, false);
@@ -449,7 +455,7 @@ test('a plain re-read keeps the recovery draft; only a deliberate choice drops i
     disk.files['Alpha.md'] = 'B\n';
     await docs.save(session, disk);
     assert.ok(disk.kept.has('Alpha.md'), 'the conflict should have journaled the draft');
-    const reloaded = await docs.reload(session, disk);
+    const reloaded = (await docs.reload(session, disk)).session;
     assert.equal(reloaded.content, 'B\n');
     assert.ok(disk.kept.has('Alpha.md'), 'a re-read must not throw the recovery copy away');
     const chosen = await docs.resolveJournal(docs.current('Alpha.md'), disk, 'keep-disk');
@@ -484,4 +490,94 @@ test('a canvas copy goes through the validating creator', async () => {
     assert.equal(created.path, 'Board-conflict.canvas');
     assert.equal(created.doc.edges[0].toId, 'ghost', 'the backend decides whether the board is valid');
     assert.equal(disk.calls.create.length, 0, 'the unvalidating creator was used');
+});
+
+test('an outside reload that arrives late does not overwrite newer keystrokes', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'outside\n' });
+    const session = opened('Alpha.md', 'local\n', disk);
+    let release;
+    const slow = { ...disk, read: (req) => new Promise((resolve) => { release = () => resolve(disk.read(req)); }) };
+    const pending = docs.reload(session, slow);
+    // The disk version is on its way; a keystroke lands while it is still loading.
+    docs.touch(session, 'local plus typed\n');
+    release();
+    const outcome = await pending;
+    assert.equal(outcome.status, 'conflict', 'the bytes that arrived are not the document anymore');
+    assert.equal(session.content, 'local plus typed\n', 'the newer draft survives the reload');
+    assert.equal(session.dirty, true);
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.diskContent, 'outside\n');
+    assert.equal(session.conflictRevision, rev('outside\n'));
+});
+
+test('conflict entered through the badge carries the version it will replace', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'outside\n' });
+    const session = opened('Alpha.md', 'local\n', disk);
+    docs.touch(session, 'draft\n');
+    await docs.markConflict(session, disk, 'something changed outside Zephyr');
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.conflictRevision, rev('outside\n'));
+    assert.equal(session.diskContent, 'outside\n');
+    // Another outside change lands while the dialog is open: the overwrite the user
+    // agreed to must not replace it unseen.
+    disk.files['Alpha.md'] = 'outside twice\n';
+    const result = await docs.overwrite(session, disk);
+    assert.equal(result.status, 'conflict');
+    assert.equal(disk.files['Alpha.md'], 'outside twice\n');
+    assert.equal(disk.calls.write[0].expectedRevision, rev('outside\n'),
+        'an overwrite never sends a null revision');
+});
+
+test('a write that lands while newer keystrokes exist re-arms autosave', async () => {
+    const sched = fakeScheduler();
+    withHooks({ clock: fakeClock().now, scheduler: sched });
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    let runs = 0;
+    const autosave = async () => { runs += 1; await docs.save(session, disk); };
+    docs.touch(session, 'two\n');
+    docs.armAutosave(session, autosave, 700);
+    let releaseWrite;
+    const slow = { ...disk, write: (req) => new Promise((resolve) => { releaseWrite = () => resolve(disk.write(req)); }) };
+    const inFlight = docs.save(session, slow);
+    docs.touch(session, 'two three\n');
+    releaseWrite();
+    await inFlight;
+    assert.equal(runs, 0);
+    assert.equal(sched.pending.length, 1, 'the newer bytes need a timer, or autosave stops');
+    assert.equal(sched.pending[0].ms, 700);
+    sched.fire();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(runs, 1);
+    assert.equal(disk.files['Alpha.md'], 'two three\n');
+    assert.equal(session.dirty, false);
+    withHooks({ clock: () => Date.now(), scheduler: { set: () => null, clear: () => {} } });
+});
+
+test('throwing a draft away keeps the document open and savable', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    docs.touch(session, 'draft\n');
+    docs.discard(session);
+    assert.equal(session.dirty, false);
+    assert.equal(session.state, 'clean');
+    assert.equal(session.content, 'one\n', 'the discarded draft really goes away');
+    assert.equal(docs.current('Alpha.md'), session, 'discarding is not closing');
+    docs.touch(session, 'typed after discarding\n');
+    const result = await docs.save(session, disk);
+    assert.equal(result.status, 'saved');
+    assert.equal(disk.files['Alpha.md'], 'typed after discarding\n');
+});
+
+test('a flush reports a rejected write instead of throwing', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    docs.touch(session, 'draft\n');
+    session.writing = true;
+    session.writePromise = Promise.reject(new Error('the disk is full'));
+    const result = await docs.flush(disk);
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.unresolved, ['Alpha.md']);
+    assert.equal(session.state, 'blocked');
+    assert.equal(session.writing, false, 'a failed write is not left marked as in flight');
 });
