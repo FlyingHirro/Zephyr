@@ -251,7 +251,13 @@ test('reloading rebuilds the session instead of patching it', async () => {
     assert.equal(next.dirty, false);
     assert.equal(next.diskRevision, rev('theirs\n'));
     assert.equal(docs.current('Alpha.md'), next);
-    assert.equal(await docs.journal(next, disk), null);
+    // A re-read is not a decision. The recovery draft stays until the user picks a
+    // side, so reloading cannot quietly throw the draft away.
+    assert.notEqual(await docs.journal(next, disk), null, 'reload cleared the recovery draft');
+    const chosen = await docs.resolveJournal(next, disk, 'keep-disk');
+    assert.equal(chosen.status, 'disk');
+    assert.equal(await docs.journal(docs.current('Alpha.md'), disk), null,
+        'the deliberate choice is what clears the journal');
 });
 
 test('reopening a path is a new document, not the old one', () => {
@@ -371,4 +377,111 @@ test('typeOf separates boards from notes', () => {
     assert.equal(docs.typeOf('Board.canvas'), 'canvas');
     assert.equal(docs.typeOf('notes/Alpha.md'), 'note');
     assert.equal(docs.typeOf('alpha.canvas.md'), 'note');
+});
+
+// --- the review round: line endings, keystroke cost, an in-flight flush, and what an
+// overwrite is actually allowed to replace ---
+
+test('a note that came off disk with CRLF goes back with CRLF', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\r\ntwo\r\n' });
+    const session = docs.open('Alpha.md', 'one\r\ntwo\r\n',
+        { type: 'note', revision: rev('one\r\ntwo\r\n'), eol: 'crlf', final_newline: true });
+    assert.equal(session.content, 'one\ntwo\n', 'the buffer holds what a textarea gives us');
+    assert.equal(session.dirty, false, 'normalising line endings is not an edit');
+    docs.touch(session, 'one\nthree\n');
+    const result = await docs.save(session, disk);
+    assert.equal(result.status, 'saved');
+    assert.equal(disk.calls.write[0].content, 'one\r\nthree\r\n', 'the save flattened the file');
+    assert.equal(disk.files['Alpha.md'], 'one\r\nthree\r\n');
+    assert.equal(session.diskRevision, rev('one\r\nthree\r\n'));
+    assert.equal(session.dirty, false);
+});
+
+test('a keystroke moves the edit counter, not a content hash', () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    docs.touch(session, 'two\n');
+    docs.touch(session, 'three\n');
+    assert.equal(session.editRevision, null, 'touch() must not hash the whole document');
+    assert.equal(session.edits, 2);
+    assert.equal(session.dirty, true);
+});
+
+test('flush waits for a write already in flight instead of retrying it', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    docs.touch(session, 'two\n');
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const slow = { ...disk, write: async (req) => { await gate; return disk.write(req); } };
+    const inflight = docs.save(session, slow);
+    setTimeout(release, 5);
+    const flushed = await docs.flush(slow, { timeoutMs: 120 });
+    assert.equal(flushed.ok, true, `the flush gave up: ${JSON.stringify(flushed)}`);
+    assert.equal((await inflight).status, 'saved');
+    assert.equal(disk.calls.write.length, 1, 'a busy document must not be written twice');
+    assert.equal(disk.files['Alpha.md'], 'two\n');
+});
+
+test('an overwrite authorizes the version the user was shown, not whatever is there now', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'A\n' });
+    const session = opened('Alpha.md', 'A\n', disk);
+    docs.touch(session, 'mine\n');
+    disk.files['Alpha.md'] = 'B\n';            // outside edit, before the save
+    const first = await docs.save(session, disk);
+    assert.equal(first.status, 'conflict');
+    assert.equal(session.conflictRevision, rev('B\n'), 'the dialog is about version B');
+    disk.files['Alpha.md'] = 'C\n';            // another outside edit while the dialog is open
+    const second = await docs.overwrite(session, disk);
+    assert.equal(second.status, 'conflict', 'the overwrite replaced a version nobody was shown');
+    assert.equal(disk.files['Alpha.md'], 'C\n', 'the outside version must survive');
+    assert.equal(disk.calls.write[1].expectedRevision, rev('B\n'));
+    const third = await docs.overwrite(session, disk);
+    assert.equal(third.status, 'saved');
+    assert.equal(disk.files['Alpha.md'], 'mine\n');
+    assert.equal(session.conflictRevision, null);
+});
+
+test('a plain re-read keeps the recovery draft; only a deliberate choice drops it', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'A\n' });
+    const session = opened('Alpha.md', 'A\n', disk);
+    docs.touch(session, 'mine\n');
+    disk.files['Alpha.md'] = 'B\n';
+    await docs.save(session, disk);
+    assert.ok(disk.kept.has('Alpha.md'), 'the conflict should have journaled the draft');
+    const reloaded = await docs.reload(session, disk);
+    assert.equal(reloaded.content, 'B\n');
+    assert.ok(disk.kept.has('Alpha.md'), 'a re-read must not throw the recovery copy away');
+    const chosen = await docs.resolveJournal(docs.current('Alpha.md'), disk, 'keep-disk');
+    assert.equal(chosen.status, 'disk');
+    assert.ok(!disk.kept.has('Alpha.md'), 'the deliberate choice is what clears the journal');
+});
+
+test('a draft can be journaled on purpose before the file moves', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'A\n' });
+    const session = opened('Alpha.md', 'A\n', disk);
+    docs.touch(session, 'draft\n');
+    disk.journalWrite = async (req) => { disk.kept.set(req.path, req.content); return { status: 'ok' }; };
+    const result = await docs.journalDraft(session, disk, 'kept before the trash move');
+    assert.equal(result.status, 'journaled');
+    assert.equal(disk.kept.get('Alpha.md'), 'draft\n');
+    const refusing = { ...disk, journalWrite: async () => ({ status: 'blocked', message: 'no room' }) };
+    assert.equal((await docs.journalDraft(session, refusing, 'try again')).status, 'blocked');
+});
+
+test('a canvas copy goes through the validating creator', async () => {
+    const disk = fakeDisk({ 'Board.canvas': JSON.stringify({ nodes: [], edges: [] }) });
+    const session = docs.open('Board.canvas', { nodes: [], edges: [] },
+        { type: 'canvas', revision: rev(JSON.stringify({ nodes: [], edges: [] })) });
+    docs.touch(session, { nodes: [{ id: 'n1', type: 'text', x: 0, y: 0, width: 10, height: 10, text: 'x' }],
+        edges: [{ id: 'e1', fromId: 'n1', toId: 'ghost' }] });
+    let created = null;
+    disk.createCanvas = async (req) => { created = req; return { status: 'created', revision: rev('x') }; };
+    const copy = await docs.keepCopy(session, disk);
+    assert.equal(copy.status, 'copied');
+    assert.equal(copy.path, 'Board-conflict.canvas');
+    assert.ok(created, 'a canvas copy must not go through the plain file creator');
+    assert.equal(created.path, 'Board-conflict.canvas');
+    assert.equal(created.doc.edges[0].toId, 'ghost', 'the backend decides whether the board is valid');
+    assert.equal(disk.calls.create.length, 0, 'the unvalidating creator was used');
 });

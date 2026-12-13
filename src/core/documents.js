@@ -52,9 +52,14 @@
   }
 
   // What a save of this session would put on disk, as text. A canvas is a document
-  // object; its revision is the revision of the JSON Zephyr would write.
+  // object; its revision is the revision of the JSON Zephyr would write. A note is
+  // held in the buffer with LF line endings (that is what a textarea gives us), so a
+  // file that came off disk with CRLF is converted back on the way out - typing in a
+  // CRLF note must not silently flatten the whole file.
   function textOf(session) {
-    return session.type === 'canvas' ? JSON.stringify(session.content) : String(session.content);
+    if (session.type === 'canvas') return JSON.stringify(session.content);
+    const text = String(session.content);
+    return session.eol === 'crlf' ? text.replace(/\n/g, '\r\n') : text;
   }
 
   function field(outcome, name) {
@@ -84,17 +89,24 @@
 
   /// A session per open. An old document is never reused as the new one: closing it
   /// drops the session, and reopening hands back a fresh id for the same path.
-  function open(path, content, meta) {
+  function open(path, rawContent, meta) {
     const key = String(path || '');
     if (!key) throw new Error('documents: open needs a path');
     const info = meta || {};
     const revision = info.revision != null ? String(info.revision) : null;
+    const type = info.type || typeOf(key);
+    const eol = info.eol || 'lf';
+    // The buffer always holds LF text; the line endings the file actually uses are
+    // remembered here and restored when the document is written.
+    const content = type === 'note' && eol === 'crlf'
+      ? String(rawContent).replace(/\r\n/g, '\n')
+      : rawContent;
     const generation = generations.get(key) || 0;
     generations.set(key, generation + 1);
     const session = {
       id: key + '#' + generation,
       path: key,
-      type: info.type || typeOf(key),
+      type,
       generation,
       content,
       // The last version Zephyr knows was written. Edits never move this, so a
@@ -111,7 +123,7 @@
       savedRevision: revision,
       diskRevision: revision,
       diskContent: null,
-      eol: info.eol || 'lf',
+      eol,
       finalNewline: info.final_newline !== undefined ? !!info.final_newline : true,
       dirty: false,
       // clean | pending | conflict | missing | blocked
@@ -122,6 +134,13 @@
       readOnly: !!info.read_only,
       flush: null,
       writes: 0,
+      // The disk version the user was shown when the conflict appeared. An
+      // overwrite authorizes replacing exactly that version, so a second outside
+      // edit since the dialog is a new conflict, not a silent win.
+      conflictRevision: null,
+      // The write currently in flight, so a flush can wait for it instead of
+      // hammering save() and starving the event loop.
+      writePromise: null,
     };
     sessions.set(key, session);
     return session;
@@ -159,7 +178,9 @@
     if (!session) return null;
     if (content === session.content) return session;
     session.content = content;
-    session.editRevision = revisionOf(textOf(session));
+    // No content hash here: a keystroke only moves the counter. Hashing the whole
+    // document on every input costs ~180 ms on a 1 MiB note; persistence and
+    // comparison compute a revision when they actually need one.
     session.edits += 1;
     session.dirty = true;
     if (session.state === 'clean') session.state = 'pending';
@@ -188,13 +209,16 @@
   function payload(session, expected) {
     return session.type === 'canvas'
       ? { path: session.path, type: 'canvas', doc: session.content, expectedRevision: expected }
-      : { path: session.path, type: 'note', content: session.content, expectedRevision: expected };
+      // The disk form, not the buffer: a note that came off disk with CRLF goes back
+      // with CRLF.
+      : { path: session.path, type: 'note', content: textOf(session), expectedRevision: expected };
   }
 
   function settle(session, outcome, sent, sentEdits) {
     const status = outcome && outcome.status;
     if (status === 'saved' || status === 'created') {
       const revision = String(outcome.revision || revisionOf(textOf(session)));
+      session.conflictRevision = null;
       session.savedRevision = revision;
       session.diskRevision = revision;
       session.savedAt = clock();
@@ -211,6 +235,9 @@
     if (status === 'conflict') {
       session.state = 'conflict';
       session.diskRevision = field(outcome, 'disk_revision') || session.diskRevision;
+      // Remember what the dialog is about, so Overwrite replaces this version and
+      // no other.
+      session.conflictRevision = session.diskRevision;
       session.diskContent = field(outcome, 'disk_content');
       session.lastError = outcome.message || 'the file on disk changed since Zephyr read it';
       return {
@@ -252,17 +279,24 @@
     session.state = 'pending';
     session.writes += 1;
     session.writing = true;
-    const expected = force ? null : session.diskRevision;
+    // A deliberate overwrite still carries a version: the one the user was shown.
+    // Without it, an outside edit that landed after the dialog would be replaced
+    // without anyone seeing it.
+    const expected = force ? session.conflictRevision : session.diskRevision;
+    const send = transport.write(payload(session, expected));
+    session.writePromise = send;
     let outcome;
     try {
-      outcome = await transport.write(payload(session, expected));
+      outcome = await send;
     } catch (err) {
       session.writing = false;
+      session.writePromise = null;
       session.state = 'blocked';
       session.lastError = (err && err.message) || String(err);
       return { status: 'blocked', message: session.lastError, path: session.path };
     }
     session.writing = false;
+    session.writePromise = null;
     return settle(session, outcome, sent, sentEdits);
   }
 
@@ -297,6 +331,14 @@
       }
       let moved = false;
       for (const session of pending) {
+        // A write already in flight is not a retry: wait for it, then look again.
+        // Retrying a busy document spins the event loop and starves the very write
+        // the flush is waiting on.
+        if (session.writing && session.writePromise) {
+          moved = true;
+          await session.writePromise;
+          continue;
+        }
         if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked' || !session.dirty) {
           stuck.add(session.path);
           continue;
@@ -339,10 +381,14 @@
     const body = payload(session, null);
     body.path = target;
     // A copy goes to a path that does not exist yet, so it is an exclusive create:
-    // a guarded write there would answer "missing" and lose the draft.
+    // a guarded write there would answer "missing" and lose the draft. A canvas copy
+    // goes through the canvas creator, which validates the board — otherwise the
+    // recovery action would hand back a file Zephyr cannot reopen.
     let outcome;
     try {
-      outcome = await (transport.create || transport.write)(body);
+      outcome = await (session.type === 'canvas' && transport.createCanvas
+        ? transport.createCanvas({ path: target, type: 'canvas', doc: session.content })
+        : (transport.create || transport.write)(body));
     } catch (err) {
       return { status: 'blocked', message: (err && err.message) || String(err), path: target };
     }
@@ -395,7 +441,7 @@
 
   /// Reads the disk again and adopts it: the draft is dropped, deliberately, and the
   /// session is rebuilt rather than patched, so nothing stale survives the reload.
-  async function reload(session, transport) {
+  async function reload(session, transport, options) {
     if (!session) return null;
     const read = await transport.read({ path: session.path });
     if (!read) return session;
@@ -403,8 +449,28 @@
       ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
       : { type: 'note', revision: read.revision, eol: read.eol, final_newline: read.final_newline };
     const next = open(session.path, session.type === 'canvas' ? read.doc : read.content, meta);
-    if (transport.journalDiscard) await transport.journalDiscard({ path: session.path });
+    // A plain re-read does not throw the recovery draft away: that is the user's
+    // decision, made in resolveJournal("keep-disk").
+    if (options && options.discardJournal && transport.journalDiscard) {
+      await transport.journalDiscard({ path: session.path });
+    }
     return next;
+  }
+
+  /// Put the current draft somewhere recoverable, deliberately. Used when a dirty
+  /// document is about to be moved to the trash: the draft survives the move.
+  async function journalDraft(session, transport, message) {
+    if (!session) return { status: 'blocked', message: 'no document is open' };
+    if (!transport.journalWrite) return { status: 'blocked', message: 'this backend cannot journal drafts', path: session.path };
+    let outcome;
+    try {
+      outcome = await transport.journalWrite({ path: session.path, content: textOf(session), message: message || 'draft kept before the file was moved' });
+    } catch (err) {
+      return { status: 'blocked', message: (err && err.message) || String(err), path: session.path };
+    }
+    return outcome && outcome.status === 'ok'
+      ? { status: 'journaled', path: session.path }
+      : { status: 'blocked', message: (outcome && outcome.message) || 'the draft was not journaled', path: session.path };
   }
 
   /// The draft the backend kept when a save could not land.
@@ -419,7 +485,7 @@
     if (!session) return { status: 'blocked', message: 'no document is open' };
     const kept = await journal(session, transport);
     if (choice === 'keep-disk') {
-      const reloaded = await reload(session, transport);
+      const reloaded = await reload(session, transport, { discardJournal: true });
       return { status: 'disk', session: reloaded, discarded: kept };
     }
     if (choice === 'keep-mine') {
@@ -453,6 +519,7 @@
     conflictPath,
     keepCopy,
     reload,
+    journalDraft,
     journal,
     resolveJournal,
     revisionOf,

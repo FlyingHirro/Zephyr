@@ -289,3 +289,35 @@ ro.nudge(40, 0);
 check('the board is editable again when the write lands', ro.getData().nodes[0].x === 180);
 
 
+
+// The board's own top-level fields, and edges written the standard way, have to survive
+// the editor. A review found document metadata dropped on save, and a standard
+// fromNode/toNode edge left dangling when the node it pointed at was deleted.
+api.setData({
+    canvas: '1.0',
+    meta: { title: 'my custom board' },
+    nodes: [
+        { id: 'k1', type: 'text', x: 0, y: 0, width: 120, height: 60, text: 'One' },
+        { id: 'k2', type: 'text', x: 300, y: 0, width: 120, height: 60, text: 'Two' }
+    ],
+    edges: [{ id: 'e1', fromNode: 'k1', toNode: 'k2' }]
+});
+check('document metadata survives loading', doc().meta && doc().meta.title === 'my custom board', JSON.stringify(doc()));
+check('the canvas version key survives loading', doc().canvas === '1.0');
+check('a standard edge is read', api.stats().edges === 1, `got ${api.stats().edges}`);
+
+api.select('k1');
+check('moving a node keeps the metadata', api.nudge(40, 0) && doc().meta?.title === 'my custom board', JSON.stringify(doc()));
+check('the move is recorded', doc().nodes.find(n => n.id === 'k1').x !== 0);
+
+api.removeNode('k1');
+check('deleting a node takes the standard edge with it', api.stats().edges === 0, `got ${api.stats().edges}`);
+check('no dangling edge is left to save', doc().edges.length === 0, JSON.stringify(doc().edges));
+check('metadata survives the deletion too', doc().meta?.title === 'my custom board' && doc().canvas === '1.0');
+
+// A node added by the editor keeps a document that still carries the file's fields.
+api.addNode('text', 0, 0);
+const shaped = doc();
+check('an edited board still carries its top-level fields',
+    shaped.meta?.title === 'my custom board' && shaped.canvas === '1.0', JSON.stringify(shaped));
+check('nodes and edges are still arrays', Array.isArray(shaped.nodes) && Array.isArray(shaped.edges));

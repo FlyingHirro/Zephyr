@@ -501,7 +501,12 @@
         function removeNode(id) {
             if (!editable()) { refuse(); return; }
             doc.nodes = doc.nodes.filter(n => n.id !== id);
-            doc.edges = doc.edges.filter(e => e.fromId !== id && e.toId !== id);
+            // Both spellings of an edge, or deleting a node leaves a standard
+            // fromNode/toNode edge dangling and the backend refuses the board.
+            doc.edges = doc.edges.filter(e => {
+                const [fromId, toId] = endsOf(e);
+                return fromId !== id && toId !== id;
+            });
             if (selected === id) selected = null;
             selEdge = null;
             draw();
@@ -511,7 +516,10 @@
         function addEdge(fromId, toId) {
             if (!editable()) { refuse(); return null; }
             if (!fromId || !toId || fromId === toId) return null;
-            if (doc.edges.some(e => e.fromId === fromId && e.toId === toId)) return null;
+            if (doc.edges.some(e => {
+                const [a, b] = endsOf(e);
+                return a === fromId && b === toId;
+            })) return null;
             const edge = { id: nextId('e'), fromId, toId, label: null, color: null };
             doc.edges.push(edge);
             selected = null;
@@ -531,7 +539,12 @@
         // document, including types and shapes this editor does not draw, so saving
         // an untouched board returns the same bytes it read.
         function setData(next) {
+            // Everything the file carries above the node list - the `canvas` version,
+            // a `meta` object, anything else - is kept as-is, so saving an untouched
+            // board returns the same shape it read.
+            const { nodes, edges, ...extra } = next || {};
             doc = {
+                ...extra,
                 nodes: (next.nodes || []).map((n, i) => {
                     const raw = { ...n };
                     raw.id = String(n.id ?? `n${i + 1}`);
@@ -556,7 +569,9 @@
 
         // Saving is not a rewrite either: every field the read kept goes back.
         function getData() {
+            const { nodes, edges, ...extra } = doc;
             return {
+                ...extra,
                 nodes: doc.nodes.map((n) => ({ ...n })),
                 edges: doc.edges.map((e) => ({ ...e }))
             };
