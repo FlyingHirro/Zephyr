@@ -40,8 +40,14 @@ MAX_CANVAS_LABEL = 200
 CANVAS_SHAPES = {"rounded", "square", "diamond", "ellipse", "hexagon"}
 CANVAS_NODE_TYPES = {"text", "shape", "link", "file", "group"}
 # A draft that could not be saved is journaled up to this size, one entry per file.
+# Same ceiling as lib.rs: a long note's draft is the reason the journal exists.
 JOURNAL_DIR = ".zephyr-journal"
-JOURNAL_MAX_BYTES = 1_000_000
+JOURNAL_MAX_BYTES = 4_000_000
+# Window-close guard, same states as lib.rs. The harness has no window, so the
+# close-request logic is mirrored here and reachable from the tests.
+CLOSE_IDLE = 0
+CLOSE_WAITING = 1
+CLOSE_AUTHORIZED = 2
 # How much of the outside version is handed back for a comparison.
 MAX_CONFLICT_PREVIEW = 200_000
 CONFLICT = "conflict"
@@ -57,7 +63,12 @@ MAX_GRAPH_EDGES = 8000
 GRAPH_CELL = 200.0
 GRAPH_REPULSION_RANGE2 = GRAPH_CELL * GRAPH_CELL
 
-state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": None}
+state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": None,
+         # lib.rs close_state, and how many close requests the page has been given.
+         "close_state": CLOSE_IDLE, "close_requests": 0,
+         # A dev-only delay for read_file/read_canvas, so a browser test can watch
+         # what happens while a document is still loading.
+         "slow_read_ms": 0}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
@@ -132,42 +143,65 @@ def write_via_temp(target: Path, tmp: Path, data: bytes, expected) -> None:
     os.replace(tmp, target)
 
 
-def conflict_outcome(disk: bytes, disk_rev: str, mine: str) -> dict:
+def conflict_outcome(disk: bytes, disk_rev: str, mine: str, journal_warning=None) -> dict:
     preview = disk.decode("utf-8", "replace")[:MAX_CONFLICT_PREVIEW]
+    message = (f"The file on disk changed since Zephyr read it. Nothing was written; "
+               f"your draft is in the editor, but the recovery copy failed: {journal_warning}"
+               if journal_warning else
+               "The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.")
     return {"status": CONFLICT, "revision": mine, "disk_revision": disk_rev,
-            "disk_content": preview,
-            "message": "The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.",
+            "disk_content": preview, "message": message,
             "bytes": len(disk), "mtime_ms": 0}
 
 
-def journal_path(target: Path) -> Path:
+def journal_path(target: Path):
+    """Mirror of lib.rs journal_path: the journal mirrors the vault's own layout, so
+    `Projects/Gamma.md` and `Projects-Gamma.md` keep separate recovery drafts."""
     try:
-        flat = str(target.relative_to(VAULT))
+        rel = target.resolve().relative_to(VAULT.resolve())
     except ValueError:
-        flat = target.name
-    return VAULT / JOURNAL_DIR / f"{flat.replace('/', '-').replace('\\', '-')}.zjournal"
+        return None
+    return Path(str(VAULT / JOURNAL_DIR / rel) + ".zjournal")
 
 
 def journal_write(target: Path, content: str, message: str) -> None:
     """Mirror of lib.rs journal_write: one entry per document, replaced by the next
-    failed save and removed once a save lands."""
+    failed save and removed once a save lands. A failure is raised, never swallowed -
+    "nothing was written" is a promise the user can check."""
     file = journal_path(target)
-    if len(content.encode("utf-8")) > JOURNAL_MAX_BYTES:
+    if file is None:
         return
-    (VAULT / JOURNAL_DIR).mkdir(parents=True, exist_ok=True)
+    size = len(content.encode("utf-8"))
+    if size > JOURNAL_MAX_BYTES:
+        raise ValueError(f"the draft is {size} bytes (max {JOURNAL_MAX_BYTES}), too big to journal")
+    file.parent.mkdir(parents=True, exist_ok=True)
     entry = {"path": str(target), "message": message, "saved_ms": now_ms(), "content": content}
-    file.write_text(json.dumps(entry), encoding="utf-8")
+    text = json.dumps(entry)
+    tmp = file.with_name(file.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+    try:
+        os.write(fd, text.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        os.replace(tmp, file)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def journal_read_at(target: Path):
     file = journal_path(target)
-    if not file.exists():
+    if file is None or not file.exists():
         return None
     return json.loads(file.read_text(encoding="utf-8"))
 
 
 def journal_clear(target: Path) -> None:
-    journal_path(target).unlink(missing_ok=True)
+    file = journal_path(target)
+    if file is not None:
+        file.unlink(missing_ok=True)
 
 
 def journal_entries() -> list[dict]:
@@ -175,7 +209,7 @@ def journal_entries() -> list[dict]:
     if not dir_.is_dir():
         return []
     out = []
-    for p in sorted(dir_.iterdir()):
+    for p in sorted(dir_.rglob("*.zjournal")):
         if not p.is_file():
             continue
         try:
@@ -193,13 +227,23 @@ def save_at(path: Path, content: str, expected) -> dict:
     try:
         disk = path.read_bytes()
     except FileNotFoundError:
+        # The file is gone but the draft is real: keep it, like lib.rs does.
+        try:
+            journal_write(path, content, "the file vanished before this save could land")
+            note = "Your draft is kept in .zephyr-journal/."
+        except (OSError, ValueError) as exc:
+            note = f"Your draft could not be journaled: {exc}"
         return {"status": "missing", "revision": mine, "disk_revision": None, "disk_content": None,
-                "message": f"There is no file at {path} anymore. Zephyr did not create one.",
+                "message": f"There is no file at {path} anymore. Zephyr did not create one. {note}",
                 "bytes": len(data), "mtime_ms": 0}
     disk_rev = revision_of(disk)
     if expected is not None and expected != disk_rev:
-        journal_write(path, content, "the file on disk changed before this save could land")
-        return conflict_outcome(disk, disk_rev, mine)
+        try:
+            journal_write(path, content, "the file on disk changed before this save could land")
+            warning = None
+        except (OSError, ValueError) as exc:
+            warning = str(exc)
+        return conflict_outcome(disk, disk_rev, mine, warning)
     if disk == data:
         journal_clear(path)
         return {"status": "saved", "revision": disk_rev, "disk_revision": disk_rev,
@@ -212,12 +256,19 @@ def save_at(path: Path, content: str, expected) -> dict:
     except ValueError as exc:
         tmp.unlink(missing_ok=True)
         if str(exc) == CONFLICT:
-            journal_write(path, content, "the file on disk changed before this save could land")
-            return conflict_outcome(disk, disk_rev, mine)
+            try:
+                journal_write(path, content, "the file on disk changed before this save could land")
+                warning = None
+            except (OSError, ValueError) as inner:
+                warning = str(inner)
+            return conflict_outcome(disk, disk_rev, mine, warning)
         raise
     except OSError as exc:
         tmp.unlink(missing_ok=True)
-        journal_write(path, content, f"could not replace {path}: {exc}")
+        try:
+            journal_write(path, content, f"could not replace {path}: {exc}")
+        except (OSError, ValueError) as inner:
+            raise ValueError(f"could not replace {path}: {exc} (and the recovery copy failed: {inner})") from exc
         raise
     journal_clear(path)
     state["dirty"] = True
@@ -1029,9 +1080,47 @@ def cmd_get_folder_metadata(args):
 
 
 def cmd_close_window(args):
-    """lib.rs closes the window once the page has resolved unsaved work. The harness
-    has no window, so it reports the request as honored."""
+    """Mirror of lib.rs close_window: only a close the page authorized goes through.
+    The harness has no window, so the guard state is what gets recorded."""
+    state["close_state"] = CLOSE_AUTHORIZED
     return None
+
+
+def cmd_close_cancel(args):
+    """Mirror of lib.rs close_cancel: the page gave up on this close, so the next
+    request is protected like the first."""
+    state["close_state"] = CLOSE_IDLE
+    return None
+
+
+def cmd_close_requested(args):
+    """Mirror of lib.rs's CloseRequested handler. An authorized close goes through;
+    everything else is deferred to the page, and a repeat while a dialog is open is
+    deferred again rather than slipping past."""
+    if state["close_state"] == CLOSE_AUTHORIZED:
+        return {"prevented": False, "emit": None}
+    state["close_state"] = CLOSE_WAITING
+    state["close_requests"] += 1
+    return {"prevented": True, "emit": "close-requested"}
+
+
+def cmd_harness_delay(args):
+    """Harness-only: make the next reads arrive late, so a test can observe the window
+    where a document is still loading."""
+    state["slow_read_ms"] = int(args.get("ms") or 0)
+    return state["slow_read_ms"]
+
+
+def cmd_journal_save(args):
+    """Mirror of lib.rs journal_save: keep a draft somewhere recoverable, deliberately,
+    and report a failure instead of swallowing it."""
+    with write_gate:
+        try:
+            journal_write(Path(args["path"]), args.get("content") or "",
+                          args.get("message") or "draft kept deliberately")
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "message": str(exc)}
+    return {"status": "ok", "message": None}
 
 
 def resolve_note(index: dict, root: Path, ident: str):
@@ -1094,6 +1183,25 @@ def cmd_create_file(args):
     if path.exists():
         raise ValueError("File already exists")
     return create_at(path, args.get("content") or "")
+
+
+def cmd_create_canvas(args):
+    """Mirror of lib.rs create_canvas: a new board is validated like a save is, so a
+    copy never lands as a file Zephyr refuses to open."""
+    doc = args.get("doc") or {}
+    problems, read_only = inspect_canvas(doc)
+    if read_only:
+        raise ValueError(
+            f"Zephyr cannot write this board safely: {problems[0] if problems else 'unsupported canvas'}")
+    text = json.dumps(doc, indent=2)
+    data = text.encode("utf-8")
+    if len(data) > MAX_CANVAS_BYTES:
+        raise ValueError(f"Canvas would be {len(data)} bytes (max {MAX_CANVAS_BYTES}); nothing was written")
+    path = Path(args["path"])
+    with write_gate:
+        if path.exists():
+            raise ValueError("File already exists")
+        return create_at(path, text)
 
 
 def cmd_journal_list(args):
@@ -1480,7 +1588,10 @@ COMMANDS = {
     "write_file": cmd_write_file,
     "delete_file": cmd_delete_file,
     "create_file": cmd_create_file,
+    "create_canvas": cmd_create_canvas,
+    "close_requested": cmd_close_requested,
     "journal_list": cmd_journal_list,
+    "journal_save": cmd_journal_save,
     "journal_read": cmd_journal_read,
     "journal_discard": cmd_journal_discard,
     "search_files": cmd_search_files,
@@ -1493,6 +1604,9 @@ COMMANDS = {
     "list_canvas": cmd_list_canvas,
     "get_folder_metadata": cmd_get_folder_metadata,
     "close_window": cmd_close_window,
+    "close_cancel": cmd_close_cancel,
+    # Harness-only, so a browser test can make a read arrive late.
+    "harness_delay": cmd_harness_delay,
     "save_attachment": cmd_save_attachment,
     "read_asset": cmd_read_asset,
     "graph_seed": cmd_graph_seed,
@@ -1579,6 +1693,12 @@ class Handler(BaseHTTPRequestHandler):
             fn = COMMANDS.get(cmd)
             if fn is None:
                 raise ValueError(f"Unknown command: {cmd}")
+            # A dev-only delay for reads, slept before the lock so a slow read does not
+            # block every other command. Browser tests use it to watch what happens
+            # while a document is still loading.
+            delay = state["slow_read_ms"] if cmd in ("read_file", "read_canvas") else 0
+            if delay:
+                time.sleep(delay / 1000.0)
             with lock:
                 result = fn(args)
             payload = {"ok": True, "result": result}

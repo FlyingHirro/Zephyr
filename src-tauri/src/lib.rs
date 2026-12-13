@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,7 +39,18 @@ const CANVAS_SHAPES: [&str; 5] = ["rounded", "square", "diamond", "ellipse", "he
 // Node types Zephyr can draw and write back byte-for-byte. Anything else is a problem.
 const CANVAS_NODE_TYPES: [&str; 5] = ["text", "shape", "link", "file", "group"];
 // A draft that could not be saved is journaled up to this size, one entry per file.
-const JOURNAL_MAX_BYTES: usize = 1_000_000;
+// A recovery draft is bigger than a conflict preview: losing the draft of a long
+// note is the whole point of the journal. Past this the draft is refused loudly
+// rather than silently dropped.
+const JOURNAL_MAX_BYTES: usize = 4_000_000;
+
+/// Window-close states. A boolean is not enough: cancelling a save must put the
+/// guard back, so the next close request gets the same protection.
+const CLOSE_IDLE: u8 = 0;
+/// A close request is being resolved by the page.
+const CLOSE_WAITING: u8 = 1;
+/// The page resolved unsaved work and asked to close; this one may go through.
+const CLOSE_AUTHORIZED: u8 = 2;
 // How much of the outside version is handed back for a comparison.
 const MAX_CONFLICT_PREVIEW: usize = 200_000;
 const CONFLICT: &str = "conflict";
@@ -427,9 +438,10 @@ pub struct AppState {
     gate: Mutex<()>,
     /// Counter for temporary-file names, so two saves never share one.
     tmp: AtomicU64,
-    /// Set on the first close request: the page gets a chance to flush, and a
-    /// second request from the user is honored so nobody is trapped in the window.
-    close_asked: AtomicBool,
+    /// Window-close guard: CLOSE_IDLE, CLOSE_WAITING or CLOSE_AUTHORIZED. Only a
+    /// close the page authorized goes through; cancelling or failing a save puts it
+    /// back to idle, so a second request is protected like the first.
+    close_state: AtomicU8,
     /// The folder picked in the native dialog, canonicalized. Only `open_vault`
     /// sets it, and every file command refuses paths outside it, so a script
     /// that got into the webview still cannot touch the rest of the disk.
@@ -589,14 +601,18 @@ fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str
     replace_file(target, tmp)
 }
 
-fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str) -> WriteOutcome {
+fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str, journal_warning: Option<String>) -> WriteOutcome {
     let preview: String = String::from_utf8_lossy(disk).chars().take(MAX_CONFLICT_PREVIEW).collect();
+    let message = match journal_warning {
+        Some(w) => format!("The file on disk changed since Zephyr read it. Nothing was written; your draft is in the editor, but the recovery copy failed: {w}"),
+        None => "The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.".to_string(),
+    };
     WriteOutcome {
         status: CONFLICT.to_string(),
         revision: mine.to_string(),
         disk_revision: Some(disk_rev.to_string()),
         disk_content: Some(preview),
-        message: Some("The file on disk changed since Zephyr read it. Nothing was written; your draft is kept.".to_string()),
+        message: Some(message),
         bytes: disk.len(),
         mtime_ms: 0,
     }
@@ -605,14 +621,11 @@ fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str) -> WriteOutcome {
 /// Where a draft that could not be written is kept: one entry per document,
 /// replaced by the next failed save and removed once a save lands.
 fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
-    // The vault is canonicalized and the page hands back the path as picked, so a
-    // prefix match can fail: the basename is good enough for a one-entry-per-file log.
-    let flat = target
-        .strip_prefix(vault)
-        .ok()
-        .map(|rel| rel.to_string_lossy().to_string())
-        .or_else(|| target.file_name().map(|n| n.to_string_lossy().to_string()))?;
-    Some(vault.join(JOURNAL_DIR).join(format!("{}.zjournal", flat.replace(['/', '\\'], "-"))))
+    // Mirror the vault's own layout inside the journal. Flatting `Projects/Gamma.md`
+    // to `Projects-Gamma.md` gave it the same entry as a note literally named
+    // `Projects-Gamma.md`, and saving one erased the other's recovery draft.
+    let rel = target.strip_prefix(vault).ok()?;
+    Some(PathBuf::from(format!("{}.zjournal", vault.join(JOURNAL_DIR).join(rel).display())))
 }
 
 fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
@@ -620,10 +633,28 @@ fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> R
     if content.len() > JOURNAL_MAX_BYTES {
         return Err(format!("the draft is {} bytes (max {JOURNAL_MAX_BYTES}), too big to journal", content.len()));
     }
-    fs::create_dir_all(vault.join(JOURNAL_DIR)).map_err(|e| e.to_string())?;
+    // The journal mirrors the vault, so the entry's own folder has to exist.
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
     let entry = JournalEntry { path: target.to_string_lossy().to_string(), message: message.to_string(), saved_ms: now_ms(), content: content.to_string() };
     let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
-    fs::write(&file, text).map_err(|e| format!("{}: {e}", file.display()))
+    // Write beside it and move in, like every other write: a half-written journal
+    // entry is a recovery copy nobody can read.
+    let tmp = file.with_extension("zjournal-tmp");
+    let mut handle = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    handle.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    handle.sync_all().map_err(|e| format!("{}: {e}", tmp.display()))?;
+    drop(handle);
+    fs::rename(&tmp, &file).map_err(|e| {
+        fs::remove_file(&tmp).ok();
+        format!("{}: {e}", file.display())
+    })
 }
 
 fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<JournalEntry>, String> {
@@ -674,6 +705,25 @@ fn journal_read(path: String, state: tauri::State<'_, AppState>) -> Result<Optio
     journal_read_at(&vault, &vault_path(&state, &path)?)
 }
 
+/// Keep a draft somewhere recoverable, on purpose. Used when a dirty document is
+/// about to be moved to the trash: the draft survives the move.
+#[derive(Serialize)]
+struct JournalOutcome {
+    status: String,
+    message: Option<String>,
+}
+
+#[tauri::command]
+fn journal_save(path: String, content: String, message: Option<String>, state: tauri::State<'_, AppState>) -> Result<JournalOutcome, String> {
+    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let target = vault_path(&state, &path)?;
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    match journal_write(&vault, &target, &content, message.as_deref().unwrap_or("draft kept deliberately")) {
+        Ok(()) => Ok(JournalOutcome { status: "ok".to_string(), message: None }),
+        Err(e) => Ok(JournalOutcome { status: "blocked".to_string(), message: Some(e) }),
+    }
+}
+
 /// Drops the journaled draft for one file: the user chose to throw it away.
 #[tauri::command]
 fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
@@ -690,12 +740,18 @@ fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expec
     let disk = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The file is gone but the draft is real: keep it, or the draft dies with
+            // the answer.
+            let note = match journal_write(vault, path, content, "the file vanished before this save could land") {
+                Ok(()) => "Your draft is kept in .zephyr-journal/.".to_string(),
+                Err(j) => format!("Your draft could not be journaled: {j}"),
+            };
             return Ok(WriteOutcome {
                 status: "missing".to_string(),
                 revision: mine,
                 disk_revision: None,
                 disk_content: None,
-                message: Some(format!("There is no file at {} anymore. Zephyr did not create one.", path.display())),
+                message: Some(format!("There is no file at {} anymore. Zephyr did not create one. {note}", path.display())),
                 bytes: bytes.len(),
                 mtime_ms: 0,
             });
@@ -704,8 +760,10 @@ fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expec
     };
     let disk_rev = revision_of(&disk);
     if expected.is_some() && expected != Some(disk_rev.as_str()) {
-        journal_write(vault, path, content, "the file on disk changed before this save could land").ok();
-        return Ok(conflict_outcome(&disk, &disk_rev, &mine));
+        // A failed recovery copy is reported, not swallowed: "nothing was written" is
+        // a promise the user is entitled to check.
+        let warning = journal_write(vault, path, content, "the file on disk changed before this save could land").err();
+        return Ok(conflict_outcome(&disk, &disk_rev, &mine, warning));
     }
     if disk == bytes {
         journal_clear(vault, path);
@@ -716,11 +774,14 @@ fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expec
     let tmp = parent.join(tmp_name(path, state.tmp.fetch_add(1, Ordering::Relaxed)));
     if let Err(e) = write_via_temp(path, &tmp, bytes, expected) {
         fs::remove_file(&tmp).ok();
-        journal_write(vault, path, content, &e).ok();
+        let warning = journal_write(vault, path, content, &e).err();
         if e.starts_with(CONFLICT) {
-            return Ok(conflict_outcome(&disk, &disk_rev, &mine));
+            return Ok(conflict_outcome(&disk, &disk_rev, &mine, warning));
         }
-        return Err(e);
+        return Err(match warning {
+            Some(w) => format!("{e} (and the recovery copy failed: {w})"),
+            None => e,
+        });
     }
     journal_clear(vault, path);
     *state.dirty.lock().map_err(|e| e.to_string())? = true;
@@ -1338,6 +1399,26 @@ fn create_file(
     create_at(&state, &path, &content.unwrap_or_default())
 }
 
+/// A brand-new board, validated like a save is. Going through `create_file` would
+/// write a board Zephyr refuses to open - a dangling edge, an unsupported node - and
+/// the recovery action would hand back something unreadable.
+#[tauri::command]
+fn create_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>) -> Result<WriteOutcome, String> {
+    create_canvas_at(&state, &vault_path(&state, &path)?, doc)
+}
+
+fn create_canvas_at(state: &AppState, path: &Path, doc: CanvasDoc) -> Result<WriteOutcome, String> {
+    let json = serialize_canvas(&doc)?;
+    if json.len() > MAX_CANVAS_BYTES {
+        return Err(format!("this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it", json.len()));
+    }
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    if path.exists() {
+        return Err("File already exists".to_string());
+    }
+    create_at(state, path, &json)
+}
+
 /// Exclusive creation: `create_new` means the file is never overwritten, and the
 /// bytes are flushed and synced before the outcome is reported.
 fn create_at(state: &AppState, path: &Path, text: &str) -> Result<WriteOutcome, String> {
@@ -1402,11 +1483,30 @@ fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String
     Ok(trash.to_string_lossy().to_string())
 }
 
-/// Closes the window once the page has resolved unsaved work. The page calls this;
-/// a close the user asks for a second time is honored by the window event in `run`.
+/// Decide a close request: only a close the page authorized goes through. Returns
+/// true when the request is deferred to the page, which also gets a fresh event so a
+/// dialog it is still showing can be found again.
+fn close_deferred(state: &AppState) -> bool {
+    if state.close_state.load(Ordering::Acquire) == CLOSE_AUTHORIZED {
+        return false;
+    }
+    state.close_state.store(CLOSE_WAITING, Ordering::Release);
+    true
+}
+
+/// Tells the window guard that the page gave up on this close: a cancelled dialog or
+/// a failed save must not leave the next close request unprotected.
+#[tauri::command]
+fn close_cancel(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    state.close_state.store(CLOSE_IDLE, Ordering::Release);
+    Ok(())
+}
+
+/// Closes the window once the page has resolved unsaved work. Only this path
+/// authorizes a close; every other request is deferred to the page.
 #[tauri::command]
 fn close_window(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    state.close_asked.store(true, Ordering::Relaxed);
+    state.close_state.store(CLOSE_AUTHORIZED, Ordering::Release);
     // The page has resolved its unsaved work, so closing is safe. Tauri hands out
     // the windows as a map; whichever one this is, it closes.
     let windows = app.webview_windows();
@@ -2603,19 +2703,19 @@ pub fn run() {
                 eprintln!("zephyr-startup-probe: page loaded");
             }
         })
-        // A close request goes to the page first: Zephyr flushes unsaved work and
-        // answers with close_window. A second request is honored, so a save that
-        // cannot land never traps anyone in the window.
+        // A close request goes to the page first: Zephyr resolves unsaved work and
+        // answers with close_window. Only that authorized close goes through. Any other
+        // request is deferred again - including a repeat while a dialog is open, which
+        // re-emits so the dialog can be found - so cancelling a save cannot leave the
+        // next close unprotected.
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let already_asked = window.state::<AppState>().close_asked.swap(true, Ordering::Acquire);
-                if already_asked {
+                let state = window.state::<AppState>();
+                if !close_deferred(&state) {
                     return;
                 }
                 api.prevent_close();
                 let _ = window.app_handle().emit("close-requested", ());
-                // The page answers with close_window once it has flushed; if it never
-                // does, the user's next request closes the window anyway.
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -2628,8 +2728,11 @@ pub fn run() {
             write_file,
             delete_file,
             create_file,
+            create_canvas,
+            close_cancel,
             journal_list,
             journal_read,
+            journal_save,
             journal_discard,
             search_files,
             vault_index,
@@ -3609,6 +3712,113 @@ mod tests {
         assert!(journal_read_at(&vault, &vault.join("Alpha.md")).unwrap().is_none());
         let err = journal_write(&vault, &vault.join("Alpha.md"), &"x".repeat(JOURNAL_MAX_BYTES + 1), "too big").unwrap_err();
         assert!(err.contains("too big to journal"), "{err}");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn recovery_drafts_mirror_the_vault_layout() {
+        // `Projects/Gamma.md` and `Projects-Gamma.md` are two documents. Flattening the
+        // path gave them one journal entry, so saving one erased the other's draft.
+        let root = temp_vault("journal-shape");
+        write(&root.join("Projects/Gamma.md"), "nested\n");
+        write(&root.join("Projects-Gamma.md"), "flat\n");
+        let vault = root.canonicalize().unwrap();
+        let nested = vault.join("Projects/Gamma.md");
+        let flat = vault.join("Projects-Gamma.md");
+        assert_ne!(journal_path(&vault, &nested), journal_path(&vault, &flat));
+        journal_write(&vault, &nested, "nested draft\n", "disk changed").unwrap();
+        journal_write(&vault, &flat, "flat draft\n", "disk changed").unwrap();
+        assert_eq!(journal_entries(&vault).len(), 2, "one entry per document");
+
+        // A save of the flat note clears its own journal and must leave the other alone.
+        let state = vault_state(&root);
+        assert_eq!(save_at(&state, &flat, "flat now\n", None).unwrap().status, "saved");
+        let listed = journal_entries(&vault);
+        assert_eq!(listed.len(), 1, "the nested draft vanished: {listed:?}");
+        assert_eq!(listed[0].content, "nested draft\n");
+        assert!(journal_read_at(&vault, &nested).unwrap().is_some());
+        assert!(journal_read_at(&vault, &flat).unwrap().is_none());
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_vanished_file_still_keeps_its_draft() {
+        let root = temp_vault("vanished-journal");
+        let note = root.join("Alpha.md");
+        write(&note, "one\n");
+        let state = vault_state(&root);
+        fs::remove_file(&note).unwrap();
+        let gone = save_at(&state, &note, "my draft\n", Some(&revision_of(b"one\n"))).unwrap();
+        assert_eq!(gone.status, "missing");
+        assert!(gone.message.as_deref().unwrap().contains(".zephyr-journal"),
+                "the answer never said where the draft went: {:?}", gone.message);
+        let vault = root.canonicalize().unwrap();
+        let kept = journal_read_at(&vault, &note).unwrap().expect("the draft was thrown away");
+        assert_eq!(kept.content, "my draft\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_conflict_reports_a_recovery_copy_that_failed() {
+        let root = temp_vault("journal-fails");
+        let note = root.join("Alpha.md");
+        write(&note, "one\n");
+        let state = vault_state(&root);
+        let vault = root.canonicalize().unwrap();
+        // The journal entry's own path is a directory, so nothing can be written there.
+        fs::create_dir_all(vault.join(JOURNAL_DIR).join("Alpha.md.zjournal")).unwrap();
+        let clash = save_at(&state, &note, "mine\n", Some(&revision_of(b"other\n"))).unwrap();
+        assert_eq!(clash.status, "conflict");
+        assert!(clash.message.as_deref().unwrap().contains("recovery copy failed"),
+                "a swallowed journal error: {:?}", clash.message);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_close_only_slips_past_when_the_page_authorised_it() {
+        let state = AppState::default();
+        assert_eq!(state.close_state.load(Ordering::Acquire), CLOSE_IDLE);
+        // First request: deferred to the page.
+        assert!(close_deferred(&state));
+        assert_eq!(state.close_state.load(Ordering::Acquire), CLOSE_WAITING);
+        // The user cancelled the dialog: a second request is deferred too, not waved
+        // through the way the old boolean did.
+        state.close_state.store(CLOSE_IDLE, Ordering::Release);
+        assert!(close_deferred(&state));
+        // A failed save is the same story: still idle, still protected.
+        state.close_state.store(CLOSE_IDLE, Ordering::Release);
+        assert!(close_deferred(&state));
+        // Only the close the page resolved and asked for goes through.
+        state.close_state.store(CLOSE_AUTHORIZED, Ordering::Release);
+        assert!(!close_deferred(&state));
+    }
+
+    #[test]
+    fn a_new_canvas_is_checked_before_it_is_written() {
+        let root = temp_vault("create-canvas");
+        let state = vault_state(&root);
+        let board = root.canonicalize().unwrap().join("Board.canvas");
+        let dangling: CanvasDoc = serde_json::from_value(serde_json::json!({
+            "canvas": "1.0",
+            "meta": { "title": "mine" },
+            "nodes": [{ "id": "a", "type": "text", "x": 0, "y": 0, "width": 80, "height": 40, "text": "hi" }],
+            "edges": [{ "id": "e", "fromNode": "a", "toNode": "ghost" }],
+        }))
+        .unwrap();
+        assert!(create_canvas_at(&state, &board, dangling).is_err());
+        assert!(!board.exists(), "an invalid board was written anyway");
+
+        let good: CanvasDoc = serde_json::from_value(serde_json::json!({
+            "canvas": "1.0",
+            "meta": { "title": "mine" },
+            "nodes": [{ "id": "a", "type": "text", "x": 0, "y": 0, "width": 80, "height": 40, "text": "hi" }],
+            "edges": [],
+        }))
+        .unwrap();
+        assert_eq!(create_canvas_at(&state, &board, good.clone()).unwrap().status, "created");
+        let text = fs::read_to_string(&board).unwrap();
+        assert!(text.contains("\"title\": \"mine\""), "top-level metadata was dropped: {text}");
+        assert!(create_canvas_at(&state, &board, good).is_err(), "a second create is not an overwrite");
         fs::remove_dir_all(&root).ok();
     }
 }

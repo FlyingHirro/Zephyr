@@ -3,15 +3,25 @@
 The Node files are the real checks on the frontend: `documents.test.mjs` owns the save
 engine, `canvas.test.mjs` owns lossless board reads and read-only protection, and
 `qol.test.mjs` owns the single navigation path. This test reads their source (so a
-deleted check is visible in the failure message) and runs them with the same runner a
-developer would use, `node --test tests/`.
+deleted check is visible in the failure message) and runs them the way a developer
+would.
+
+The runner names the files rather than a directory: on Node 24.22.3 `node --test tests/`
+matches no test files and exits 1, while `node --test <file>...` runs them. Naming them
+also means a suite that is renamed or deleted fails here instead of vanishing.
 """
 import subprocess
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-NODE_SUITES = ["tests/documents.test.mjs", "tests/canvas.test.mjs", "tests/qol.test.mjs"]
+NODE_FILES = [
+    "tests/documents.test.mjs",
+    "tests/canvas.test.mjs",
+    "tests/graph.test.mjs",
+    "tests/markdown.test.mjs",
+    "tests/qol.test.mjs",
+]
 
 # Claims that must exist in the suites, so a deleted check cannot pass silently.
 REQUIRED = {
@@ -20,37 +30,56 @@ REQUIRED = {
         "bytes typed while a write is in flight stay unsaved",
         "a vault switch drops every session, timer and believed version",
         "flush moves every document in order and stops at a conflict",
+        # The reliability review's fixes, claimed in the suite that owns them.
+        "a note that came off disk with CRLF goes back with CRLF",
+        "a keystroke moves the edit counter, not a content hash",
+        "flush waits for a write already in flight instead of retrying it",
+        "an overwrite authorizes the version the user was shown",
+        "a plain re-read keeps the recovery draft",
+        "a canvas copy goes through the validating creator",
     ],
     "tests/canvas.test.mjs": [
         "a field the editor does not draw survives the round trip",
         "an edge spelled fromNode/toNode is read",
         "nothing on a read-only board moves",
         "geometry is kept raw, not clamped",
+        "document metadata survives loading",
+        "deleting a node takes the standard edge with it",
     ],
     "tests/qol.test.mjs": [
         "one navigation path opens a note or a canvas and refreshes every panel",
         "renaming updates the window title",
+    ],
+    "tests/graph.test.mjs": [
+        "a dangling edge is tolerated",
+        "pan leaves the layout alone",
+    ],
+    "tests/markdown.test.mjs": [
+        "wikilink element",
+        "task checked",
     ],
 }
 
 
 class NodeSuiteTest(unittest.TestCase):
     def test_node_suites_carry_the_p0_checks(self):
-        for name in NODE_SUITES:
+        for name in NODE_FILES:
             source = (ROOT / name).read_text(encoding="utf-8")
-            for claim in REQUIRED[name]:
+            for claim in REQUIRED.get(name, ()):
                 self.assertIn(claim, source, f"{name} no longer checks: {claim}")
 
     def test_node_suites_pass(self):
         try:
-            result = subprocess.run(["node", "--test", "tests/"], cwd=ROOT,
+            result = subprocess.run(["node", "--test", *NODE_FILES], cwd=ROOT,
                                     capture_output=True, text=True, timeout=300)
         except FileNotFoundError:
             self.fail("node is not installed; the frontend suites cannot run")
         self.assertEqual(result.returncode, 0,
-                         f"node --test tests/ failed:\n{result.stdout}\n{result.stderr}")
+                         f"node --test {' '.join(NODE_FILES)} failed:\n{result.stdout}\n{result.stderr}")
         self.assertIn("ℹ pass", result.stdout)
         self.assertIn("ℹ fail 0", result.stdout)
+        # Five suites, five files: an empty run is not a pass.
+        self.assertIn("ℹ tests", result.stdout)
 
 
 if __name__ == "__main__":

@@ -174,10 +174,12 @@ The harness is never part of the app build. **Every new or renamed Rust command 
 node tests/qol.test.mjs                     # 233 checks: slugs, fuzzy match, find/replace, editor edits, link completion, filters, prefs, panel widths, markup coupling, the spacing scale, every class being styled, table cells, frontmatter columns and sorting, kanban columns and 📅 dates
 node tests/markdown.test.mjs                # 81 checks: links, tasks, math, tables, mermaid, escaping, link safety, tags, frontmatter, heading anchors, kanban and calendar embeds
 node tests/graph.test.mjs                   # 57 checks: camera pan, zoom-to-cursor, fit, node drag, click-to-open, labels, hover, theme, the Rust backend contract (seed, held node, settling) and the local fallback
-node tests/canvas.test.mjs                  # 54 checks: corner resize, Shift+drag linking, edge select/delete, nudge, snap, colour, duplicate, link, lossless reads of foreign boards, read-only and write-in-flight protection
-node tests/documents.test.mjs               # 20 checks: the save engine — session-owned writes, edit counters, one write per document, conflicts, journal, recreate, copies, timers, flush
-python -m unittest tests.test_harness_ipc   # 44 tests against the harness mirror of lib.rs
-python -m unittest discover -s tests        # all Python tests
+node tests/canvas.test.mjs                  # 64 checks: corner resize, Shift+drag linking, edge select/delete, nudge, snap, colour, duplicate, link, lossless reads of foreign boards, read-only and write-in-flight protection, document metadata, node deletion taking its edges, validated copies
+node tests/documents.test.mjs               # 27 checks: the save engine — session-owned writes, edit counters, one write per document, conflicts, journal, recreate, copies, timers, flush, CRLF, overwrite authorizing the revision shown
+python -m unittest tests.test_harness_ipc   # 42 tests against the harness mirror of lib.rs
+python -m unittest tests.test_reliability_ipc # 7 tests: journal layout, journal errors, vanished-file drafts, canvas creation, the close guard
+python -m unittest tests.test_note_switch   # 7 Chromium checks: switching with a draft, a read-only board, the navigation lock, task ticks through the buffer, drafts in the trash, overwrite re-conflict, CRLF
+python -m unittest discover -s tests        # all Python tests (66: harness, reliability, Chromium layout, Chromium regression, the Node suites, the manifests)
 python dev/layout-check.py                  # 25 checks in real Chromium (needs playwright): the note filling its pane, zen stripping the chrome, the brand vs the vault buttons, hairline positions, dragging and clamping the bars, split view
 python -m unittest tests.test_layout_check  # the same Chromium checks, as a test that fails if any of them regress
 ```
@@ -187,7 +189,7 @@ The Node files are probes, not part of the app. `node tests/markdown.test.mjs` p
 The Rust side has its own unit tests:
 
 ```bash
-cargo test --lib    # 51 tests: link resolution, tags, cache freshness, vault scope, revisions from bytes, guarded saves and conflicts, temp-file replacement, the draft journal, recoverable delete, exclusive create, task edits that check version and text, canvas validation and read-only boards, CLI, frontmatter fields, 📅 due dates, attachments and asset limits, graph physics past the old cap, index/search throughput
+cargo test --lib    # 56 tests: link resolution, tags, cache freshness, vault scope, revisions from bytes, guarded saves and conflicts, temp-file replacement, the draft journal mirroring the vault layout, journal errors and vanished files, recoverable delete, exclusive create, canvas creation that validates, the three-state close guard, task edits that check version and text, canvas validation and read-only boards, CLI, frontmatter fields, 📅 due dates, attachments and asset limits, graph physics past the old cap, index/search throughput
 ```
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, the system `cc` on Linux/macOS. On a machine without the right toolchain it compiles and then stops at the link stage; `cargo check --all-targets` type-checks everything without linking.
@@ -199,7 +201,7 @@ cargo test --lib    # 51 tests: link resolution, tags, cache freshness, vault sc
 3. Click a `.md` file or a `.canvas`, or `Ctrl+K` to jump to a note; `Ctrl+D` draws a new canvas
 4. Write, search, link, tick tasks — done.
 
-Folders named `.git`, `node_modules`, `.obsidian`, `.trash`, `.attachments` and `.zephyr-journal` are skipped by the vault scan; pasted images live in `.attachments/` beside the note that references them, deleted files sit in `.trash/`, and a draft a save could not land sits in `.zephyr-journal/` until you resolve or discard it.
+Folders named `.git`, `node_modules`, `.obsidian`, `.trash`, `.attachments` and `.zephyr-journal` are skipped by the vault scan; pasted images live in `.attachments/` beside the note that references them, deleted files sit in `.trash/`, and a draft a save could not land sits in `.zephyr-journal/` until you resolve or discard it. The journal mirrors the vault's own layout, so `Projects/Gamma.md` and `Projects-Gamma.md` keep separate drafts.
 
 ## Performance
 

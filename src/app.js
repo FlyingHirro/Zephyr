@@ -74,7 +74,12 @@
         create: (req) => req.type === 'canvas'
             ? invoke('create_file', { path: req.path, content: JSON.stringify(req.doc) })
             : invoke('create_file', { path: req.path, content: req.content }),
+        // A new board goes through the canvas creator, which validates it. create_file
+        // would happily write a board with a dangling edge that Zephyr then refuses to
+        // open.
+        createCanvas: (req) => invoke('create_canvas', { path: req.path, doc: req.doc }),
         journalRead: (req) => invoke('journal_read', { path: req.path }),
+        journalWrite: (req) => invoke('journal_save', { path: req.path, content: req.content, message: req.message }),
         journalDiscard: (req) => invoke('journal_discard', { path: req.path }),
     };
     let navSeq = 0;      // a response is valid only for the navigation that asked for it
@@ -566,22 +571,36 @@
         if (!path) { fail('Nothing to open.'); return false; }
         if (!state.root) { fail('Open a vault folder first (Ctrl+O).'); return false; }
         const seq = ++navSeq;
-        if (!(await settleCurrent('switching documents'))) return false;
-        if (isStale(seq)) return false;
         const type = docs.typeOf(path);
-        let read;
+        let read = null;
+        // A navigation is a transition, so the editor and the board are locked for its
+        // whole duration: an edit typed into the document we are leaving while the next
+        // one is still being read would land in a session about to be closed, and its
+        // bytes would vanish on the way back.
+        lockEditor(true);
         try {
-            read = type === 'canvas'
-                ? await invoke('read_canvas', { path })
-                : await invoke('read_file', { path });
-        } catch (e) {
-            // A failed read leaves the old document exactly where it was: no blank
-            // editor, no lost draft, no half-open title.
-            if (!isStale(seq)) fail(e);
-            return false;
+            if (!(await settlePath(state.file, 'switching documents'))) return false;
+            if (isStale(seq)) return false;
+            try {
+                read = type === 'canvas'
+                    ? await invoke('read_canvas', { path })
+                    : await invoke('read_file', { path });
+            } catch (e) {
+                // A failed read leaves the old document exactly where it was: no blank
+                // editor, no lost draft, no half-open title.
+                if (!isStale(seq)) fail(e);
+                return false;
+            }
+            if (isStale(seq)) return false;
+            // The destination may still hold unsaved bytes from something else (a task
+            // tick on another note, a write that failed earlier). Resolve them before
+            // opening: docs.open would replace that session and drop its draft.
+            if (!(await settlePath(path, 'that document still has unsaved changes'))) return false;
+            if (isStale(seq)) return false;
+            closeCellEditor(false);
+        } finally {
+            lockEditor(false);
         }
-        if (isStale(seq)) return false;
-        closeCellEditor(false);
         const session = docs.open(path, type === 'canvas' ? read.doc : read.content,
             type === 'canvas'
                 ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
@@ -662,22 +681,30 @@
             : 'Opened');
     }
 
-    // While a write is in flight the document cannot be edited, so no bytes can
-    // arrive that the response does not describe.
+    // While a write or a navigation is in flight the document cannot be edited, so no
+    // bytes can arrive that the response does not describe. Locks are counted, not
+    // boolean: a navigation locks the transition, the save it performs locks its own
+    // write, and the inner one finishing must not unlock the outer one.
+    let lockDepth = 0;
     function lockEditor(on) {
-        editor.readOnly = on;
-        if (drawing) drawing.setLocked(on);
-        document.body.classList.toggle('writing', on);
+        lockDepth = Math.max(0, lockDepth + (on ? 1 : -1));
+        const locked = lockDepth > 0;
+        editor.readOnly = locked;
+        if (drawing) drawing.setLocked(locked);
+        document.body.classList.toggle('writing', locked);
     }
 
-    async function writeDocument(session) {
-        lockEditor(true);
+    // Locking is a transition tool, not a save tool: an ordinary autosave must not
+    // swallow keystrokes. The engine already keeps bytes typed during a write dirty.
+    async function writeDocument(session, options) {
+        const lock = !!(options && options.lock);
+        if (lock) lockEditor(true);
         try {
             const result = await docs.save(session, transport);
             if (result.status === 'saved') afterSave(session);
             return result;
         } finally {
-            lockEditor(false);
+            if (lock) lockEditor(false);
         }
     }
 
@@ -716,9 +743,10 @@
     }
 
     // Leaving a document: its pending write lands, or the user decides what happens
-    // to the draft. Nothing is thrown away silently.
-    async function settleCurrent(reason) {
-        const session = docs.current(state.file);
+    // to the draft. Nothing is thrown away silently. Any document can be settled, not
+    // just the one on screen, because navigation may be about to replace it.
+    async function settlePath(path, reason) {
+        const session = docs.current(path);
         if (!session) return true;
         if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') {
             return await resolveConflict(session);
@@ -730,7 +758,7 @@
             if (action.kind === 'discard') { docs.close(session.path); return true; }
         }
         docs.clearFlush(session);
-        const result = await writeDocument(session);
+        const result = await writeDocument(session, { lock: true });
         if (result.status === 'saved' || result.status === 'clean') {
             const left = docs.current(session.path);
             return !left || !left.dirty;
@@ -926,9 +954,18 @@
         if (closing) return;
         closing = true;
         try {
-            if (!(await settleEverything('Closing Zephyr'))) { notice('Still open: the unsaved draft is still here'); return; }
+            if (!(await settleEverything('Closing Zephyr'))) {
+                // Declined or failed: hand the window's guard back to idle, so the next
+                // close request gets the same protection instead of slipping past it.
+                await invoke('close_cancel').catch(() => {});
+                notice('Still open: the unsaved draft is still here');
+                return;
+            }
             await invoke('close_window');
-        } catch (e) { fail(e); } finally { closing = false; }
+        } catch (e) {
+            await invoke('close_cancel').catch(() => {});
+            fail(e);
+        } finally { closing = false; }
     }
 
     function updateEditorStats() {
@@ -2341,7 +2378,13 @@
     async function editTask(t, opts) {
         if (!state.root || !t || !t.file) { fail('Open a vault first (Ctrl+O).'); return false; }
         const session = docs.current(t.file);
-        if (t.file === state.file && session && session.dirty) {
+        // A tick in the note you are looking at always goes through the buffer, dirty
+        // or not: editing the file underneath an open editor is what lost unsaved
+        // paragraphs, and clicking a checkbox should mean the same thing whether the
+        // note was already dirty or not. Unresolved states go to the resolve flow, not
+        // to an edit layered on top of them.
+        if (t.file === state.file && session && !session.readOnly &&
+            (session.state === 'clean' || session.state === 'pending')) {
             const outcome = editActiveTask(t, opts);
             if (outcome === null) { await refresh(true); return false; }
             if (outcome === 'buffered') {
@@ -2349,7 +2392,8 @@
                 renderOutline();
                 updateEditorStats();
                 updateCaret();
-                notice('Changed in the buffer — it stays unsaved until the save lands');
+                notice(prefs.autosaveMs ? 'Changed in the buffer — it will be saved shortly'
+                    : 'Changed in the buffer — it stays unsaved until you save');
             } else {
                 notice('Already as it should be');
             }
@@ -2956,11 +3000,36 @@
 
     async function deleteFlow() {
         if (!state.file) { fail('Nothing open.'); return; }
-        const ok = await confirmBox('Move to trash',
-            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
-        if (!ok) return;
         const session = docs.current(state.file);
-        if (session) docs.clearFlush(session);
+        const unresolved = session && (session.dirty || session.state !== 'clean');
+        if (unresolved) {
+            // Trash only holds what was on disk. Say so and let the user pick where the
+            // draft goes, instead of promising that nothing is lost.
+            const action = await modalChoice('Move to trash', el('div', undefined,
+                `“${baseName(state.file)}” has unsaved changes. Moving it to .trash moves only the bytes on disk; the draft needs a decision.`),
+                [
+                    { kind: 'save', label: 'Save it, then move' },
+                    { kind: 'journal', label: 'Keep the draft in .zephyr-journal/, then move', danger: true },
+                    { kind: 'cancel', label: 'Cancel' },
+                ]);
+            if (!action || action.kind === 'cancel') return;
+            if (action.kind === 'save') {
+                if (!(await settleCurrent('moving to the trash'))) return;
+            } else {
+                const kept = await docs.journalDraft(session, transport,
+                    'draft kept when the file was moved to the trash');
+                if (kept.status !== 'journaled') {
+                    fail(`${kept.message || 'The draft could not be journaled'} — nothing was moved.`);
+                    return;
+                }
+            }
+        } else {
+            const ok = await confirmBox('Move to trash',
+                `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+            if (!ok) return;
+        }
+        const current = docs.current(state.file);
+        if (current) docs.clearFlush(current);
         try {
             const trash = await invoke('delete_file', { path: state.file });
             if (session) docs.close(session.path);
@@ -3401,7 +3470,15 @@
     }
     // The window is only closed once every unsaved document has been resolved.
     if (TAURI && TAURI.event && TAURI.event.listen) {
-        TAURI.event.listen('close-requested', () => { requestClose(); }).catch(() => {});
+        TAURI.event.listen('close-requested', () => {
+            // A close request while a dialog is already open points at the dialog that
+            // is there instead of stacking a second one behind it.
+            if (closing) {
+                if (!$('modal').classList.contains('hidden')) $('modal-ok').focus();
+                return;
+            }
+            requestClose();
+        }).catch(() => {});
     }
     if (TAURI && TAURI.event && TAURI.event.listen) {
         TAURI.event.listen('vault-changed', () => {

@@ -148,5 +148,157 @@ class CanvasProtectionTest(BrowserHarness):
                          f"the save still reached the backend: {requests}")
 
 
+class NavigationLockTest(BrowserHarness):
+    """The window the review found edits in: a document that is still loading. The
+    editor is locked for the whole transition, so no bytes can arrive that the
+    response does not describe."""
+
+    def invoke(self, page, cmd, args):
+        return page.evaluate("(a) => window.__TAURI__.core.invoke(a.cmd, a.args)",
+                             {"cmd": cmd, "args": args})
+
+    def test_nothing_is_typed_into_a_document_that_is_still_loading(self):
+        seen = {}
+
+        def body(page, root, expect):
+            # A read that arrives late is the window; 400ms makes it wide enough to see.
+            self.invoke(page, "harness_delay", {"ms": 400})
+            self.jump(page, "Alpha")
+            expect(self.editor(page)).to_have_value("old A")
+            page.clock.install()
+            page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
+            page.fill("#editor", "typed A")
+            expect(self.badge(page)).to_have_text("Unsaved…")
+            self.jump(page, "Beta")
+            # Locked while leaving Alpha and while Beta is still arriving.
+            expect(self.editor(page)).not_to_be_editable()
+            page.wait_for_timeout(700)
+            expect(self.editor(page)).to_be_editable()
+            expect(self.badge(page)).to_have_text("Opened")
+            expect(self.editor(page)).to_have_value("old B")
+            seen["alpha"] = (root / "Alpha.md").read_bytes()
+            seen["beta"] = (root / "Beta.md").read_bytes()
+            self.invoke(page, "harness_delay", {"ms": 0})
+            self.jump(page, "Alpha")
+            expect(self.editor(page)).to_have_value("typed A")
+
+        self.run_page({"Alpha.md": b"old A", "Beta.md": b"old B"}, body)
+        self.assertEqual(seen["alpha"], b"typed A", "the draft left with the note")
+        self.assertEqual(seen["beta"], b"old B", "Beta got a write it never asked for")
+
+
+class TaskBufferTest(BrowserHarness):
+    """A tick in the Tasks panel is an edit to the open note, so it goes through the
+    editor buffer: the file only changes when that document is saved."""
+
+    def test_a_tick_edits_the_buffer_and_writes_nothing_yet(self):
+        note = b"# Alpha\n\n- [ ] buy milk\n\nA paragraph typed but not saved.\n"
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.clock.install()
+            page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
+            page.fill("#editor", "# Alpha\n\n- [ ] buy milk\n\nLate paragraph\n")
+            page.click('button[data-tab="tasks"]')
+            page.wait_for_selector(".task-row")
+            page.click(".task-row")
+            expect(self.editor(page)).to_have_value("# Alpha\n\n- [x] buy milk\n\nLate paragraph\n")
+            expect(self.badge(page)).to_have_text("Unsaved…")
+            seen["disk_before"] = (root / "Alpha.md").read_bytes()
+            page.keyboard.press("Control+s")
+            page.wait_for_timeout(500)
+            seen["disk_after"] = (root / "Alpha.md").read_bytes()
+
+        requests = self.run_page({"Alpha.md": note}, body,
+                                 watch=("apply_task_edit", "write_file"))
+        self.assertEqual(seen["disk_before"], note,
+                         "the tick rewrote the file underneath the editor")
+        self.assertEqual(seen["disk_after"], b"# Alpha\n\n- [x] buy milk\n\nLate paragraph\n",
+                         "the tick never reached the disk")
+        self.assertEqual([cmd for cmd, _ in requests], ["write_file"],
+                         f"the save went through the wrong door: {requests}")
+
+
+class TrashDraftTest(BrowserHarness):
+    """Moving an unsaved note to the trash asks first, and offers to keep the draft."""
+
+    def invoke(self, page, cmd, args):
+        return page.evaluate("(a) => window.__TAURI__.core.invoke(a.cmd, a.args)",
+                             {"cmd": cmd, "args": args})
+
+    def test_a_dirty_draft_is_offered_and_kept(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.clock.install()
+            page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
+            page.fill("#editor", "a draft nobody saved\n")
+            page.click("#delete-file")
+            expect(page.locator("#modal-title")).to_have_text("Move to trash")
+            expect(page.locator("#modal-body")).to_contain_text("unsaved changes")
+            page.locator("#modal-extra button", has_text="Keep the draft").click()
+            page.wait_for_timeout(600)
+            seen["trash"] = (root / ".trash" / "Alpha.md").read_bytes()
+            seen["journal"] = self.invoke(page, "journal_read", {"path": str(root / "Alpha.md")})
+            seen["vault"] = (root / "Alpha.md").exists()
+
+        self.run_page({"Alpha.md": b"old A\n"}, body)
+        self.assertFalse(seen["vault"], "the note is still in the vault")
+        self.assertEqual(seen["trash"], b"old A\n", "the file on disk is what should move")
+        self.assertIsNotNone(seen["journal"], "the draft was thrown away with the file")
+        self.assertEqual(seen["journal"]["content"], "a draft nobody saved\n")
+
+
+class ConflictOverwriteTest(BrowserHarness):
+    """Overwrite authorizes the version the dialog showed. If the disk moved again
+    while the dialog was open, the overwrite conflicts again instead of replacing
+    something nobody saw."""
+
+    def test_overwrite_only_replaces_the_version_the_user_saw(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.fill("#editor", "my draft\n")
+            (root / "Alpha.md").write_text("outside B\n", encoding="utf-8")
+            page.keyboard.press("Control+s")
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+            # The disk moves again while the dialog is open.
+            (root / "Alpha.md").write_text("outside C\n", encoding="utf-8")
+            page.locator("#modal-extra button", has_text="Overwrite the disk").click()
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+            seen["mid"] = (root / "Alpha.md").read_text(encoding="utf-8")
+            page.locator("#modal-extra button", has_text="Overwrite the disk").click()
+            page.wait_for_timeout(600)
+            seen["final"] = (root / "Alpha.md").read_text(encoding="utf-8")
+
+        self.run_page({"Alpha.md": b"outside A\n"}, body)
+        self.assertEqual(seen["mid"], "outside C\n", "an unseen version was replaced")
+        self.assertEqual(seen["final"], "my draft\n", "the deliberate overwrite never landed")
+
+
+class LineEndingTest(BrowserHarness):
+    """A textarea only ever holds LF. A note that came off disk with CRLF has to go
+    back with CRLF, or typing in it rewrites every line."""
+
+    def test_editing_a_crlf_note_keeps_crlf_on_disk(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Beta")
+            expect(self.editor(page)).to_have_value("one\ntwo\n")
+            page.clock.install()
+            page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
+            page.fill("#editor", "one\nthree\n")
+            page.keyboard.press("Control+s")
+            page.wait_for_timeout(500)
+            seen["disk"] = (root / "Beta.md").read_bytes()
+
+        self.run_page({"Beta.md": b"one\r\ntwo\r\n"}, body)
+        self.assertEqual(seen["disk"], b"one\r\nthree\r\n", "the file was flattened")
+
+
 if __name__ == "__main__":
     unittest.main()
