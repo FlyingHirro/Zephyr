@@ -141,6 +141,10 @@
       // The write currently in flight, so a flush can wait for it instead of
       // hammering save() and starving the event loop.
       writePromise: null,
+      // The autosave the caller armed. Kept on the session so a write that lands
+      // while newer keystrokes exist can re-arm it instead of leaving autosave dead.
+      autosaveMs: info.autosaveMs || 0,
+      autosaveFn: info.autosaveFn || null,
     };
     sessions.set(key, session);
     return session;
@@ -204,6 +208,41 @@
     return session;
   }
 
+  /// The autosave timer, owned by the session: an edit arms it, and settle() re-arms
+  // it when a write landed while newer bytes existed. Without that re-arm, a keystroke
+  // during a write leaves the document dirty with no timer behind it, and autosave
+  // quietly stops.
+  function armAutosave(session, fn, ms) {
+    if (!session) return null;
+    session.autosaveFn = fn;
+    session.autosaveMs = ms || 0;
+    if (session.autosaveMs && session.dirty && !session.readOnly && !session.writing) {
+      armFlush(session, fn, session.autosaveMs);
+    } else {
+      clearFlush(session);
+    }
+    return session;
+  }
+
+  /// "Throw the draft away", decided by the user: the draft is dropped, the session
+  // stays open and savable. Closing a session is not a way to discard a draft - it
+  // would leave an editable editor with nothing behind it.
+  function discard(session) {
+    if (!session) return null;
+    clearFlush(session);
+    // "Throw it away" means the draft is gone: the buffer goes back to the version
+    // Zephyr last wrote, but the document stays open, so Ctrl+S still has a target and
+    // the editor is not a blank box with nothing behind it.
+    session.content = session.snapshot;
+    session.edits = session.savedEdits;
+    session.dirty = false;
+    session.state = 'clean';
+    session.savedAt = null;
+    session.lastError = null;
+    session.conflictRevision = null;
+    return session;
+  }
+
   // The payload carries the destination and the bytes together, plus the document
   // type, so a transport can never be handed the wrong kind of body.
   function payload(session, expected) {
@@ -230,6 +269,11 @@
       session.dirty = session.edits !== sentEdits;
       session.state = session.dirty ? 'pending' : 'clean';
       clearFlush(session);
+      // `again` has to be acted on: the keystrokes that arrived during this write need
+      // a timer, or autosave stops with the draft sitting in memory forever.
+      if (session.dirty && session.autosaveMs && session.autosaveFn && !session.readOnly) {
+        armFlush(session, session.autosaveFn, session.autosaveMs);
+      }
       return { status: 'saved', revision, path: session.path, again: session.dirty };
     }
     if (status === 'conflict') {
@@ -336,8 +380,22 @@
         // the flush is waiting on.
         if (session.writing && session.writePromise) {
           moved = true;
-          await session.writePromise;
-          continue;
+          // A write that rejects is a stuck document, not an exception to propagate:
+          // the caller (a window close) must still get a clean answer and unlock.
+          try {
+            await session.writePromise;
+            // Look again in the next pass: the write has answered, but its settle may
+            // not have run yet, and treating a still-busy document as stuck here would
+            // retry it.
+            continue;
+          } catch (err) {
+            session.writing = false;
+            session.writePromise = null;
+            session.state = 'blocked';
+            session.lastError = (err && err.message) || String(err);
+            stuck.add(session.path);
+            continue;
+          }
         }
         if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked' || !session.dirty) {
           stuck.add(session.path);
@@ -439,12 +497,74 @@
     return { status: 'missing', message: session.lastError, path: session.path };
   }
 
+  /// What a conflict has to remember: the disk version the user is being shown, so an
+  // overwrite authorizes that version and no other. Both entry points - a failed save
+  // and the "changed on disk" badge - go through here.
+  function conflictFrom(session, read, message) {
+    if (!session) return null;
+    session.state = 'conflict';
+    session.diskRevision = read && read.revision != null ? String(read.revision) : session.diskRevision;
+    session.conflictRevision = session.diskRevision;
+    session.diskContent = read
+      ? (session.type === 'canvas' ? JSON.stringify(read.doc) : read.content)
+      : session.diskContent;
+    session.lastError = message || 'the file on disk changed since Zephyr read it';
+    clearFlush(session);
+    return session;
+  }
+
+  /// Enter conflict resolution from the badge or the watcher: read what is on disk
+  // right now and record it, so the dialog compares real versions and an overwrite
+  // carries the revision the user agreed to replace. Without this the badge path
+  // overwrote with expectedRevision null and replaced bytes nobody had seen.
+  async function markConflict(session, transport, message) {
+    if (!session) return null;
+    if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') return session;
+    if (session.readOnly) return session;
+    let read;
+    try {
+      read = await transport.read({ path: session.path });
+    } catch (err) {
+      session.state = 'blocked';
+      session.lastError = (err && err.message) || String(err);
+      return session;
+    }
+    if (!read) {
+      session.state = 'blocked';
+      session.lastError = 'the file could not be read';
+      return session;
+    }
+    // The disk may agree after all (the watcher raced a save of ours). Then there is
+    // nothing to resolve.
+    if (read.revision != null && String(read.revision) === session.diskRevision && !session.dirty) {
+      clearFlush(session);
+      return session;
+    }
+    return conflictFrom(session, read, message);
+  }
+
   /// Reads the disk again and adopts it: the draft is dropped, deliberately, and the
   /// session is rebuilt rather than patched, so nothing stale survives the reload.
+  /// The session identity and edit counter are captured before the read: bytes typed
+  /// while the disk was being read are newer than anything this response describes,
+  /// so they are kept and the document goes to conflict resolution instead of being
+  /// overwritten by the version that arrived.
   async function reload(session, transport, options) {
-    if (!session) return null;
-    const read = await transport.read({ path: session.path });
-    if (!read) return session;
+    if (!session) return { status: 'blocked', session: null, message: 'no document is open' };
+    const capturedId = session.id;
+    const capturedEdits = session.edits;
+    let read;
+    try {
+      read = await transport.read({ path: session.path });
+    } catch (err) {
+      return { status: 'blocked', session, message: (err && err.message) || String(err) };
+    }
+    if (!read) return { status: 'blocked', session, message: 'the file could not be read' };
+    const live = current(session.path);
+    if (!live || live !== session || live.id !== capturedId || live.edits !== capturedEdits) {
+      if (live) conflictFrom(live, read, 'you typed while the outside version was arriving');
+      return { status: 'conflict', session: live || session };
+    }
     const meta = session.type === 'canvas'
       ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
       : { type: 'note', revision: read.revision, eol: read.eol, final_newline: read.final_newline };
@@ -454,7 +574,7 @@
     if (options && options.discardJournal && transport.journalDiscard) {
       await transport.journalDiscard({ path: session.path });
     }
-    return next;
+    return { status: 'reloaded', session: next };
   }
 
   /// Put the current draft somewhere recoverable, deliberately. Used when a dirty
@@ -485,8 +605,11 @@
     if (!session) return { status: 'blocked', message: 'no document is open' };
     const kept = await journal(session, transport);
     if (choice === 'keep-disk') {
-      const reloaded = await reload(session, transport, { discardJournal: true });
-      return { status: 'disk', session: reloaded, discarded: kept };
+      const outcome = await reload(session, transport, { discardJournal: true });
+      if (outcome.status !== 'reloaded') {
+        return { status: 'blocked', message: outcome.message || 'you typed while the disk version was arriving', session: outcome.session };
+      }
+      return { status: 'disk', session: outcome.session, discarded: kept };
     }
     if (choice === 'keep-mine') {
       const result = await overwrite(session, transport);
@@ -514,7 +637,11 @@
     clearFlush,
     closeAll,
     markMissing,
+    markConflict,
+    conflictFrom,
+    discard,
     recreate,
+    armAutosave,
     compare,
     conflictPath,
     keepCopy,

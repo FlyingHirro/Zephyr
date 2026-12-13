@@ -579,7 +579,8 @@
         // bytes would vanish on the way back.
         lockEditor(true);
         try {
-            if (!(await settlePath(state.file, 'switching documents'))) return false;
+            const leaving = docs.current(state.file);
+            if (leaving && !(await settlePath(leaving, 'switching documents'))) return false;
             if (isStale(seq)) return false;
             try {
                 read = type === 'canvas'
@@ -587,15 +588,18 @@
                     : await invoke('read_file', { path });
             } catch (e) {
                 // A failed read leaves the old document exactly where it was: no blank
-                // editor, no lost draft, no half-open title.
+                // editor, no lost draft, no half-open title. The badge is repainted, so
+                // it cannot claim a state the session no longer has.
                 if (!isStale(seq)) fail(e);
+                refreshSaveBadge();
                 return false;
             }
             if (isStale(seq)) return false;
             // The destination may still hold unsaved bytes from something else (a task
             // tick on another note, a write that failed earlier). Resolve them before
             // opening: docs.open would replace that session and drop its draft.
-            if (!(await settlePath(path, 'that document still has unsaved changes'))) return false;
+            const destination = docs.current(path);
+            if (destination && !(await settlePath(destination, 'that document still has unsaved changes'))) return false;
             if (isStale(seq)) return false;
             closeCellEditor(false);
         } finally {
@@ -745,8 +749,7 @@
     // Leaving a document: its pending write lands, or the user decides what happens
     // to the draft. Nothing is thrown away silently. Any document can be settled, not
     // just the one on screen, because navigation may be about to replace it.
-    async function settlePath(path, reason) {
-        const session = docs.current(path);
+    async function settlePath(session, reason) {
         if (!session) return true;
         if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') {
             return await resolveConflict(session);
@@ -755,7 +758,22 @@
         if (!prefs.autosaveMs) {
             const action = await leaveChoice(session, reason);
             if (!action) return false;
-            if (action.kind === 'discard') { docs.close(session.path); return true; }
+            // "Throw it away" drops the draft but keeps the session: closing here would
+            // leave an editable editor with nothing behind it, and Ctrl+S would say
+            // there is nowhere to save to. The buffer goes back to the saved version, so
+            // the badge and the text agree.
+            if (action.kind === 'discard') {
+                docs.discard(session);
+                if (session.path === state.file) {
+                    editor.value = session.content;
+                    renderPreview();
+                    updateEditorStats();
+                    updateCaret();
+                    applyView();
+                    refreshSaveBadge();
+                }
+                return true;
+            }
         }
         docs.clearFlush(session);
         const result = await writeDocument(session, { lock: true });
@@ -806,14 +824,28 @@
         }
         if (disk.revision === session.diskRevision) { setDiskBadge(false); refreshSaveBadge(); return; }
         if (session.dirty) {
+            // Capture the disk version now, through the same initialization a failed save
+            // uses, so an overwrite later replaces exactly this version.
+            await docs.markConflict(session, transport,
+                'Something changed this file outside Zephyr while you were typing.');
             setDiskBadge(true);
             refreshSaveBadge();
             notice('Changed outside Zephyr while you were typing — click “changed on disk” to resolve');
             return;
         }
         // Nothing unsaved: adopt the outside version, keeping the caret and the scroll.
-        const next = await docs.reload(session, transport).catch(() => null);
-        if (next) adopt(next);
+        const outcome = await docs.reload(session, transport).catch(() => null);
+        if (!outcome) { fail('The outside version could not be read; nothing was replaced.'); return; }
+        if (outcome.status === 'reloaded') { adopt(outcome.session); return; }
+        if (outcome.status === 'conflict') {
+            // Keystrokes landed while the disk version was being read. The draft stays
+            // and the outside version waits for a decision, instead of wiping the edit.
+            setDiskBadge(true);
+            refreshSaveBadge();
+            notice('You typed while the outside version was arriving — nothing was replaced');
+            return;
+        }
+        fail(outcome.message || 'The outside version could not be read; nothing was replaced.');
     }
 
     // A document the engine already knows about, painted again without a new read.
@@ -878,18 +910,30 @@
                 continue;
             }
             if (action.kind === 'disk') {
-                const next = await docs.reload(session, transport).catch((e) => { fail(e); return null; });
-                if (!next) return false;
-                adopt(next);
+                const outcome = await docs.reload(session, transport).catch((e) => { fail(e); return null; });
+                if (!outcome) return false;
+                if (outcome.status === 'conflict') {
+                    notice('You typed while the disk version was arriving. Nothing was replaced.');
+                    refreshSaveBadge();
+                    continue;
+                }
+                if (outcome.status !== 'reloaded') {
+                    fail(outcome.message || 'The disk version could not be read; nothing was replaced.');
+                    return false;
+                }
+                adopt(outcome.session);
                 notice('Reloaded the outside version; your draft was dropped deliberately');
-                const left = docs.current(next.path);
+                const left = docs.current(outcome.session.path);
                 return !left || !left.dirty;
             }
             lockEditor(true);
-            const result = await docs.overwrite(session, transport);
-            lockEditor(false);
-            if (result.status === 'saved') { afterSave(session); notice('Overwritten deliberately'); return !session.dirty; }
-            notice(result.message || 'That write did not land.');
+            try {
+                const result = await docs.overwrite(session, transport);
+                if (result.status === 'saved') { afterSave(session); notice('Overwritten deliberately'); return !session.dirty; }
+                notice(result.message || 'That write did not land.');
+            } finally {
+                lockEditor(false);
+            }
         }
     }
 
@@ -942,9 +986,17 @@
             if (action.kind === 'discard') { docs.closeAll(); refreshSaveBadge(); return true; }
         }
         lockEditor(true);
-        const result = await docs.flush(transport);
-        lockEditor(false);
+        let result;
+        try {
+            result = await docs.flush(transport);
+        } finally {
+            // A write that rejects must not leave the editor locked forever.
+            lockEditor(false);
+        }
         if (result.ok) { refreshSaveBadge(); return true; }
+        // The documents that did not land are blocked, so the badge says "save failed"
+        // instead of the "Unsaved" the last keystroke left there.
+        refreshSaveBadge();
         notice('Nothing moved until the conflict is resolved');
         const stuck = docs.current(result.unresolved[0]);
         return stuck ? await resolveConflict(stuck) : false;
@@ -1292,7 +1344,7 @@
         state.canvas = drawing.getData();
         docs.touch(session, state.canvas);
         refreshSaveBadge();
-        if (prefs.autosaveMs > 0) docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
+        docs.armAutosave(session, () => saveDocument(session), prefs.autosaveMs);
         updateEditorStats();
         renderLinks();
     }
@@ -1723,7 +1775,7 @@
         for (const session of docs.list()) {
             docs.clearFlush(session);
             if (prefs.autosaveMs > 0 && session.dirty && !session.readOnly) {
-                docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
+                docs.armAutosave(session, () => saveDocument(session), prefs.autosaveMs);
             }
         }
         refreshSaveBadge();
@@ -1863,11 +1915,13 @@
     diskBadge.onclick = () => {
         const session = docs.current(state.file);
         if (!session) return;
-        if (session.state !== 'conflict' && session.state !== 'missing' && session.state !== 'blocked') {
-            session.state = 'conflict';
-            session.lastError = 'Something changed this file outside Zephyr while you were typing.';
-        }
-        resolveConflict(session);
+        // Same initialization as a failed save: the version on disk is captured first,
+        // so the dialog compares real versions and an overwrite carries the revision the
+        // user agreed to replace. Setting the state by hand used to send
+        // expectedRevision: null and replace bytes nobody had seen.
+        docs.markConflict(session, transport,
+            'Something changed this file outside Zephyr while you were typing.')
+            .then((ready) => resolveConflict(ready));
     };
 
     function settingsOpen() { return !settingsOverlay.classList.contains('hidden'); }
@@ -2363,7 +2417,12 @@
             notice(`line ${t.line} now reads “${line.trim()}” — that row was stale`);
             return null;
         }
-        const updated = applyTaskText(line, opts);
+        // The checkbox state comes from the line in the buffer, not from the index row:
+        // with autosave off, the panel still describes the note as it was on disk, so a
+        // second click would tick a task that is already ticked in the editor.
+        const hit = taskMarkerOf(line);
+        const wanted = opts.done === undefined ? !hit.done : opts.done;
+        const updated = applyTaskText(line, { ...opts, done: wanted });
         if (updated === null) { notice(`line ${t.line} is not a task`); return null; }
         if (updated === line) return 'unchanged';
         const caret = editor.selectionStart, scroll = editor.scrollTop;
@@ -2428,8 +2487,13 @@
         } catch (e) { fail(e); return false; }
         if (outcome.status === 'saved' || outcome.status === 'unchanged') {
             if (session && docs.current(t.file) === session) {
-                const next = await docs.reload(session, transport).catch(() => null);
-                if (next) adopt(next);
+                const settled = await docs.reload(session, transport).catch(() => null);
+                if (settled && settled.status === 'reloaded') adopt(settled.session);
+                else if (settled && settled.status === 'conflict') {
+                    notice('You typed in this note while the tick landed — nothing was replaced');
+                    setDiskBadge(true);
+                    refreshSaveBadge();
+                }
             }
             notice(outcome.status === 'unchanged' ? 'Already as it should be'
                 : opts.done !== undefined && opts.done !== null
@@ -2508,7 +2572,7 @@
                     navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); });
                 };
                 row.appendChild(jump);
-                row.onclick = () => editTask(t, { done: !t.done });
+                row.onclick = () => editTask(t, { done: undefined });
                 group.appendChild(row);
             }
             panel.appendChild(group);
@@ -2952,33 +3016,43 @@
         await renameCurrent(renameInput.value);
     }
 
-    // A pending write must land before the rename: a timer firing mid-rename would
-    // recreate the old file beside the renamed one.
-    async function flushPendingSave() {
-        const session = docs.current(state.file);
-        if (!session) return true;
-        docs.clearFlush(session);
-        if (!session.dirty) return true;
-        const result = await writeDocument(session);
-        return result.status === 'saved' || result.status === 'clean';
-    }
-
     // One rename path for the header (Ctrl+R, double-click the title) and the
-    // canvas view's own name chip.
+    // canvas view's own name chip. It is a transaction: the buffer is frozen while the
+    // save lands, and the counters are checked afterwards. One completed save is not
+    // proof the document is safe to rename - bytes typed during that save are newer, and
+    // renaming then would move a file the editor no longer holds.
     async function renameCurrent(raw) {
         const name = String(raw || '').trim();
         if (!name || !state.file || name === baseName(state.file)) return;
+        const session = docs.current(state.file);
+        if (!session) return;
+        const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
+        lockEditor(true);
         try {
-            if (!(await flushPendingSave())) { fail('Nothing was renamed until the conflict is resolved.'); return; }
-            const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
+            docs.clearFlush(session);
+            if (session.dirty || session.state !== 'clean') {
+                const result = await writeDocument(session);
+                if (result.status !== 'saved' && result.status !== 'clean') {
+                    fail('Nothing was renamed until the conflict is resolved.');
+                    await resolveConflict(session);
+                    return;
+                }
+            }
+            const settled = docs.current(session.path);
+            if (!settled || settled !== session || settled.dirty || settled.edits !== settled.savedEdits) {
+                fail('You changed this note while the save was landing — nothing was renamed.');
+                refreshSaveBadge();
+                return;
+            }
             const path = await invoke('rename_note', { path: state.file, newName: withExt });
-            docs.close(state.file);
+            docs.close(session.path);
             state.file = null;
             state.canvas = null;
             Q.pushRecent(store, state.root, path);
             await navigate(path);
             await refresh(true);
         } catch (e) { fail(e); }
+        finally { lockEditor(false); }
     }
 
     function startCanvasRename() {
@@ -3014,7 +3088,21 @@
                 ]);
             if (!action || action.kind === 'cancel') return;
             if (action.kind === 'save') {
-                if (!(await settleCurrent('moving to the trash'))) return;
+                // Trash only moves what is on disk: save the selected document and check
+                // the counters before moving it, so a newer keystroke is not left behind.
+                const settled = docs.current(state.file);
+                if (!settled) return;
+                docs.clearFlush(settled);
+                const result = await writeDocument(settled, { lock: true });
+                if (result.status !== 'saved' && result.status !== 'clean') {
+                    fail('Nothing was moved until the save resolved.');
+                    await resolveConflict(settled);
+                    return;
+                }
+                if (settled.dirty || settled.edits !== settled.savedEdits) {
+                    fail('You typed while the save was landing — nothing was moved.');
+                    return;
+                }
             } else {
                 const kept = await docs.journalDraft(session, transport,
                     'draft kept when the file was moved to the trash');
@@ -3262,7 +3350,7 @@
         refreshSuggestions();
         // Autosave is a preference about timing; the pending timer belongs to the
         // document, so a new edit replaces the previous one instead of queueing.
-        if (prefs.autosaveMs > 0) docs.armFlush(session, () => saveDocument(session), prefs.autosaveMs);
+        docs.armAutosave(session, () => saveDocument(session), prefs.autosaveMs);
         if (state.view === 'split' || state.view === 'preview') {
             clearTimeout(previewTimer);
             previewTimer = setTimeout(renderPreview, 260);
