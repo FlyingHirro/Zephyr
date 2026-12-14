@@ -79,10 +79,8 @@
         journalWrite: (req) => invoke('journal_save', { path: req.path, content: req.content, message: req.message }),
         journalDiscard: (req) => invoke('journal_discard', { path: req.path }),
     };
-    let navSeq = 0;      // a response is valid only for the navigation that asked for it
     let keptDrafts = []; // journaled drafts the backend is holding, listed in Settings
     let closing = false;
-    const isStale = (seq) => seq !== navSeq;
 
     // The graph's forces run in Rust (graph_seed / graph_tick / graph_stop): a
     // spatial hash plus rayon keeps a big vault moving, and there is no canvas
@@ -457,7 +455,7 @@
         if (!chosen) return;
         // Everything that belonged to the old vault is dropped at once: sessions,
         // believed revisions, pending timers and caches.
-        navSeq++;
+        navigation.cancel();
         docs.closeAll();
         clearTimeout(searchTimer); clearTimeout(previewTimer);
         clearTimeout(indexTimer); clearTimeout(outlineTimer); clearTimeout(metaTimer);
@@ -639,41 +637,9 @@
     async function navigate(path) {
         if (!path) { fail('Nothing to open.'); return false; }
         if (!state.root) { fail('Open a vault folder first (Ctrl+O).'); return false; }
-        const seq = ++navSeq;
-        const type = docs.typeOf(path);
-        let read = null;
-        // A navigation is a transition, so the editor and the board are locked for its
-        // whole duration: an edit typed into the document we are leaving while the next
-        // one is still being read would land in a session about to be closed, and its
-        // bytes would vanish on the way back.
-        lockEditor(true);
-        try {
-            const leaving = docs.current(state.file);
-            if (leaving && !(await settlePath(leaving, 'switching documents'))) return false;
-            if (isStale(seq)) return false;
-            try {
-                read = type === 'canvas'
-                    ? await invoke('read_canvas', { path })
-                    : await invoke('read_file', { path });
-            } catch (e) {
-                // A failed read leaves the old document exactly where it was: no blank
-                // editor, no lost draft, no half-open title. The badge is repainted, so
-                // it cannot claim a state the session no longer has.
-                if (!isStale(seq)) fail(e);
-                refreshSaveBadge();
-                return false;
-            }
-            if (isStale(seq)) return false;
-            // The destination may still hold unsaved bytes from something else (a task
-            // tick on another note, a write that failed earlier). Resolve them before
-            // opening: docs.open would replace that session and drop its draft.
-            const destination = docs.current(path);
-            if (destination && !(await settlePath(destination, 'that document still has unsaved changes'))) return false;
-            if (isStale(seq)) return false;
-            closeCellEditor(false);
-        } finally {
-            lockEditor(false);
-        }
+        const landed = await navigation.open(path, state.file);
+        if (!landed) return false;
+        const { type, read } = landed;
         const session = docs.open(path, type === 'canvas' ? read.doc : read.content,
             type === 'canvas'
                 ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
@@ -832,40 +798,35 @@
     // Leaving a document: its pending write lands, or the user decides what happens
     // to the draft. Nothing is thrown away silently. Any document can be settled, not
     // just the one on screen, because navigation may be about to replace it.
-    async function settlePath(session, reason) {
-        if (!session) return true;
-        if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked') {
-            return await resolveConflict(session);
-        }
-        if (!session.dirty) { docs.clearFlush(session); return true; }
-        if (!prefs.autosaveMs) {
-            const action = await leaveChoice(session, reason);
-            if (!action) return false;
-            // "Throw it away" drops the draft but keeps the session: closing here would
-            // leave an editable editor with nothing behind it, and Ctrl+S would say
-            // there is nowhere to save to. The buffer goes back to the saved version, so
-            // the badge and the text agree.
-            if (action.kind === 'discard') {
-                docs.discard(session);
-                if (session.path === state.file) {
-                    editor.value = session.content;
-                    renderPreview();
-                    updateEditorStats();
-                    updateCaret();
-                    applyView();
-                    refreshSaveBadge();
-                }
-                return true;
-            }
-        }
-        docs.clearFlush(session);
-        const result = await writeDocument(session, { lock: true });
-        if (result.status === 'saved' || result.status === 'clean') {
-            const left = docs.current(session.path);
-            return !left || !left.dirty;
-        }
-        return await resolveConflict(session);
-    }
+    // The decisions of leaving and opening live in core/navigation.js; the dialogs,
+    // the editor lock and the messages are this page's.
+    const navigation = window.ZephyrNavigation.create({
+        docs,
+        read: (path, type) => (type === 'canvas'
+            ? invoke('read_canvas', { path })
+            : invoke('read_file', { path })),
+        write: (session) => writeDocument(session, { lock: true }),
+        autosaveMs: () => prefs.autosaveMs,
+        askLeave: (session, reason) => leaveChoice(session, reason),
+        resolve: (session) => resolveConflict(session),
+        discarded: (session) => {
+            if (session.path !== state.file) return;
+            editor.value = session.content;
+            renderPreview();
+            updateEditorStats();
+            updateCaret();
+            applyView();
+            refreshSaveBadge();
+        },
+        lock: (on) => lockEditor(on),
+        beforeOpen: () => closeCellEditor(false),
+        readFailed: (e, stale) => {
+            // The badge is repainted, so it cannot claim a state the session no
+            // longer has.
+            if (!stale) fail(e);
+            refreshSaveBadge();
+        },
+    });
 
     function leaveChoice(session, reason) {
         const body = el('div', undefined,
@@ -1100,7 +1061,7 @@
         return false;
     }
 
-    // "Throw them away" drops each draft but keeps its session, like settlePath's
+    // "Throw them away" drops each draft but keeps its session, like navigation.settle's
     // discard: the caller may still back out (a cancelled folder picker), and the note
     // on screen must stay a real, savable document rather than an editor with nothing
     // behind it. A file that is gone has no saved version to go back to, so it closes.
