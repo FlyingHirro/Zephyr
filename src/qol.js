@@ -238,7 +238,7 @@
     }
 
     // ---------- note identity and link resolution ----------
-    // One rule, written three times on purpose: here, in lib.rs (LinkTable) and in
+    // One rule, written three times on purpose: here, in vault/index.rs (LinkTable) and in
     // the Python harness. tests/fixtures/link-resolution.json holds the cases all
     // three must agree on, so the preview, the Links panel, the graph, backlinks
     // and the CLI never disagree about where a link goes.

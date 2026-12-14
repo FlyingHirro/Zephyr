@@ -109,7 +109,7 @@ BACK_MUL = 0x85ebca6b99ea9b77
 
 
 def revision_of(data: bytes) -> str:
-    """Mirror of lib.rs revision_of: the version of the exact bytes, forward and
+    """Mirror of vault/storage.rs revision_of: the version of the exact bytes, forward and
     backward FNV, so an outside edit that left the mtime alone is still a new version."""
     forward = FWD_SEED
     for b in data:
@@ -233,7 +233,7 @@ def journal_entries() -> list[dict]:
 
 
 def save_at(path: Path, content: str, expected) -> dict:
-    """Mirror of lib.rs save_locked: the version check, the temp write and the replace
+    """Mirror of vault/storage.rs save_locked: the version check, the temp write and the replace
     happen under one gate. Only "saved" and "created" mean the bytes landed."""
     data = content.encode("utf-8")
     mine = revision_of(data)
@@ -772,7 +772,7 @@ def rel_of(root: Path, path: str) -> str:
 
 
 class LinkTable:
-    """lib.rs LinkTable: the answers are pinned by tests/fixtures/link-resolution.json."""
+    """vault/index.rs LinkTable: the answers are pinned by tests/fixtures/link-resolution.json."""
 
     def __init__(self, root: Path, paths):
         entries = []
@@ -1064,7 +1064,7 @@ def build_index(root: Path, generation: int = 0) -> dict:
 
 
 def is_fresh(root: Path, cached: dict) -> bool:
-    """lib.rs is_fresh: the same paths with the same mtime and size, none stamped at
+    """vault/index.rs is_fresh: the same paths with the same mtime and size, none stamped at
     or after the scan start. A rename that keeps the mtime changes the path set."""
     if cached["root"] != str(root):
         return False
