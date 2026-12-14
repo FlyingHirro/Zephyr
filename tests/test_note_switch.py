@@ -82,6 +82,16 @@ class BrowserHarness(unittest.TestCase):
                     worker.join()
             return requests
 
+    def act(self, page, action_id):
+        """Use a header action the way a person would: the button if the pane is
+        wide enough to show it, the "more" menu otherwise."""
+        button = page.locator(f"#{action_id}")
+        if button.is_visible():
+            button.click()
+            return
+        page.click("#more-actions")
+        page.locator(f"#actions-menu [data-action='{action_id}']").click()
+
     def jump(self, page, name):
         page.locator(".tree-name", has_text=name).click()
 
@@ -240,7 +250,7 @@ class TrashDraftTest(BrowserHarness):
             page.clock.install()
             page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
             page.fill("#editor", "a draft nobody saved\n")
-            page.click("#delete-file")
+            self.act(page, "delete-file")
             expect(page.locator("#modal-title")).to_have_text("Move to trash")
             expect(page.locator("#modal-body")).to_contain_text("unsaved changes")
             page.locator("#modal-extra button", has_text="Keep the draft").click()

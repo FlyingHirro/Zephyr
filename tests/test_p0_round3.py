@@ -75,7 +75,7 @@ class RenameTransactionTest(BrowserHarness):
             self.jump(page, "Alpha")
             page.fill("#editor", "draft before the rename")
             self.invoke(page, "harness_delay", {"ms": 800, "commands": ["write_file", "rename_note"]})
-            page.click("#rename-file")
+            self.act(page, "rename-file")
             page.fill("#rename-input", "Gamma")
             page.keyboard.press("Enter")
             page.wait_for_timeout(300)
@@ -253,7 +253,7 @@ class TrashSaveTest(BrowserHarness):
             self.jump(page, "Alpha")
             page.fill("#editor", "draft before the trash move")
             self.invoke(page, "harness_delay", {"ms": 600, "commands": ["write_file"]})
-            page.click("#delete-file")
+            self.act(page, "delete-file")
             page.wait_for_selector("#modal-title")
             expect(page.locator("#modal-title")).to_have_text("Move to trash")
             page.click("#modal-ok")            # "Save it, then move"

@@ -118,7 +118,7 @@
     const Q = window.ZephyrQol;
     const store = Q.createStore(window.localStorage);
     const DEFAULT_PREFS = {
-        theme: 'dark', zen: false, editorSize: 13.5, autosaveMs: 700,
+        theme: 'dark', zen: false, wideViews: false, editorSize: 13.5, autosaveMs: 700,
         treeSort: 'name', collapsed: [], graphLabels: false, graphUnresolved: true,
         canvasSnap: true, taskMode: 'all',
         graphFolderColors: true, paletteSeed: 0, suggest: true,
@@ -785,7 +785,9 @@
     async function saveDocument(session) {
         const result = await writeDocument(session);
         if (result.status === 'saved' || result.status === 'clean' || result.status === 'busy') return result;
+        refreshSaveBadge();
         await resolveConflict(session);
+        refreshSaveBadge();
         return result;
     }
 
@@ -799,7 +801,10 @@
         if (result.status === 'clean') { notice('Nothing to save'); return; }
         if (result.status === 'busy') { notice('That document is already being written'); return; }
         if (result.status === 'saved') { notice('Saved'); return; }
+        // The badge says "save failed" now, and still does if the dialog is dismissed.
+        refreshSaveBadge();
         await resolveConflict(session);
+        refreshSaveBadge();
     }
 
     // Leaving a document: its pending write lands, or the user decides what happens
@@ -1318,6 +1323,7 @@
         $('graph-tools').classList.toggle('hidden', !graphOn);
         document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn && !state.panelPeek);
         if (graphOn) requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
+        document.body.classList.toggle('wide-view', !!prefs.wideViews && (tableOn || boardOn));
         if (tableOn) renderTable();
         if (boardOn) renderBoard();
         if (paneOn && state.view !== 'edit') renderPreview();
@@ -1325,7 +1331,9 @@
 
     function setView(view) {
         if (state.canvas && view !== 'graph') return;   // a canvas has no editor/preview halves
-        if (view !== 'graph') state.prevView = view;
+        // Only a way of showing the note is somewhere to come back to: remembering
+        // 'table' or 'board' here made Esc "return" to the view it was leaving.
+        if (view === 'edit' || view === 'preview' || view === 'split') state.prevView = view;
         state.view = view;
         applyView();
         saveSession();   // so re-opening the vault returns to this view
@@ -2821,6 +2829,8 @@
         const layout = chipButton('', false, () => { state.metaGallery = !state.metaGallery; renderTableSort(); renderTableBody(); }, 'Cards or rows');
         tools.appendChild(layout);
         tools.appendChild(chipButton('Reload', false, () => reloadTable(true), 'Re-read every note'));
+        const wide = el('span', 'table-wide');
+        tools.appendChild(wide);
         const sort = el('div', 'table-sort');
         const count = el('span', 'table-count');
         bar.appendChild(nav);
@@ -2829,7 +2839,7 @@
         const body = el('div', 'table-body');
         tableView.appendChild(bar);
         tableView.appendChild(body);
-        tableShell = { root: state.root, bar, nav, filter, layout, sort, count, body };
+        tableShell = { root: state.root, bar, nav, filter, layout, sort, count, body, wide };
     }
 
     function renderTableFolders() {
@@ -2850,7 +2860,9 @@
     }
 
     function renderTableSort() {
-        const { sort, layout, count } = tableShell;
+        const { sort, layout, count, wide } = tableShell;
+        wide.textContent = '';
+        wide.appendChild(wideChip());
         layout.textContent = state.metaGallery ? 'Gallery' : 'Rows';
         layout.classList.toggle('active', state.metaGallery);
         sort.textContent = '';
@@ -2992,6 +3004,9 @@
         bar.appendChild(el('span', 'board-title', 'Kanban'));
         bar.appendChild(el('span', 'sub', `${tasks.length} tasks · ${today}`));
         bar.appendChild(el('span', 'sub', 'drag a card between columns'));
+        bar.appendChild(wideChip());
+        const hint = el('span', 'board-scroll-hint hidden', 'more columns → scroll sideways, or drag a card to the edge');
+        bar.appendChild(hint);
         boardView.appendChild(bar);
 
         const grid = el('div', 'board-grid');
@@ -3019,7 +3034,18 @@
             grid.appendChild(cellEl);
         }
         boardView.appendChild(grid);
+        // Columns that do not fit are said to exist, not silently cut off.
+        requestAnimationFrame(() => hint.classList.toggle('hidden', grid.scrollWidth <= boardView.clientWidth + 1));
     }
+
+    // While a card is dragged, holding it near the left or right edge scrolls the
+    // board, so every column can be reached in one drag.
+    boardView.addEventListener('dragover', (ev) => {
+        const box = boardView.getBoundingClientRect();
+        const edge = 56;
+        if (ev.clientX < box.left + edge) boardView.scrollLeft -= 18;
+        else if (ev.clientX > box.right - edge) boardView.scrollLeft += 18;
+    });
 
     function boardCard(t) {
         const due = t.due || Q.dueDate(t.text);
@@ -3697,6 +3723,7 @@
 
     document.addEventListener('keydown', (ev) => {
         if (ev.key === 'Escape') {
+            if (!actionsMenu.classList.contains('hidden')) { closeActionsMenu(true); return; }
             // The cell editor sits on top of the page, so it is the first thing Esc closes.
             if (!cellEdit.classList.contains('hidden')) { closeCellEditor(false); return; }
             // Esc dismisses a dialog exactly like Cancel does.
@@ -3784,6 +3811,121 @@
     $('delete-file').onclick = deleteFlow;
     document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchTab(t.dataset.tab); });
 
+    // ---------- the "more" menu ----------
+    // Lists exactly the header actions the pane is too narrow to show, with their
+    // shortcuts; each item clicks the real button, so there is one code path per
+    // action. Opens from the button or with Enter/Space on it, walks with the arrow
+    // keys, closes on Esc, Tab or a click elsewhere.
+    const HEADER_ACTIONS = [
+        ['toggle-preview', 'Preview', 'Ctrl+P'],
+        ['toggle-find', 'Find and replace', 'Ctrl+Shift+F'],
+        ['toggle-outline', 'Outline', 'Ctrl+Shift+O'],
+        ['toggle-split', 'Split view', 'Ctrl+E'],
+        ['toggle-graph', 'Graph', 'Ctrl+G'],
+        ['toggle-table', 'Database view', 'Ctrl+Shift+V'],
+        ['toggle-board', 'Kanban board', 'Ctrl+Shift+G'],
+        ['toggle-zen', 'Zen mode', 'Ctrl+Shift+Z'],
+        ['pin-file', 'Pin this note', 'Ctrl+Shift+P'],
+        ['templates', 'Templates', 'Ctrl+T'],
+        ['rename-file', 'Rename', 'Ctrl+R'],
+        ['delete-file', 'Move to trash…', ''],
+    ];
+    const moreBtn = $('more-actions');
+    const actionsMenu = $('actions-menu');
+    const hiddenActions = () => HEADER_ACTIONS.filter(([id]) => {
+        const b = $(id);
+        return b && getComputedStyle(b).display === 'none';
+    });
+    function closeActionsMenu(refocus) {
+        if (actionsMenu.classList.contains('hidden')) return;
+        actionsMenu.classList.add('hidden');
+        moreBtn.setAttribute('aria-expanded', 'false');
+        if (refocus) moreBtn.focus();
+    }
+    function openActionsMenu() {
+        actionsMenu.textContent = '';
+        for (const [id, label, keys] of hiddenActions()) {
+            const source = $(id);
+            const item = el('button', 'menu-item' + (source.classList.contains('danger') ? ' danger' : '')
+                + (source.classList.contains('active') ? ' active' : ''));
+            item.type = 'button';
+            item.setAttribute('role', 'menuitem');
+            item.dataset.action = id;
+            item.disabled = source.disabled;
+            item.appendChild(el('span', 'menu-label', label));
+            if (keys) item.appendChild(el('span', 'menu-keys', keys));
+            item.onclick = () => { closeActionsMenu(false); source.click(); };
+            actionsMenu.appendChild(item);
+        }
+        if (!actionsMenu.childNodes.length) return;
+        actionsMenu.classList.remove('hidden');
+        moreBtn.setAttribute('aria-expanded', 'true');
+        const first = actionsMenu.querySelector('.menu-item:not(:disabled)');
+        if (first) first.focus();
+    }
+    moreBtn.onclick = () => {
+        if (actionsMenu.classList.contains('hidden')) openActionsMenu(); else closeActionsMenu(true);
+    };
+    actionsMenu.addEventListener('keydown', (ev) => {
+        const items = [...actionsMenu.querySelectorAll('.menu-item:not(:disabled)')];
+        const at = items.indexOf(document.activeElement);
+        const go = (i) => { ev.preventDefault(); items[(i + items.length) % items.length].focus(); };
+        if (ev.key === 'ArrowDown') go(at + 1);
+        else if (ev.key === 'ArrowUp') go(at - 1);
+        else if (ev.key === 'Home') go(0);
+        else if (ev.key === 'End') go(items.length - 1);
+        else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeActionsMenu(true); }
+        else if (ev.key === 'Tab') closeActionsMenu(false);
+    });
+    document.addEventListener('mousedown', (ev) => {
+        if (!actionsMenu.contains(ev.target) && ev.target !== moreBtn && !moreBtn.contains(ev.target)) closeActionsMenu(false);
+    });
+
+    // ---------- rows that act like buttons ----------
+    // The tree, the panels, search results, the table and the board build rows as
+    // divs with a click handler. Each one that gets added to the page is given a tab
+    // stop and the button role here, and Enter or Space clicks it, so every row a
+    // mouse can use, a keyboard can too. Native controls already behave.
+    const NATIVE = new Set(['BUTTON', 'INPUT', 'TEXTAREA', 'SELECT', 'LABEL', 'OPTION']);
+    function actionable(node) {
+        if (node.nodeType !== 1 || !node.onclick || NATIVE.has(node.tagName)) return;
+        if (node.tagName === 'A' && node.hasAttribute('href')) return;
+        if (node.classList.contains('actionable')) return;
+        if (!node.hasAttribute('tabindex')) node.tabIndex = 0;
+        if (!node.hasAttribute('role')) node.setAttribute('role', 'button');
+        node.classList.add('actionable');
+    }
+    new MutationObserver((changes) => {
+        for (const change of changes) {
+            for (const node of change.addedNodes) {
+                if (node.nodeType !== 1) continue;
+                actionable(node);
+                node.querySelectorAll('*').forEach(actionable);
+            }
+        }
+    }).observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('keydown', (ev) => {
+        const t = ev.target;
+        if (!(t instanceof HTMLElement) || !t.classList.contains('actionable')) return;
+        if (ev.key !== 'Enter' && ev.key !== ' ') return;
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        t.click();
+    }, true);
+    // The rows already on the page when the observer started.
+    document.querySelectorAll('*').forEach(actionable);
+
+    // The board and the table can take the whole window (both side bars fold
+    // away while the view is open). Remembered, like the bar widths.
+    function wideChip() {
+        return chipButton(prefs.wideViews ? 'Full width ✓' : 'Full width', !!prefs.wideViews, () => {
+            prefs.wideViews = !prefs.wideViews;
+            Q.savePrefs(store, prefs);
+            applyView();
+        }, 'Fold both side bars away while this view is open');
+    }
+
     applyChrome();
     attachResizer($('resize-sidebar'), 'sidebar');
     attachResizer($('resize-panel'), 'panel');
@@ -3799,6 +3941,7 @@
     // poll stays as the fallback for a window without the event API (the harness).
     function quiet() {
         return $('modal').classList.contains('hidden') && switcher.classList.contains('hidden')
+            && actionsMenu.classList.contains('hidden')
             && templateMenu.classList.contains('hidden') && palette.classList.contains('hidden')
             && cellEdit.classList.contains('hidden');
     }

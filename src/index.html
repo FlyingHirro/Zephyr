@@ -12,6 +12,7 @@
             <symbol id="i-wind" viewBox="0 0 24 24"><path d="M3 8h11a3 3 0 1 0-3-3M3 12h15a3 3 0 1 1-3 3M3 16h9a2.5 2.5 0 1 0-2.5-2.5"/></symbol>
             <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h9a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
             <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+            <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/></symbol>
             <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></symbol>
             <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></symbol>
             <symbol id="i-split" viewBox="0 0 24 24"><rect x="3" y="5" width="8" height="14" rx="1.5"/><rect x="13" y="5" width="8" height="14" rx="1.5"/></symbol>
@@ -40,8 +41,8 @@
             <div class="vault-bar">
                 <div class="brand"><svg class="i brand-mark"><use href="#i-wind"/></svg><span>Zephyr</span></div>
                 <button id="open-folder" class="ghost-btn" title="Choose a vault folder — Ctrl+O opens the switcher once one is set, Ctrl+K any time"><svg class="i"><use href="#i-folder"/></svg><span>Vault</span></button>
-                <button id="new-note" class="ghost-btn" title="New note (Ctrl+N)"><svg class="i"><use href="#i-plus"/></svg></button>
-                <button id="new-canvas" class="ghost-btn" title="New canvas (Ctrl+D)"><svg class="i"><use href="#i-canvas"/></svg></button>
+                <button id="new-note" class="ghost-btn" title="New note (Ctrl+N)" aria-label="New note"><svg class="i"><use href="#i-plus"/></svg></button>
+                <button id="new-canvas" class="ghost-btn" title="New canvas (Ctrl+D)" aria-label="New canvas"><svg class="i"><use href="#i-canvas"/></svg></button>
             </div>
 
             <div class="search-wrap">
@@ -58,7 +59,7 @@
 
             <div class="sidebar-footer">
                 <span id="vault-stats">No vault open</span>
-                <button id="open-settings" class="icon-btn settings-btn" title="Settings (Ctrl+Shift+S)"><svg class="i"><use href="#i-sliders"/></svg></button>
+                <button id="open-settings" class="icon-btn settings-btn" title="Settings (Ctrl+Shift+S)" aria-label="Settings"><svg class="i"><use href="#i-sliders"/></svg></button>
             </div>
         </aside>
         <div id="resize-sidebar" class="pane-resizer" role="separator" tabindex="0"
@@ -73,21 +74,23 @@
                     <span id="stat-disk" class="disk-badge hidden" title="Something changed this file outside Zephyr while you were typing — click to compare, save a copy or reload">changed on disk</span>
                 </div>
                 <div class="editor-actions">
-                    <button id="toggle-preview" class="icon-btn" title="Preview (Ctrl+P)"><svg class="i"><use href="#i-eye"/></svg></button>
-                    <button id="toggle-find" class="icon-btn" title="Find and replace in this note (Ctrl+Shift+F)"><svg class="i"><use href="#i-find"/></svg></button>
-                    <button id="toggle-outline" class="icon-btn" title="Outline of this note (Ctrl+Shift+O)"><svg class="i"><use href="#i-outline"/></svg></button>
-                    <span class="action-sep"></span>
-                    <button id="toggle-split" class="icon-btn" title="Split view (Ctrl+E)"><svg class="i"><use href="#i-split"/></svg></button>
-                    <button id="toggle-graph" class="icon-btn" title="Graph view (Ctrl+G)"><svg class="i"><use href="#i-graph"/></svg></button>
-                    <button id="toggle-table" class="icon-btn" title="Database view: frontmatter as columns (Ctrl+Shift+V)"><svg class="i"><use href="#i-table"/></svg></button>
-                    <button id="toggle-board" class="icon-btn" title="Kanban board of every task (Ctrl+Shift+G)"><svg class="i"><use href="#i-board"/></svg></button>
-                    <button id="toggle-zen" class="icon-btn" title="Zen mode: just the note (Ctrl+Shift+Z)"><svg class="i"><use href="#i-zen"/></svg></button>
-                    <span class="action-sep"></span>
-                    <button id="pin-file" class="icon-btn" title="Pin this note in the switcher (Ctrl+Shift+P)"><svg class="i"><use href="#i-pin"/></svg></button>
-                    <button id="templates" class="icon-btn" title="Templates (Ctrl+T)"><svg class="i"><use href="#i-template"/></svg></button>
-                    <span class="action-sep"></span>
-                    <button id="rename-file" class="icon-btn" title="Rename (Ctrl+R)"><svg class="i"><use href="#i-pencil"/></svg></button>
-                    <button id="delete-file" class="icon-btn danger" title="Move this note to the vault's .trash folder (asks first — nothing is deleted outright)"><svg class="i"><use href="#i-trash"/></svg></button>
+                    <button id="toggle-preview" class="icon-btn" title="Preview (Ctrl+P)" aria-label="Preview"><svg class="i"><use href="#i-eye"/></svg></button>
+                    <button id="toggle-find" class="icon-btn" title="Find and replace in this note (Ctrl+Shift+F)" aria-label="Find and replace in this note"><svg class="i"><use href="#i-find"/></svg></button>
+                    <button id="toggle-outline" class="icon-btn tier-2" title="Outline of this note (Ctrl+Shift+O)" aria-label="Outline of this note"><svg class="i"><use href="#i-outline"/></svg></button>
+                    <span class="action-sep tier-2"></span>
+                    <button id="toggle-split" class="icon-btn tier-2" title="Split view (Ctrl+E)" aria-label="Split view"><svg class="i"><use href="#i-split"/></svg></button>
+                    <button id="toggle-graph" class="icon-btn tier-2" title="Graph view (Ctrl+G)" aria-label="Graph view"><svg class="i"><use href="#i-graph"/></svg></button>
+                    <button id="toggle-table" class="icon-btn tier-2" title="Database view: frontmatter as columns (Ctrl+Shift+V)" aria-label="Database view: frontmatter as columns"><svg class="i"><use href="#i-table"/></svg></button>
+                    <button id="toggle-board" class="icon-btn tier-2" title="Kanban board of every task (Ctrl+Shift+G)" aria-label="Kanban board of every task"><svg class="i"><use href="#i-board"/></svg></button>
+                    <button id="toggle-zen" class="icon-btn tier-3" title="Zen mode: just the note (Ctrl+Shift+Z)" aria-label="Zen mode: just the note"><svg class="i"><use href="#i-zen"/></svg></button>
+                    <span class="action-sep tier-3"></span>
+                    <button id="pin-file" class="icon-btn tier-3" title="Pin this note in the switcher (Ctrl+Shift+P)" aria-label="Pin this note in the switcher"><svg class="i"><use href="#i-pin"/></svg></button>
+                    <button id="templates" class="icon-btn tier-3" title="Templates (Ctrl+T)" aria-label="Templates"><svg class="i"><use href="#i-template"/></svg></button>
+                    <span class="action-sep tier-3"></span>
+                    <button id="rename-file" class="icon-btn tier-3" title="Rename (Ctrl+R)" aria-label="Rename"><svg class="i"><use href="#i-pencil"/></svg></button>
+                    <button id="delete-file" class="icon-btn tier-3 danger" title="Move this note to the vault's .trash folder (asks first — nothing is deleted outright)" aria-label="Move this note to the vault's .trash folder"><svg class="i"><use href="#i-trash"/></svg></button>
+                    <button id="more-actions" class="icon-btn more-btn" title="More actions (the ones this pane is too narrow to show)" aria-label="More actions" aria-haspopup="menu" aria-expanded="false" aria-controls="actions-menu"><svg class="i"><use href="#i-more"/></svg></button>
+                    <div id="actions-menu" class="actions-menu hidden" role="menu" aria-label="Note actions"></div>
                 </div>
             </header>
 
@@ -137,7 +140,7 @@
                 <div id="preview" class="scroll hidden"></div>
                 <canvas id="drawing-canvas" class="hidden" tabindex="0"></canvas>
                 <div id="canvas-name" class="canvas-name hidden">
-                    <button id="canvas-name-btn" type="button" title="Click to rename this canvas"></button>
+                    <button id="canvas-name-btn" type="button" title="Click to rename this canvas" aria-label="Click to rename this canvas"></button>
                     <input id="canvas-name-input" class="hidden" type="text" spellcheck="false" aria-label="Canvas name" />
                 </div>
                 <div id="canvas-hint" class="pane-tip hidden">Double-click space: add node · Shift+drag: link · drag a corner: resize · double-click a link: label · <kbd>Del</kbd>: remove</div>

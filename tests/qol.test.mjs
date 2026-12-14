@@ -441,8 +441,8 @@ for (const sel of ['.panel-tabs', '.editor-actions', '.vault-bar', '.settings-ac
     check(`${sel} keeps its neighbours apart`, gapOf(sel) >= 5, `${sel} gap is ${gapOf(sel)}px`);
 }
 check('the header action row is clustered, not one long fence',
-    (html.match(/class="action-sep"/g) || []).length >= 3,
-    String((html.match(/class="action-sep"/g) || []).length));
+    (html.match(/class="action-sep[ "]/g) || []).length >= 3,
+    String((html.match(/class="action-sep[ "]/g) || []).length));
 check('list rows quote the scale instead of inventing numbers',
     (css.match(/padding:\s*var\(--row-y\) var\(--row-x\)/g) || []).length >= 4,
     String((css.match(/padding:\s*var\(--row-y\) var\(--row-x\)/g) || []).length));
