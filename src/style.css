@@ -1132,6 +1132,9 @@ body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-r
 }
 .table-filter:focus { border-color: var(--accent-line); }
 .table-count { color: var(--dim); font-size: 11.5px; margin-left: 4px; }
+.table-more { color: var(--dim); font-size: 11.5px; cursor: help; border-bottom: 1px dotted var(--line); }
+.table-failed { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+.table-body { min-width: 0; }
 .table-row {
     display: flex; gap: 10px; align-items: center;
     padding: var(--row-y) 10px; border-bottom: 1px solid var(--line-soft); cursor: pointer;

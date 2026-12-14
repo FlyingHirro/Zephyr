@@ -167,5 +167,104 @@ class ExternalChangeTest(BrowserHarness):
         self.run_page({"Alpha.md": b"a\n"}, body, before=lambda page: page.clock.install())
 
 
+class DatabaseViewTest(BrowserHarness):
+    """P1.3: the table filters while you type, lists real folders, opens notes in
+    the editor, sorts numbers as numbers, and asks once when the backend fails."""
+
+    FILES = {
+        "Alpha.md": b"---\nrank: 10\n---\nalpha\n",
+        "Projects/Beta.md": b"---\nrank: 2\n---\nbeta body\n",
+        "Projects/Sub/Delta.md": b"delta\n",
+        "Gamma.md": b"---\nrank: x\n---\ngamma\n",
+    }
+
+    def open_table(self, page, expect):
+        expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+        page.click("#toggle-table")
+        expect(page.locator(".table-count")).to_contain_text("notes")
+
+    def names(self, page):
+        return [t.strip() for t in page.locator(".table-row:not(.head) .table-cell.name b").all_inner_texts()]
+
+    def test_typing_in_the_filter_keeps_the_focus(self):
+        def body(page, root, expect):
+            self.open_table(page, expect)
+            page.click(".table-filter")
+            page.keyboard.type("Beta")            # no refocusing between letters
+            expect(page.locator(".table-filter")).to_have_value("Beta")
+            self.assertTrue(page.evaluate("document.activeElement.classList.contains('table-filter')"))
+            self.assertEqual(self.names(page), ["Beta.md"])
+            expect(page.locator(".table-count")).to_have_text("1 of 4 notes")
+
+        self.run_page(self.FILES, body)
+
+    def test_a_folder_lists_its_descendants_and_the_root_has_a_label(self):
+        def body(page, root, expect):
+            self.open_table(page, expect)
+            chips = [t.strip() for t in page.locator(".table-folders .chip-btn").all_inner_texts()]
+            self.assertEqual(chips, ["Whole vault", "Projects", "Projects / Sub"])
+            page.locator(".table-folders .chip-btn", has_text="Projects").first.click()
+            expect(page.locator(".table-count")).to_have_text("2 notes")
+            self.assertEqual(sorted(self.names(page)), ["Beta.md", "Delta.md"])
+
+        self.run_page(self.FILES, body)
+
+    def test_opening_a_row_shows_its_editor_and_the_table_comes_back_as_it_was(self):
+        def body(page, root, expect):
+            self.open_table(page, expect)
+            page.click(".table-filter")
+            page.keyboard.type("beta")
+            page.locator(".table-row:not(.head)").first.click()
+            expect(self.editor(page)).to_be_visible()
+            expect(self.editor(page)).to_have_value("---\nrank: 2\n---\nbeta body\n")
+            expect(page.locator("#table-view")).to_be_hidden()
+            page.click("#toggle-table")
+            expect(page.locator(".table-filter")).to_have_value("beta")
+            self.assertEqual(self.names(page), ["Beta.md"])
+
+        self.run_page(self.FILES, body)
+
+    def test_a_numeric_column_sorts_as_numbers_with_empties_last(self):
+        files = {"A.md": b"---\nrank: 10\n---\n", "B.md": b"---\nrank: 2\n---\n", "C.md": b"no rank\n"}
+
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="A")).to_have_count(1)
+            page.click("#toggle-table")
+            expect(page.locator(".table-count")).to_have_text("3 notes")
+            page.locator(".table-sort .chip-btn", has_text="rank").click()
+            self.assertEqual(self.names(page), ["B.md", "A.md", "C.md"])
+            page.locator(".table-sort .chip-btn", has_text="rank").click()
+            self.assertEqual(self.names(page), ["A.md", "B.md", "C.md"])
+
+        self.run_page(files, body)
+
+    def test_a_failed_load_asks_once_until_retry(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            page.evaluate("() => window.__TAURI__.core.invoke('harness_fail', "
+                          "{commands: ['get_folder_metadata'], times: 1})")
+            page.click("#toggle-table")
+            expect(page.locator(".table-failed")).to_be_visible()
+            page.wait_for_timeout(1500)
+            asked = [c for c, _ in calls if c == "get_folder_metadata"]
+            self.assertEqual(len(asked), 1, "a failed load asked again on its own")
+            page.locator(".table-failed .chip-btn", has_text="Retry").click()
+            expect(page.locator(".table-count")).to_have_text("4 notes")
+            self.assertEqual(len([c for c, _ in calls if c == "get_folder_metadata"]), 2)
+
+        calls = []
+        original = self.run_page
+
+        def capture(files, fn):
+            # run_page returns the recorded calls only at the end; watch live instead.
+            def wrapped(page, root, expect):
+                page.on("request", lambda req: calls.append((req.url.rsplit("/", 1)[-1], None))
+                        if "/ipc/" in req.url else None)
+                fn(page, root, expect)
+            return original(files, wrapped)
+
+        capture(self.FILES, body)
+
+
 if __name__ == "__main__":
     unittest.main()

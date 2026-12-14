@@ -47,7 +47,9 @@
         metaKey: '',       // column to sort by ('' = file name)
         metaDir: 1,        // 1 ascending, -1 descending
         metaFilter: '',    // substring filter over name, folder, tags and columns
-        metaGallery: false // cards instead of rows
+        metaGallery: false, // cards instead of rows
+        metaStatus: 'idle', // idle, loading, ready or failed: see loadMeta
+        metaError: ''      // why the last load failed, shown beside Retry
     };
     let appliedView = null;
 
@@ -455,6 +457,10 @@
         state.index = null;
         state.canvases = [];
         state.meta = null;
+        state.metaStatus = 'idle';     // a new vault gets a fresh try, even after a failure
+        state.metaError = '';
+        metaTicket++;
+        tableShell = null;
         state.metaFolder = '';
         state.metaFilter = '';
         state.tagFilter = null;
@@ -513,7 +519,7 @@
             || state.index.generated_ms !== index.generated_ms;
         state.index = index;
         state.canvases = canvases;
-        if (rebuilt) state.meta = null;
+        if (rebuilt) invalidateMeta();
         // The Rust watcher starts here and is idempotent per vault, so a
         // re-open costs nothing. It is what makes vault-changed real.
         invoke('watch_vault', { root }).catch(() => {});
@@ -525,7 +531,7 @@
         renderGraph();
         updateEditorStats();
         assetUrls.clear();          // a note's images may have changed on disk
-        if (state.view === 'table' && !state.meta) { await loadMeta(false); if (state.root === root) renderTable(); }
+        if (state.view === 'table') renderTable();
         if (state.view === 'board') renderBoard();
     }
 
@@ -2718,24 +2724,48 @@
 
     const assetUrls = new Map();
 
+    // The table's rows go through four states: idle (nothing asked yet), loading,
+    // ready and failed. A failure stays a failure until the user retries, chooses
+    // another folder or reloads: rendering never asks again on its own, so a broken
+    // backend costs one request, not one per frame.
+    let metaTicket = 0;
+    function invalidateMeta() {
+        state.meta = null;
+        if (state.metaStatus !== 'failed') state.metaStatus = 'idle';
+    }
+
     async function loadMeta(force) {
-        if (!state.root) { state.meta = null; return []; }
+        if (!state.root) { state.meta = null; state.metaStatus = 'idle'; return []; }
         const root = state.root, folder = state.metaFolder;
+        const ticket = ++metaTicket;
+        state.metaStatus = 'loading';
         try {
             const cache = await invoke('get_folder_metadata', {
                 root,
                 folder: folder || null,
                 force: !!force
             });
-            // Rows for another vault or another folder belong to a request nobody
-            // is waiting for any more.
-            if (state.root !== root || state.metaFolder !== folder) return state.meta;
+            // Rows for another vault, another folder or an older request belong to a
+            // question nobody is waiting on any more.
+            if (ticket !== metaTicket || state.root !== root || state.metaFolder !== folder) return state.meta;
             state.meta = cache.rows || [];
+            state.metaStatus = 'ready';
+            state.metaError = '';
         } catch (e) {
-            if (state.root !== root) return state.meta;
-            fail(e); state.meta = null;
+            if (ticket !== metaTicket || state.root !== root) return state.meta;
+            state.meta = null;
+            state.metaStatus = 'failed';
+            state.metaError = typeof e === 'string' ? e : (e && e.message) || String(e);
         }
         return state.meta;
+    }
+
+    // A user action (folder chip, Reload, Retry) is allowed to ask again.
+    function reloadTable(force) {
+        state.meta = null;
+        state.metaStatus = 'idle';
+        loadMeta(force).then(() => { if (state.view === 'table') renderTable(); });
+        renderTable();
     }
 
     function chipButton(label, active, onClick, title) {
@@ -2753,59 +2783,131 @@
         return new Date(Number(ms)).toLocaleDateString();
     }
 
-    function renderTable() {
-        tableView.textContent = '';
-        if (!state.root) { tableView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
-        if (!state.meta) { loadMeta(false).then(renderTable); return; }
+    // The table is a shell built once per vault: the folder chips, the filter input,
+    // the sort chips and the rows each have their own container and are redrawn on
+    // their own. Typing in the filter redraws only the rows and the count, so the
+    // input keeps its focus, its selection and any IME composition in progress.
+    let tableShell = null;
+    const TABLE_COLUMNS = 8;
 
-        const keys = Q.metaColumns(state.meta, 8);
-        const folders = Q.folderList(state.index ? state.index.files : []);
+    function renderTable() {
+        if (!state.root) {
+            tableShell = null;
+            tableView.textContent = '';
+            tableView.appendChild(el('div', 'empty-note', 'Open a vault'));
+            return;
+        }
+        if (!tableShell || tableShell.root !== state.root || !tableView.contains(tableShell.bar)) buildTableShell();
+        if (state.metaStatus === 'idle') {
+            loadMeta(false).then(() => { if (state.view === 'table') renderTable(); });
+        }
+        renderTableFolders();
+        renderTableSort();
+        renderTableBody();
+    }
+
+    function buildTableShell() {
+        tableView.textContent = '';
         const bar = el('div', 'table-bar');
         const nav = el('div', 'table-folders');
-        nav.appendChild(chipButton('vault', state.metaFolder === '',
-            () => { state.metaFolder = ''; state.meta = null; renderTable(); }, 'Every note in the vault'));
-        for (const f of folders) {
-            nav.appendChild(chipButton(f.replace(/\//g, ' / '), state.metaFolder === f,
-                () => { state.metaFolder = f; state.meta = null; renderTable(); }, `Notes in ${f} and below`));
-        }
-        bar.appendChild(nav);
-
         const tools = el('div', 'table-tools');
         const filter = el('input', 'table-filter');
         filter.type = 'text';
         filter.placeholder = 'Filter rows';
+        filter.setAttribute('aria-label', 'Filter rows');
         filter.value = state.metaFilter;
-        filter.oninput = () => { state.metaFilter = filter.value; renderTable(); };
+        filter.oninput = () => { state.metaFilter = filter.value; renderTableBody(); };
         tools.appendChild(filter);
-        tools.appendChild(chipButton(state.metaGallery ? 'Gallery' : 'Rows', state.metaGallery,
-            () => { state.metaGallery = !state.metaGallery; renderTable(); }, 'Cards or rows'));
-        tools.appendChild(chipButton('Reload', false,
-            () => loadMeta(true).then(renderTable), 'Re-read every note'));
-        bar.appendChild(tools);
-
+        const layout = chipButton('', false, () => { state.metaGallery = !state.metaGallery; renderTableSort(); renderTableBody(); }, 'Cards or rows');
+        tools.appendChild(layout);
+        tools.appendChild(chipButton('Reload', false, () => reloadTable(true), 'Re-read every note'));
         const sort = el('div', 'table-sort');
-        for (const key of [Q.META_NAME_KEY, '__folder', '__modified', '__words', '__tasks', ...keys]) {
-            const label = key.startsWith('__') ? key.slice(2) : key;
-            sort.appendChild(chipButton(label, state.metaKey === key, () => {
-                if (state.metaKey === key) state.metaDir = -state.metaDir;
-                else { state.metaKey = key; state.metaDir = 1; }
-                renderTable();
-            }, state.metaKey === key ? (state.metaDir === 1 ? 'Ascending — click to flip' : 'Descending — click to flip') : 'Sort by this column'));
-        }
-        sort.appendChild(el('span', 'table-count', `${state.meta.length} notes`));
+        const count = el('span', 'table-count');
+        bar.appendChild(nav);
+        bar.appendChild(tools);
         bar.appendChild(sort);
+        const body = el('div', 'table-body');
         tableView.appendChild(bar);
+        tableView.appendChild(body);
+        tableShell = { root: state.root, bar, nav, filter, layout, sort, count, body };
+    }
 
-        const shown = Q.metaSort(Q.metaFilter(state.meta, state.metaFilter, keys),
+    function renderTableFolders() {
+        const { nav } = tableShell;
+        nav.textContent = '';
+        const choose = (folder) => () => { state.metaFolder = folder; reloadTable(false); };
+        nav.appendChild(chipButton('Whole vault', state.metaFolder === '', choose(''), 'Every note in the vault'));
+        const rels = state.index ? state.index.files.map((f) => relPath(f.path)) : [];
+        for (const { folder, count } of Q.vaultFolders(rels)) {
+            nav.appendChild(chipButton(folder.replace(/\//g, ' / '), state.metaFolder === folder,
+                choose(folder), `${count} note${count === 1 ? '' : 's'} in ${folder} and below`));
+        }
+    }
+
+    function tableKeys() {
+        const all = state.meta ? Q.metaColumns(state.meta, Infinity) : [];
+        return { shown: all.slice(0, TABLE_COLUMNS), hidden: all.slice(TABLE_COLUMNS) };
+    }
+
+    function renderTableSort() {
+        const { sort, layout, count } = tableShell;
+        layout.textContent = state.metaGallery ? 'Gallery' : 'Rows';
+        layout.classList.toggle('active', state.metaGallery);
+        sort.textContent = '';
+        const { shown, hidden } = tableKeys();
+        for (const key of [Q.META_NAME_KEY, '__folder', '__modified', '__words', '__tasks', ...shown]) {
+            const label = key.startsWith('__') ? key.slice(2) : key;
+            const active = (state.metaKey || Q.META_NAME_KEY) === key;
+            const chip = chipButton(label + (active ? (state.metaDir === 1 ? ' ↑' : ' ↓') : ''), active, () => {
+                if ((state.metaKey || Q.META_NAME_KEY) === key) state.metaDir = -state.metaDir;
+                else { state.metaKey = key; state.metaDir = 1; }
+                renderTableSort();
+                renderTableBody();
+            }, active ? (state.metaDir === 1 ? 'Ascending — click to flip' : 'Descending — click to flip') : 'Sort by this column');
+            sort.appendChild(chip);
+        }
+        // The column limit is stated, not silent: the rest are still searchable.
+        if (hidden.length) {
+            const more = el('span', 'table-more', `+${hidden.length} more field${hidden.length === 1 ? '' : 's'}`);
+            more.title = `Only the ${TABLE_COLUMNS} most-used fields get a column. The filter still searches these: ${hidden.join(', ')}`;
+            sort.appendChild(more);
+        }
+        sort.appendChild(count);
+    }
+
+    function renderTableBody() {
+        const { body, count } = tableShell;
+        body.textContent = '';
+        if (state.metaStatus === 'failed') {
+            count.textContent = '';
+            const box = el('div', 'empty-note table-failed');
+            box.appendChild(el('div', undefined, 'The table could not be loaded: ' + (state.metaError || 'unknown error')));
+            box.appendChild(chipButton('Retry', false, () => reloadTable(false), 'Ask again'));
+            body.appendChild(box);
+            return;
+        }
+        if (!state.meta) {
+            count.textContent = '';
+            body.appendChild(el('div', 'empty-note', 'Loading…'));
+            return;
+        }
+        const { shown: keys, hidden } = tableKeys();
+        const rows = Q.metaSort(Q.metaFilter(state.meta, state.metaFilter, keys.concat(hidden)),
             state.metaKey || Q.META_NAME_KEY, state.metaDir);
-        if (!shown.length) {
-            tableView.appendChild(el('div', 'empty-note', 'No notes match that filter'));
+        count.textContent = rows.length === state.meta.length
+            ? `${rows.length} notes` : `${rows.length} of ${state.meta.length} notes`;
+        if (!state.meta.length) {
+            body.appendChild(el('div', 'empty-note', state.metaFolder ? `No notes in ${state.metaFolder}` : 'No notes in this vault yet'));
+            return;
+        }
+        if (!rows.length) {
+            body.appendChild(el('div', 'empty-note', 'No notes match that filter'));
             return;
         }
         if (state.metaGallery) {
             const grid = el('div', 'table-gallery');
-            for (const row of shown) grid.appendChild(galleryCard(row, keys));
-            tableView.appendChild(grid);
+            for (const row of rows) grid.appendChild(galleryCard(row, keys));
+            body.appendChild(grid);
             return;
         }
         const head = el('div', 'table-row head');
@@ -2814,8 +2916,20 @@
         head.appendChild(el('span', 'table-cell num', 'words'));
         head.appendChild(el('span', 'table-cell num', 'tasks'));
         head.appendChild(el('span', 'table-cell num', 'edited'));
-        tableView.appendChild(head);
-        for (const row of shown) tableView.appendChild(tableRowEl(row, keys));
+        body.appendChild(head);
+        for (const row of rows) body.appendChild(tableRowEl(row, keys));
+    }
+
+    // A row opens its note through the shared transition, and the editor is shown
+    // when it lands. The table keeps its folder, filter and sort in `state`, so
+    // coming back to it finds the same view.
+    async function openFromTable(path) {
+        const ok = await navigate(path);
+        if (!ok) return;
+        state.view = 'edit';
+        state.prevView = 'edit';
+        applyView();
+        saveSession();
     }
 
     function tableRowEl(row, keys) {
@@ -2836,7 +2950,7 @@
             row.open_tasks ? `${row.open_tasks} open` : row.done_tasks ? `${row.done_tasks} done` : '—'));
         line.appendChild(el('span', 'table-cell num', relTime(row.mtime_ms)));
         line.title = row.path;
-        line.onclick = () => navigate(row.path);
+        line.onclick = () => { openFromTable(row.path); };
         return line;
     }
 
@@ -2854,7 +2968,7 @@
         card.appendChild(el('div', 'table-card-foot',
             `${row.words} words · ${row.open_tasks} open tasks · ${relTime(row.mtime_ms)}`));
         card.title = row.path;
-        card.onclick = () => navigate(row.path);
+        card.onclick = () => { openFromTable(row.path); };
         return card;
     }
 

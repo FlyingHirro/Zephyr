@@ -779,17 +779,50 @@
         return field ? String(field.value) : '';
     }
 
+    const META_NUMERIC_KEYS = new Set(['__modified', '__words', '__tasks']);
+    const NUMBER_LIKE = /^[-+]?(\d+(\.\d*)?|\.\d+)(e[-+]?\d+)?$/i;
+
+    // A column is numeric when every value it has is a number: "2, 10" sorts as
+    // numbers, "v2, v10" as text. Empty cells sort last in both directions, and the
+    // path breaks ties, so the same rows always come out in the same order.
     function metaSort(rows, key, dir) {
         const sign = dir === -1 ? -1 : 1;
-        const order = key === '__modified' || key === '__words' || key === '__tasks'
-            ? (row) => Number(metaValue(row, key)) || 0
-            : (row) => metaValue(row, key).toLowerCase();
+        const values = new Map(rows.map((row) => [row, metaValue(row, key).trim()]));
+        const builtin = META_NUMERIC_KEYS.has(key);
+        const filled = [...values.values()].filter((v) => v !== '');
+        const numeric = builtin || (filled.length > 0 && filled.every((v) => NUMBER_LIKE.test(v)));
+        const byPath = (a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
         return [...rows].sort((a, b) => {
-            const x = order(a), y = order(b);
-            if (x < y) return -1 * sign;
-            if (x > y) return 1 * sign;
-            return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+            const x = values.get(a), y = values.get(b);
+            const xEmpty = !builtin && x === '', yEmpty = !builtin && y === '';
+            if (xEmpty || yEmpty) return xEmpty && yEmpty ? byPath(a, b) : xEmpty ? 1 : -1;
+            let cmp;
+            if (numeric) cmp = (Number(x) || 0) - (Number(y) || 0);
+            else {
+                const xl = x.toLowerCase(), yl = y.toLowerCase();
+                cmp = xl < yl ? -1 : xl > yl ? 1 : 0;
+            }
+            return cmp ? cmp * sign : byPath(a, b);
         });
+    }
+
+    // Every folder that holds a note, its ancestors included, with how many notes
+    // sit in it and below. Built from vault-relative paths, so a note in
+    // Work/Projects makes both "Work" and "Work/Projects" choosable. The vault root
+    // is not listed: the table offers it as its own, labelled choice.
+    function vaultFolders(relPaths) {
+        const counts = new Map();
+        for (const rel of relPaths || []) {
+            const parts = String(rel).replace(/\\/g, '/').split('/').slice(0, -1).filter(Boolean);
+            for (let i = 1; i <= parts.length; i++) {
+                const folder = parts.slice(0, i).join('/');
+                counts.set(folder, (counts.get(folder) || 0) + 1);
+            }
+        }
+        return [...counts.keys()].sort((a, b) => {
+            const x = a.toLowerCase(), y = b.toLowerCase();
+            return x < y ? -1 : x > y ? 1 : 0;
+        }).map((folder) => ({ folder, count: counts.get(folder) }));
     }
 
     function metaFilter(rows, query, keys) {
@@ -873,7 +906,7 @@
         saveSession, loadSession, readingTime,
         folderColors, setFolderColor, clearFolderColor, resetFolderColors,
         tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR,
-        META_NAME_KEY, metaValue, metaSort, metaFilter, metaColumns,
+        META_NAME_KEY, metaValue, metaSort, metaFilter, metaColumns, vaultFolders,
         KANBAN_COLUMNS, dueDate, daySlice, kanbanColumns
     };
 })();

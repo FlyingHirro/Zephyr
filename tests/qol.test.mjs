@@ -931,3 +931,34 @@ const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/li
   });
   test('renamePath reports what it touched', () => assert.deepEqual(changed, { recent: true, pinned: true, session: true }));
 }
+
+// ---------- the database view: numbers, empties and folders ----------
+{
+  const row = (path, rank) => ({ path, name: path, fields: rank === null ? [] : [{ key: 'rank', value: rank }] });
+  const rows = [row('c.md', ''), row('a.md', '10'), row('b.md', '2'), row('d.md', null)];
+  const order = (dir) => Q.metaSort(rows, 'rank', dir).map((r) => r.path);
+  test('a numeric column sorts 2, 10, then the empties, ascending', () => {
+    assert.deepEqual(order(1), ['b.md', 'a.md', 'c.md', 'd.md']);
+  });
+  test('and 10, 2, then the empties, descending', () => {
+    assert.deepEqual(order(-1), ['a.md', 'b.md', 'c.md', 'd.md']);
+  });
+  test('a column with any non-number sorts as text', () => {
+    const text = [row('a.md', 'v10'), row('b.md', 'v2')];
+    assert.deepEqual(Q.metaSort(text, 'rank', 1).map((r) => r.path), ['a.md', 'b.md']);
+  });
+  test('equal values fall back to the path, the same order every time', () => {
+    const tie = [row('z.md', '1'), row('m.md', '1'), row('a.md', '1')];
+    assert.deepEqual(Q.metaSort(tie, 'rank', -1).map((r) => r.path), ['a.md', 'm.md', 'z.md']);
+  });
+  test('vaultFolders lists every folder with a note, ancestors included', () => {
+    assert.deepEqual(Q.vaultFolders(['Alpha.md', 'Projects/Beta.md', 'Work/Projects/Gamma.md', 'Work/Delta.md']), [
+      { folder: 'Projects', count: 1 },
+      { folder: 'Work', count: 2 },
+      { folder: 'Work/Projects', count: 1 },
+    ]);
+  });
+  test('vaultFolders has no blank entry for the root', () => {
+    assert.deepEqual(Q.vaultFolders(['Alpha.md', 'Beta.md']), []);
+  });
+}
