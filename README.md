@@ -156,7 +156,7 @@ Set `ZEPHYR_VAULT` instead of passing `--vault` every time. A note is a name (`A
 
 ### Frontend harness (dev-only)
 
-`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of `src-tauri/src/lib.rs` (same ordering, scoring, link resolution, task toggling, cache-freshness, frontmatter rows, due dates, attachments, asset reads, graph physics and watcher rules). It exercises the real frontend in a browser without the native folder picker.
+`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of the Rust backend (`src-tauri/src/lib.rs` and `src-tauri/src/vault/`) (same ordering, scoring, link resolution, task toggling, cache-freshness, frontmatter rows, due dates, attachments, asset reads, graph physics and watcher rules). It exercises the real frontend in a browser without the native folder picker.
 
 ```bash
 python dev/ipc-harness/server.py     # http://127.0.0.1:8123/index.html
