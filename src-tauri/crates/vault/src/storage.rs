@@ -78,9 +78,27 @@ pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
     }
 }
 
+// Test-only fault injection: a test names one step of write_via_temp and the
+// write fails there, the way a permission error, a full disk or a refused rename
+// would. Outside `cargo test` `fault` is an empty function.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[inline(always)]
+fn fault(_step: &'static str) -> Result<(), String> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get()) == Some(_step) {
+        return Err(format!("injected failure at {_step}"));
+    }
+    Ok(())
+}
+
 /// The bytes land in a temporary file that is flushed and synced, the target is
 /// checked again while the write gate is held, then the temp replaces it.
 pub fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
+    fault("create")?;
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     #[cfg(unix)]
@@ -88,8 +106,10 @@ pub fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<
         file.set_permissions(mode).map_err(|e| e.to_string())?;
     }
     file.write_all(bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    fault("write")?;
     file.flush().map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
+    fault("sync")?;
     drop(file);
     if let Some(want) = expected {
         let again = fs::read(target).ok().map(|b| revision_of(&b));
@@ -97,6 +117,7 @@ pub fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<
             return Err(CONFLICT.to_string());
         }
     }
+    fault("replace")?;
     replace_file(target, tmp)
 }
 

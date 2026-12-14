@@ -23,6 +23,8 @@ pub mod index;
 pub mod search;
 pub mod storage;
 pub mod tasks;
+#[cfg(test)]
+mod tests;
 
 pub use index::*;
 pub use search::*;
