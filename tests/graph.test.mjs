@@ -319,6 +319,25 @@ await settle();
 check('the layout settles and stops asking for frames', backendCalls.ticks.length >= 3 && pending() === 0,
     `${backendCalls.ticks.length} ticks, ${pending()} queued`);
 
+// A refresh with the same notes and links is a redraw: no seed, no frames, no
+// movement, even with a different note highlighted. New links do re-seed.
+{
+    const seeds = backendCalls.seeds.length, ticks = backendCalls.ticks.length;
+    const still = backend.positions();
+    backend.setData(nodes(3), [{ from: 'n0', to: 'n1' }, { from: 'n1', to: 'n2' }], 'note1.md');
+    rafFlush();
+    await settle();
+    check('the same notes and links ask the backend for nothing',
+        backendCalls.seeds.length === seeds && backendCalls.ticks.length === ticks && pending() === 0,
+        `${backendCalls.seeds.length - seeds} seeds, ${backendCalls.ticks.length - ticks} ticks, ${pending()} queued`);
+    check('and move nothing', backend.positions().every((p, i) => p.x === still[i].x && p.y === still[i].y));
+    backend.setData(nodes(3), [{ from: 'n0', to: 'n1' }, { from: 'n1', to: 'n2' }, { from: 'n0', to: 'n2' }]);
+    rafFlush();
+    await settle();
+    check('a new link seeds a new layout', backendCalls.seeds.length === seeds + 1, `${backendCalls.seeds.length - seeds} seeds`);
+    while (pending()) { rafFlush(); await settle(); }
+}
+
 // The old canvas budget of 380 is gone with the spatial hash: 420 nodes arrive
 // whole, and only graphs past 4000 are trimmed, keeping the busiest nodes.
 backend.setData(nodes(420), []);
