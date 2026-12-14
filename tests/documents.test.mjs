@@ -429,6 +429,23 @@ test('flush waits for a write already in flight instead of retrying it', async (
     assert.equal(disk.files['Alpha.md'], 'two\n');
 });
 
+test('a forced write after a failed save still carries the last known disk version', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'A\n' });
+    const session = opened('Alpha.md', 'A\n', disk);
+    docs.touch(session, 'mine\n');
+    const write = disk.write;
+    disk.write = async () => { throw new Error('the file is locked'); };
+    const failed = await docs.save(session, disk);
+    disk.write = write;
+    assert.equal(failed.status, 'blocked');
+    assert.equal(session.conflictRevision, null, 'a failed write is not a conflict');
+    disk.files['Alpha.md'] = 'sync client\n';  // someone else writes in the meantime
+    const forced = await docs.overwrite(session, disk);
+    assert.equal(disk.calls.write[0].expectedRevision, rev('A\n'), 'the retry dropped the version check');
+    assert.equal(forced.status, 'conflict');
+    assert.equal(disk.files['Alpha.md'], 'sync client\n', 'the outside version must survive');
+});
+
 test('an overwrite authorizes the version the user was shown, not whatever is there now', async () => {
     const disk = fakeDisk({ 'Alpha.md': 'A\n' });
     const session = opened('Alpha.md', 'A\n', disk);

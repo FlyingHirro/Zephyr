@@ -1878,6 +1878,36 @@ fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The id every edge ends up with: its own, trimmed, or a generated `e{i}` that no
+/// other edge already uses. Two edges with the same explicit id are refused: the
+/// board deletes and selects edges by id, so one Delete would remove both.
+fn edge_ids(edges: &[CanvasEdge]) -> Result<Vec<String>, String> {
+    let mut taken = std::collections::HashSet::new();
+    for e in edges {
+        let id = e.id.trim();
+        if !id.is_empty() && !taken.insert(id.to_string()) {
+            return Err(format!("Duplicate canvas edge id \"{id}\""));
+        }
+    }
+    let mut out = Vec::with_capacity(edges.len());
+    for (i, e) in edges.iter().enumerate() {
+        let id = e.id.trim();
+        if !id.is_empty() {
+            out.push(id.to_string());
+            continue;
+        }
+        let mut name = format!("e{i}");
+        let mut n = 1;
+        while taken.contains(&name) {
+            name = format!("e{i}-{n}");
+            n += 1;
+        }
+        taken.insert(name.clone());
+        out.push(name);
+    }
+    Ok(out)
+}
+
 /// What a canvas can and cannot round-trip. Structural damage is an error; anything
 /// merely unsupported is reported and opens read-only, so no edit can quietly drop
 /// a type, a field, a length or an edge shape Zephyr does not understand.
@@ -1945,6 +1975,7 @@ fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
         }
     }
 
+    let names = edge_ids(&doc.edges)?;
     for (i, e) in doc.edges.iter().enumerate() {
         let (from, to) = edge_endpoints(e);
         if from.trim().is_empty() || to.trim().is_empty() {
@@ -1961,7 +1992,7 @@ fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
         }
         if e.id.trim().is_empty() {
             // An edge needs an id to be selectable. Naming one adds a key, drops none.
-            problems.push(format!("edge {i} has no id, so Zephyr names it \"e{i}\""));
+            problems.push(format!("edge {i} has no id, so Zephyr names it \"{}\"", names[i]));
         }
     }
     Ok((problems, read_only))
@@ -1993,12 +2024,9 @@ fn read_canvas_at(path: String) -> Result<CanvasRead, String> {
     }
     let (problems, read_only) = inspect_canvas(&doc)?;
     // Edges without an id still need one to be selectable; the problems say it happened.
-    for (i, e) in doc.edges.iter_mut().enumerate() {
-        if e.id.trim().is_empty() {
-            e.id = format!("e{i}");
-        } else {
-            e.id = e.id.trim().to_string();
-        }
+    let names = edge_ids(&doc.edges)?;
+    for (e, name) in doc.edges.iter_mut().zip(names) {
+        e.id = name;
     }
     Ok(CanvasRead {
         doc,
@@ -3425,6 +3453,19 @@ mod tests {
         let dup = root.join("dup.canvas");
         fs::write(&dup, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"a","x":1,"y":1}]}"#).unwrap();
         assert!(read_canvas_at(dup.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas node id"));
+
+        // Two edges sharing an id would both go on one Delete: refused, as before.
+        let dup_edge = root.join("dup-edge.canvas");
+        fs::write(&dup_edge, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"b","x":1,"y":1}],"edges":[{"id":"x","fromId":"a","toId":"b"},{"id":" x ","fromId":"b","toId":"a"}]}"#).unwrap();
+        assert!(read_canvas_at(dup_edge.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas edge id"));
+
+        // A generated name never collides with an id another edge already has.
+        let named = root.join("named.canvas");
+        fs::write(&named, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"b","x":1,"y":1}],"edges":[{"id":"e1","fromId":"a","toId":"b"},{"id":"","fromId":"b","toId":"a"}]}"#).unwrap();
+        let read = read_canvas_at(named.to_string_lossy().to_string()).unwrap();
+        assert_eq!(read.doc.edges[0].id, "e1");
+        assert_eq!(read.doc.edges[1].id, "e1-1");
+        assert_eq!(read.problems.last().map(String::as_str), Some("edge 1 has no id, so Zephyr names it \"e1-1\""));
 
         let dangling = root.join("bad.canvas");
         fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#).unwrap();
