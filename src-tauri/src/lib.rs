@@ -6,29 +6,18 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
-use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 use walkdir::WalkDir;
 
-pub mod cli;
-mod vault;
+pub use zephyr_vault::cli;
+pub use zephyr_vault::*;
 
-pub use vault::index::*;
-use vault::storage::*;
-
-// .attachments holds pasted images: they belong to a note, not to the tree.
-// .zephyr-journal holds drafts Zephyr could not write (see save_locked). None of
-// these are vault content, so the index and the file tree skip them.
-const JOURNAL_DIR: &str = ".zephyr-journal";
-const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments", JOURNAL_DIR];
-const MAX_SEARCH_FILES: usize = 60;
-const MAX_MATCHES_PER_FILE: usize = 6;
 // Canvas documents are JSON beside the notes: bounded so a stray file cannot
 // blow up the view or the memory footprint.
 const MAX_CANVAS_NODES: usize = 300;
@@ -42,12 +31,6 @@ const MAX_CANVAS_LABEL: usize = 200;
 const CANVAS_SHAPES: [&str; 5] = ["rounded", "square", "diamond", "ellipse", "hexagon"];
 // Node types Zephyr can draw and write back byte-for-byte. Anything else is a problem.
 const CANVAS_NODE_TYPES: [&str; 5] = ["text", "shape", "link", "file", "group"];
-// A draft that could not be saved is journaled up to this size, one entry per file.
-// A recovery draft is bigger than a conflict preview: losing the draft of a long
-// note is the whole point of the journal. Past this the draft is refused loudly
-// rather than silently dropped.
-const JOURNAL_MAX_BYTES: usize = 4_000_000;
-
 /// Window-close states. A boolean is not enough: cancelling a save must put the
 /// guard back, so the next close request gets the same protection.
 const CLOSE_IDLE: u8 = 0;
@@ -55,9 +38,6 @@ const CLOSE_IDLE: u8 = 0;
 const CLOSE_WAITING: u8 = 1;
 /// The page resolved unsaved work and asked to close; this one may go through.
 const CLOSE_AUTHORIZED: u8 = 2;
-// How much of the outside version is handed back for a comparison.
-const MAX_CONFLICT_PREVIEW: usize = 200_000;
-const CONFLICT: &str = "conflict";
 // Pasted attachments land in a folder beside the note that references them, so
 // a note can carry its images without a cloud.
 const ATTACHMENT_DIR: &str = ".attachments";
@@ -83,83 +63,6 @@ pub struct FileEntry {
     pub path: String,
     pub is_dir: bool,
     pub children: Vec<FileEntry>,
-}
-
-#[derive(Serialize, Clone)]
-pub struct NoteMeta {
-    pub path: String,
-    pub name: String,
-    pub size: usize,
-    pub mtime_ms: u64,
-    pub words: usize,
-    /// Wiki-link targets exactly as written (may be unresolved).
-    pub links: Vec<String>,
-    pub headings: Vec<String>,
-    /// Lowercased, sorted, deduplicated: frontmatter `tags:` plus inline #tags.
-    pub tags: Vec<String>,
-}
-
-/// A file as the freshness probe sees it: path, mtime in ms, length in bytes.
-pub type FileStamp = (String, u64, u64);
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-pub struct TagCount {
-    pub tag: String,
-    /// Number of notes carrying the tag (not occurrences).
-    pub count: usize,
-}
-
-#[derive(Serialize, Clone)]
-pub struct TaskItem {
-    pub file: String,
-    pub file_name: String,
-    pub line: usize,
-    pub text: String,
-    pub done: bool,
-    pub indent: usize,
-    /// A `📅 2026-12-11` annotation scraped off the task line, if it has one.
-    pub due: Option<String>,
-}
-
-#[derive(Serialize, Clone)]
-pub struct GraphNode {
-    pub id: String,
-    pub name: String,
-    pub degree: usize,
-    pub resolved: bool,
-}
-
-#[derive(Serialize, Clone)]
-pub struct GraphEdge {
-    pub from: String,
-    pub to: String,
-}
-
-#[derive(Serialize, Clone)]
-pub struct VaultStats {
-    pub notes: usize,
-    pub words: usize,
-    pub bytes: usize,
-    pub edges: usize,
-    pub unresolved: usize,
-    pub tasks: usize,
-    pub done_tasks: usize,
-    pub tags: usize,
-    pub rebuild_ms: u64,
-}
-
-#[derive(Serialize, Clone)]
-pub struct Match {
-    pub line: usize,
-    pub text: String,
-}
-
-#[derive(Serialize, Clone)]
-pub struct SearchResult {
-    pub file: String,
-    pub name: String,
-    pub score: usize,
-    pub matches: Vec<Match>,
 }
 
 /// A `.canvas` node. Field names match the JSON Canvas shapes (`type`, `fromId`,
@@ -269,34 +172,6 @@ pub struct CanvasEntry {
     pub mtime_ms: u64,
 }
 
-#[derive(Serialize, Clone)]
-pub struct VaultIndex {
-    pub root: String,
-    pub generated_ms: u64,
-    /// Wall clock when the scan began, before any file was read. A file whose
-    /// mtime is at or after this may have changed mid-scan, so it marks the
-    /// index stale. Backend-only: the frontend never sees it.
-    #[serde(skip)]
-    pub scan_started_ms: u64,
-    /// The change counter this index was built against. The page compares it to
-    /// the last one it saw to know the table and the board are out of date.
-    pub generation: u64,
-    /// Every note path with its mtime and size, as seen when the scan began. The
-    /// freshness probe compares the whole set: an outside rename that keeps the
-    /// mtime, or a delete plus a create that keeps the count, still changes it.
-    #[serde(skip)]
-    pub snapshot: Vec<FileStamp>,
-    pub files: Vec<NoteMeta>,
-    pub nodes: Vec<GraphNode>,
-    pub edges: Vec<GraphEdge>,
-    /// target file path -> files that link to it
-    pub backlinks: HashMap<String, Vec<String>>,
-    pub tasks: Vec<TaskItem>,
-    /// Every tag in the vault, busiest first.
-    pub tags: Vec<TagCount>,
-    pub stats: VaultStats,
-}
-
 /// One frontmatter key as the table view shows it.
 #[derive(Debug, PartialEq, Clone, Serialize)]
 pub struct MetaField {
@@ -348,63 +223,6 @@ pub struct Asset {
     pub data: String,
     pub mime: String,
     pub bytes: usize,
-}
-
-/// What `read_file` hands back: the text, the version it was read at, and the
-/// newline shape, so a save can say which version it expected to replace.
-#[derive(Serialize, Clone, Debug)]
-pub struct FileContent {
-    pub content: String,
-    pub revision: String,
-    /// "crlf" when the file uses \r\n, "lf" otherwise.
-    pub eol: String,
-    pub final_newline: bool,
-    pub bytes: usize,
-    pub mtime_ms: u64,
-}
-
-/// What the disk holds right now, for the changed-on-disk check.
-#[derive(Serialize, Clone, Debug)]
-pub struct DiskState {
-    pub exists: bool,
-    pub revision: String,
-    pub bytes: usize,
-    pub mtime_ms: u64,
-}
-
-/// The result of a save. Only "saved" and "created" mean the bytes landed;
-/// "conflict" and "missing" are typed results rather than errors, so the page can
-/// offer Compare / Save a copy / Reload / Overwrite instead of assuming.
-#[derive(Serialize, Clone, Debug)]
-pub struct WriteOutcome {
-    pub status: String,
-    /// The version these bytes have, or the version found on disk.
-    pub revision: String,
-    pub disk_revision: Option<String>,
-    pub disk_content: Option<String>,
-    pub message: Option<String>,
-    pub bytes: usize,
-    pub mtime_ms: u64,
-}
-
-/// One task edit, checked against a known version and a known task text.
-#[derive(Serialize, Clone, Debug)]
-pub struct TaskEditOutcome {
-    /// "saved" | "unchanged" | "conflict" | "missing" | "stale"
-    pub status: String,
-    pub revision: String,
-    pub line: usize,
-    pub line_text: Option<String>,
-    pub message: Option<String>,
-}
-
-/// A draft Zephyr could not write, kept until the user resolves it.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct JournalEntry {
-    pub path: String,
-    pub message: String,
-    pub saved_ms: u64,
-    pub content: String,
 }
 
 /// One frame of the force-directed layout. Positions are flat `[x, y, ...]`,
@@ -488,69 +306,24 @@ struct VaultWatch {
 
 #[derive(Default)]
 pub struct AppState {
-    // Shared, not copied: a warm hit hands out the same index instead of deep-cloning
-    // 1200 notes, their links and the backlink maps on every refresh.
-    cache: Mutex<Option<Arc<VaultIndex>>>,
+    /// The open vault, its index cache, change counter and write gate: the part
+    /// zephyr-cli shares (zephyr_vault::Store).
+    store: Store,
     /// The table view's rows, derived from the same scan as the index.
     meta: Mutex<Option<Arc<MetaCache>>>,
     /// The graph layout while the graph view is open.
     graph: Mutex<GraphSlot>,
     /// The notify watcher on the open vault.
     watcher: Mutex<Option<VaultWatch>>,
-    /// The vault's change counter. Every Zephyr write, rename, delete and every
-    /// watcher event moves it; an index remembers the value it was built against,
-    /// so a change that lands during a scan is never cleared by that scan finishing.
-    /// Shared with the watcher's callback, which bumps it the moment a change
-    /// arrives instead of after the debounce.
-    changes: Arc<AtomicU64>,
-    /// Every Zephyr write goes through this gate, so two saves of one file cannot
-    /// interleave and a version check cannot be undercut by a concurrent write.
-    gate: Mutex<()>,
-    /// Counter for temporary-file names, so two saves never share one.
-    tmp: AtomicU64,
     /// Window-close guard: CLOSE_IDLE, CLOSE_WAITING or CLOSE_AUTHORIZED. Only a
     /// close the page authorized goes through; cancelling or failing a save puts it
     /// back to idle, so a second request is protected like the first.
     close_state: AtomicU8,
-    /// The folder picked in the native dialog, canonicalized. Only `open_vault`
-    /// sets it, and every file command refuses paths outside it, so a script
-    /// that got into the webview still cannot touch the rest of the disk.
-    vault: Mutex<Option<PathBuf>>,
-}
-
-/// Something in the vault changed: any cached index is now suspect.
-fn mark_changed(changes: &AtomicU64) {
-    changes.fetch_add(1, Ordering::SeqCst);
-}
-
-fn outside_vault(path: &Path) -> String {
-    format!("Refused: {} is outside the open vault", path.display())
-}
-
-/// `path`, if it lies inside `vault` (already canonical). The path may not
-/// exist yet (a new note in a new folder): the deepest part that does exist is
-/// resolved, symlinks included, so a link cannot lead outside. `..` is refused
-/// outright rather than reasoned about.
-fn inside_vault(vault: &Path, path: &Path) -> Result<PathBuf, String> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(outside_vault(path));
-    }
-    let mut existing = path;
-    // symlink_metadata, not exists(): a dangling symlink must be resolved
-    // (and fail), not skipped, or a write would follow it out of the vault.
-    while existing.symlink_metadata().is_err() {
-        existing = existing.parent().ok_or_else(|| outside_vault(path))?;
-    }
-    let real = existing.canonicalize().map_err(|_| outside_vault(path))?;
-    if real.starts_with(vault) {
-        Ok(path.to_path_buf())
-    } else {
-        Err(outside_vault(path))
-    }
 }
 
 fn vault_path(state: &AppState, path: &str) -> Result<PathBuf, String> {
     let vault = state
+        .store
         .vault
         .lock()
         .map_err(|e| e.to_string())?
@@ -558,22 +331,6 @@ fn vault_path(state: &AppState, path: &str) -> Result<PathBuf, String> {
         .ok_or_else(|| "No vault is open".to_string())?;
     inside_vault(&vault, Path::new(path))
 }
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn mtime_ms(path: &Path) -> u64 {
-    path.metadata()
-        .and_then(|m| m.modified())
-        .map(|t| t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))
-        .unwrap_or(0)
-}
-
-// ---------- versions, guarded writes, journaled drafts (the rules: vault/storage.rs) ----------
-
 /// The version of one file, for a check that must not read the whole note.
 #[tauri::command]
 fn file_state(path: String, state: tauri::State<'_, AppState>) -> Result<DiskState, String> {
@@ -582,13 +339,13 @@ fn file_state(path: String, state: tauri::State<'_, AppState>) -> Result<DiskSta
 
 #[tauri::command]
 fn journal_list(state: tauri::State<'_, AppState>) -> Result<Vec<JournalEntry>, String> {
-    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     Ok(journal_entries(&vault))
 }
 
 #[tauri::command]
 fn journal_read(path: String, state: tauri::State<'_, AppState>) -> Result<Option<JournalEntry>, String> {
-    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     journal_read_at(&vault, &vault_path(&state, &path)?)
 }
 
@@ -602,9 +359,9 @@ struct JournalOutcome {
 
 #[tauri::command]
 fn journal_save(path: String, content: String, message: Option<String>, state: tauri::State<'_, AppState>) -> Result<JournalOutcome, String> {
-    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     let target = vault_path(&state, &path)?;
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     match journal_write(&vault, &target, &content, message.as_deref().unwrap_or("draft kept deliberately")) {
         Ok(()) => Ok(JournalOutcome { status: "ok".to_string(), message: None }),
         Err(e) => Ok(JournalOutcome { status: "blocked".to_string(), message: Some(e) }),
@@ -614,7 +371,7 @@ fn journal_save(path: String, content: String, message: Option<String>, state: t
 /// Drops the journaled draft for one file: the user chose to throw it away.
 #[tauri::command]
 fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     journal_clear(&vault, &vault_path(&state, &path)?);
     Ok(())
 }
@@ -634,8 +391,8 @@ async fn open_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) ->
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
     let real = path.canonicalize().map_err(|e| e.to_string())?;
-    *state.vault.lock().map_err(|e| e.to_string())? = Some(real);
-    mark_changed(&state.changes);
+    *state.store.vault.lock().map_err(|e| e.to_string())? = Some(real);
+    mark_changed(&state.store.changes);
     // The path as picked, not canonical: on Windows canonicalize() yields
     // \\?\C:\... paths the frontend's path helpers do not expect.
     Ok(Some(path.to_string_lossy().to_string()))
@@ -721,7 +478,7 @@ fn write_file(
     state: tauri::State<'_, AppState>,
 ) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
-    save_at(&state, &path, &content, expected_revision.as_deref())
+    save_at(&state.store, &path, &content, expected_revision.as_deref())
 }
 
 /// A brand-new file, written only if the destination is free: exclusive creation,
@@ -733,14 +490,14 @@ fn create_file(
     state: tauri::State<'_, AppState>,
 ) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     if path.exists() {
         return Err("File already exists".to_string());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    create_at(&state, &path, &content.unwrap_or_default())
+    create_at(&state.store, &path, &content.unwrap_or_default())
 }
 
 /// A brand-new board, validated like a save is. Going through `create_file` would
@@ -756,17 +513,18 @@ fn create_canvas_at(state: &AppState, path: &Path, doc: CanvasDoc) -> Result<Wri
     if json.len() > MAX_CANVAS_BYTES {
         return Err(format!("this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it", json.len()));
     }
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     if path.exists() {
         return Err("File already exists".to_string());
     }
-    create_at(state, path, &json)
+    create_at(&state.store, path, &json)
 }
 
 #[tauri::command]
 fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     let path = vault_path(&state, &path)?;
     let vault = state
+        .store
         .vault
         .lock()
         .map_err(|e| e.to_string())?
@@ -774,9 +532,9 @@ fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String
         .ok_or_else(|| "No vault is open".to_string())?;
     // Under the write gate: a delete must not race with a save that would
     // recreate the file the user just threw away.
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     let trash = move_to_trash(&vault, &path)?;
-    mark_changed(&state.changes);
+    mark_changed(&state.store.changes);
     Ok(trash.to_string_lossy().to_string())
 }
 
@@ -819,72 +577,6 @@ fn search_files(root: String, query: String, state: tauri::State<'_, AppState>) 
     search_in(&vault_path(&state, &root)?, &query)
 }
 
-fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> {
-    if !root.is_dir() {
-        return Err(format!("Not a directory: {root:?}"));
-    }
-    let needle = query.to_lowercase();
-    let files = collect_md_files(root);
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
-    let chunk = files.len().div_ceil(workers).max(1);
-
-    let mut handles = Vec::new();
-    for group in files.chunks(chunk) {
-        let group = group.to_vec();
-        let needle = needle.clone();
-        handles.push(thread::spawn(move || {
-            let mut hits = Vec::new();
-            for path in &group {
-                let Ok(content) = fs::read_to_string(path) else {
-                    continue;
-                };
-                let mut matches = Vec::new();
-                let mut score = 0usize;
-                for (i, line) in content.lines().enumerate() {
-                    if line.to_lowercase().contains(&needle) {
-                        score += 1;
-                        if matches.len() < MAX_MATCHES_PER_FILE {
-                            matches.push(Match {
-                                line: i + 1,
-                                text: line.trim().chars().take(160).collect(),
-                            });
-                        }
-                    }
-                }
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if name.to_lowercase().contains(&needle) {
-                    score += 20;
-                }
-                if score > 0 {
-                    hits.push(SearchResult {
-                        file: path.to_string_lossy().to_string(),
-                        name,
-                        score,
-                        matches,
-                    });
-                }
-            }
-            hits
-        }));
-    }
-
-    let mut results = Vec::new();
-    for handle in handles {
-        if let Ok(part) = handle.join() {
-            results.extend(part);
-        }
-    }
-    results.sort_by(|a, b| b.score.cmp(&a.score).then(a.name.cmp(&b.name)));
-    results.truncate(MAX_SEARCH_FILES);
-    Ok(results)
-}
-
 #[tauri::command(async)]
 fn vault_index(
     root: String,
@@ -896,7 +588,7 @@ fn vault_index(
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
     }
-    index_for(path, &state, force.unwrap_or(false))
+    index_for(path, &state.store, force.unwrap_or(false))
 }
 
 #[tauri::command(async)]
@@ -910,7 +602,7 @@ fn get_backlinks(
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
     }
-    let index = index_for(path, &state, false)?;
+    let index = index_for(path, &state.store, false)?;
     let Some(target) = resolve_note(&index, path, &filename) else {
         return Ok(Vec::new());
     };
@@ -922,8 +614,8 @@ fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>
     vault_path(&state, &path)?;
     // Through the write gate, so a rename never lands between a save's version
     // check and its replace.
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
-    rename_note_at(path, new_name, &state.changes)
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    rename_note_at(path, new_name, &state.store.changes)
 }
 
 /// The file name a rename produces. The extension comes from the document being
@@ -990,174 +682,6 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The checkbox of a task line as a byte range, plus whether it is ticked. Only a
-/// marker at the start of the line counts, so a literal `[ ]` inside the task's own
-/// text is never touched.
-fn task_marker(line: &str) -> Option<(usize, usize, bool)> {
-    let indent = line.len() - line.trim_start().len();
-    let body = &line[indent..];
-    let marker_start = match body.chars().next() {
-        Some('-' | '*' | '+') => {
-            let after = &body[1..];
-            if !after.trim_start().starts_with('[') {
-                return None;
-            }
-            indent + 1 + (after.len() - after.trim_start().len())
-        }
-        Some(_) if body.starts_with('[') => indent,
-        _ => return None,
-    };
-    let rest = &line[marker_start..];
-    let done = if rest.starts_with("[ ]") {
-        false
-    } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
-        true
-    } else {
-        return None;
-    };
-    Some((marker_start, marker_start + "[ ]".len(), done))
-}
-
-/// Tick or untick a task, leaving the rest of the line byte-for-byte intact.
-fn set_task_state(line: &str, done: bool) -> Option<String> {
-    let (start, end, current) = task_marker(line)?;
-    if current == done {
-        return Some(line.to_string());
-    }
-    Some(format!("{}{}{}", &line[..start], if done { "[x]" } else { "[ ]" }, &line[end..]))
-}
-
-/// The task's text exactly as the index reports it (a `📅` token included), so the
-/// page can hand back what it believed the line said.
-fn task_text(line: &str) -> Option<String> {
-    let (_start, end, _done) = task_marker(line)?;
-    Some(line[end..].trim().to_string())
-}
-
-/// The `📅` token: replaced where it sits, appended when there is none, or dropped.
-/// Everything else on the line stays exactly as it was, including trailing spaces.
-fn set_due_token(line: &str, due: Option<&str>) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let Some(at) = chars.iter().position(|c| *c == '📅') else {
-        return match due {
-            // The date goes after the text, so the text's trailing spaces move.
-            Some(date) => format!("{} 📅 {date}", line.trim_end()),
-            None => line.to_string(),
-        };
-    };
-    let mut i = at + 1;
-    while i < chars.len() && chars[i].is_whitespace() {
-        i += 1;
-    }
-    let mut j = i;
-    while j < chars.len() && !chars[j].is_whitespace() {
-        j += 1;
-    }
-    match due {
-        Some(date) => {
-            let mut out: String = chars[..i].iter().collect();
-            out.push_str(date);
-            out.extend(chars[j..].iter());
-            out
-        }
-        None => {
-            // The marker and its token go, along with the space that separated them
-            // from the text. The text's own trailing whitespace stays put.
-            let head: String = chars[..at].iter().collect();
-            let mut out = head.trim_end().to_string();
-            out.extend(chars[j..].iter());
-            out
-        }
-    }
-}
-
-/// One 1-based line without its terminator, or None past the end of the file.
-fn line_body(content: &str, line: usize) -> Option<String> {
-    content
-        .split_inclusive('\n')
-        .enumerate()
-        .find(|(i, _)| i + 1 == line)
-        .map(|(_, raw)| raw.trim_end_matches('\n').trim_end_matches('\r').to_string())
-}
-
-/// Replace one 1-based line, keeping every other byte: line endings, CRLF,
-/// indentation and a missing final newline all survive.
-fn splice_line(content: &str, line: usize, new_body: &str) -> Option<String> {
-    let mut start = 0usize;
-    for (i, raw) in content.split_inclusive('\n').enumerate() {
-        if i + 1 == line {
-            // The replacement goes where the line's body was; the terminator and
-            // everything after it come straight from the original bytes.
-            let end = start + raw.trim_end_matches('\n').trim_end_matches('\r').len();
-            return Some(format!("{}{}{}", &content[..start], new_body, &content[end..]));
-        }
-        start += raw.len();
-    }
-    None
-}
-
-/// The one task operation: the marker, the due date, or both, against a version the
-/// caller read and a task text the caller saw. A line number alone is never trusted.
-fn apply_task_edit_at(
-    state: &AppState,
-    vault: &Path,
-    path: &Path,
-    line: usize,
-    expected_text: Option<&str>,
-    expected_revision: Option<&str>,
-    done: Option<bool>,
-    due: Option<&str>,
-) -> Result<TaskEditOutcome, String> {
-    let answer = |status: &str, revision: String, line_text: Option<String>, message: String| TaskEditOutcome {
-        status: status.to_string(),
-        revision,
-        line,
-        line_text,
-        message: Some(message),
-    };
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(answer("missing", String::new(), None, format!("there is no file at {}", path.display())));
-        }
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let disk_rev = revision_of(content.as_bytes());
-    if expected_revision.is_some() && expected_revision != Some(disk_rev.as_str()) {
-        return Ok(answer("conflict", disk_rev, line_body(&content, line), "the file changed since Zephyr read it; nothing was written".to_string()));
-    }
-    let Some(old) = line_body(&content, line) else {
-        return Ok(answer("stale", disk_rev, None, format!("line {line} is past the end of the file")));
-    };
-    if task_marker(&old).is_none() {
-        return Ok(answer("stale", disk_rev, Some(old.clone()), format!("line {line} is not a task: {}", old.trim())));
-    }
-    if let Some(want) = expected_text {
-        if task_text(&old).as_deref() != Some(want) {
-            return Ok(answer("stale", disk_rev, Some(old.clone()), format!("line {line} now reads {:?}", old.trim())));
-        }
-    }
-    let mut updated = old.clone();
-    if let Some(want_done) = done {
-        updated = set_task_state(&updated, want_done).ok_or_else(|| "Not a task line".to_string())?;
-    }
-    if let Some(token) = due {
-        updated = set_due_token(&updated, if token.is_empty() { None } else { Some(token) });
-    }
-    if updated == old {
-        return Ok(TaskEditOutcome { status: "unchanged".to_string(), revision: disk_rev, line, line_text: Some(old), message: None });
-    }
-    let next = splice_line(&content, line, &updated).ok_or_else(|| "Line not found".to_string())?;
-    let wrote = save_locked(vault, state, path, &next, Some(disk_rev.as_str()))?;
-    Ok(TaskEditOutcome {
-        status: wrote.status,
-        revision: wrote.revision,
-        line,
-        line_text: Some(updated),
-        message: wrote.message,
-    })
-}
-
 /// `due`: a date sets the token, an empty string removes it, nothing leaves it alone.
 #[tauri::command]
 fn apply_task_edit(
@@ -1181,13 +705,14 @@ fn apply_task_edit(
     };
     let path = vault_path(&state, &path)?;
     let vault = state
+        .store
         .vault
         .lock()
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or_else(|| "No vault is open".to_string())?;
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
-    apply_task_edit_at(&state, &vault, &path, line, expected_text.as_deref(), expected_revision.as_deref(), done, token.as_deref())
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    apply_task_edit_at(&state.store, &vault, &path, line, expected_text.as_deref(), expected_revision.as_deref(), done, token.as_deref())
 }
 
 fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
@@ -1396,7 +921,7 @@ fn save_canvas_doc(vault: &Path, state: &AppState, path: &Path, doc: CanvasDoc, 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    save_locked(vault, state, path, &json, expected)
+    save_locked(vault, &state.store, path, &json, expected)
 }
 
 #[tauri::command]
@@ -1408,12 +933,13 @@ fn save_canvas(
 ) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
     let vault = state
+        .store
         .vault
         .lock()
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or_else(|| "No vault is open".to_string())?;
-    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     save_canvas_doc(&vault, &state, &path, doc, expected_revision.as_deref())
 }
 
@@ -1562,7 +1088,7 @@ fn build_metadata(root: &Path, index: &VaultIndex) -> Vec<MetadataRow> {
 /// Rows for a vault, reused until the index they came from is rebuilt: freshness
 /// rides on the index, so a cache hit here costs no file reads at all.
 fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<MetaCache>, String> {
-    let index = index_for(root, state, force)?;
+    let index = index_for(root, &state.store, force)?;
     let hit = state.meta.lock().map_err(|e| e.to_string())?.clone();
     if !force
         && hit
@@ -2016,7 +1542,7 @@ fn watch_vault(
     }
     let flag = Arc::new(AtomicBool::new(false));
     let debounce_flag = flag.clone();
-    let changes = state.changes.clone();
+    let changes = state.store.changes.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         // An error is a change we could not see: invalidate rather than trust the
@@ -2118,6 +1644,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn temp_vault(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zephyr-test-{tag}-{}-{}", now_ms(), std::process::id()));
@@ -2232,7 +1759,7 @@ mod tests {
     /// A state with a vault already chosen, which is what every file command needs.
     fn vault_state(root: &Path) -> AppState {
         let state = AppState::default();
-        *state.vault.lock().unwrap() = Some(root.canonicalize().unwrap());
+        *state.store.vault.lock().unwrap() = Some(root.canonicalize().unwrap());
         state
     }
 
@@ -2248,26 +1775,26 @@ mod tests {
         let rev = revision_of(fs::read(&note).unwrap().as_slice());
 
         // The text the index reports for this line, due token included.
-        let flip = apply_task_edit_at(&state, &vault, &note, 1, Some("Ship 📅 2026-01-02"), Some(&rev), Some(true), None).unwrap();
+        let flip = apply_task_edit_at(&state.store, &vault, &note, 1, Some("Ship 📅 2026-01-02"), Some(&rev), Some(true), None).unwrap();
         assert_eq!(flip.status, "saved");
         assert_eq!(flip.line_text.as_deref(), Some("- [x] Ship 📅 2026-01-02  "));
         assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
 
         // The date moves, and the marker stays as it is.
         let disk = disk_state_at(&note);
-        let moved = apply_task_edit_at(&state, &vault, &note, 1, None, Some(disk.revision.as_str()), None, Some("2027-03-04")).unwrap();
+        let moved = apply_task_edit_at(&state.store, &vault, &note, 1, None, Some(disk.revision.as_str()), None, Some("2027-03-04")).unwrap();
         assert_eq!(moved.status, "saved");
         assert_eq!(moved.line_text.as_deref(), Some("- [x] Ship 📅 2027-03-04  "));
-        let cleared = apply_task_edit_at(&state, &vault, &note, 1, None, None, None, Some("")).unwrap();
+        let cleared = apply_task_edit_at(&state.store, &vault, &note, 1, None, None, None, Some("")).unwrap();
         assert_eq!(cleared.status, "saved");
         assert_eq!(cleared.line_text.as_deref(), Some("- [x] Ship  "));
 
         // A line that is not a task, and a line past the end.
-        assert_eq!(apply_task_edit_at(&state, &vault, &note, 4, None, None, Some(true), None).unwrap().status, "stale");
-        assert_eq!(apply_task_edit_at(&state, &vault, &note, 9, None, None, Some(true), None).unwrap().status, "stale");
+        assert_eq!(apply_task_edit_at(&state.store, &vault, &note, 4, None, None, Some(true), None).unwrap().status, "stale");
+        assert_eq!(apply_task_edit_at(&state.store, &vault, &note, 9, None, None, Some(true), None).unwrap().status, "stale");
 
         // The text moved under the caller: the line is reported, not rewritten.
-        let stale = apply_task_edit_at(&state, &vault, &note, 1, Some("Ship Zephyr"), None, Some(false), None).unwrap();
+        let stale = apply_task_edit_at(&state.store, &vault, &note, 1, Some("Ship Zephyr"), None, Some(false), None).unwrap();
         assert_eq!(stale.status, "stale");
         assert_eq!(stale.line_text.as_deref(), Some("- [x] Ship  "));
         // The message shows the line trimmed; line_text keeps the bytes as they are.
@@ -2275,13 +1802,13 @@ mod tests {
         assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
 
         // An already-ticked task is untouched, and says so.
-        let same = apply_task_edit_at(&state, &vault, &note, 3, Some("Done"), None, Some(true), None).unwrap();
+        let same = apply_task_edit_at(&state.store, &vault, &note, 3, Some("Done"), None, Some(true), None).unwrap();
         assert_eq!(same.status, "unchanged");
         assert_eq!(same.message, None);
 
         // A version that is not what the disk holds: conflict, and nothing written.
         let before = fs::read_to_string(&note).unwrap();
-        let clash = apply_task_edit_at(&state, &vault, &note, 3, Some("Done"), Some("v0-0000000000000000-0000000000000000"), Some(false), None).unwrap();
+        let clash = apply_task_edit_at(&state.store, &vault, &note, 3, Some("Done"), Some("v0-0000000000000000-0000000000000000"), Some(false), None).unwrap();
         assert_eq!(clash.status, "conflict");
         assert_eq!(clash.revision, revision_of(before.as_bytes()));
         assert_eq!(fs::read_to_string(&note).unwrap(), before);
@@ -2305,14 +1832,14 @@ mod tests {
         let state = vault_state(&root);
         let vault = root.canonicalize().unwrap();
         let mine = "two\n";
-        let saved = save_at(&state, &note, mine, Some(&revision_of(b"one\n"))).unwrap();
+        let saved = save_at(&state.store, &note, mine, Some(&revision_of(b"one\n"))).unwrap();
         assert_eq!(saved.status, "saved");
         assert_eq!(saved.revision, revision_of(mine.as_bytes()));
         assert_eq!(fs::read_to_string(&note).unwrap(), mine);
 
         // Something else rewrote the file: the save is refused, the draft is kept.
         fs::write(&note, "three\n").unwrap();
-        let clash = save_at(&state, &note, "four\n", Some(&revision_of(mine.as_bytes()))).unwrap();
+        let clash = save_at(&state.store, &note, "four\n", Some(&revision_of(mine.as_bytes()))).unwrap();
         assert_eq!(clash.status, "conflict");
         assert_eq!(clash.disk_revision.as_deref(), Some(revision_of(b"three\n").as_str()));
         assert_eq!(clash.disk_content.as_deref(), Some("three\n"));
@@ -2321,13 +1848,13 @@ mod tests {
         assert_eq!(journaled.content, "four\n");
 
         // Overwriting deliberately clears the journal.
-        let forced = save_at(&state, &note, "five\n", None).unwrap();
+        let forced = save_at(&state.store, &note, "five\n", None).unwrap();
         assert_eq!(forced.status, "saved");
         assert!(journal_read_at(&vault, &note).unwrap().is_none());
         assert_eq!(fs::read_to_string(&note).unwrap(), "five\n");
 
         // Same bytes as the disk: reported as saved without touching anything.
-        let noop = save_at(&state, &note, "five\n", Some(&revision_of(b"five\n"))).unwrap();
+        let noop = save_at(&state.store, &note, "five\n", Some(&revision_of(b"five\n"))).unwrap();
         assert_eq!(noop.status, "saved");
         fs::remove_dir_all(&root).ok();
     }
@@ -2340,7 +1867,7 @@ mod tests {
         #[cfg(unix)]
         std::fs::hard_link(&note, root.join("hard.md")).unwrap();
         let state = vault_state(&root);
-        save_at(&state, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
+        save_at(&state.store, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -2369,7 +1896,7 @@ mod tests {
         write(&note, "one\n");
         let state = vault_state(&root);
         fs::remove_file(&note).unwrap();
-        let gone = save_at(&state, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
+        let gone = save_at(&state.store, &note, "two\n", Some(&revision_of(b"one\n"))).unwrap();
         assert_eq!(gone.status, "missing");
         assert!(!note.exists(), "Zephyr recreated a file the user deleted");
         fs::remove_dir_all(&root).ok();
@@ -2380,14 +1907,14 @@ mod tests {
         let root = temp_vault("create");
         let note = root.join("New.md");
         let state = vault_state(&root);
-        let made = create_at(&state, &note, "fresh\n").unwrap();
+        let made = create_at(&state.store, &note, "fresh\n").unwrap();
         assert_eq!(made.status, "created");
         assert_eq!(fs::read_to_string(&note).unwrap(), "fresh\n");
-        assert!(create_at(&state, &note, "clobbered\n").is_err());
+        assert!(create_at(&state.store, &note, "clobbered\n").is_err());
         assert_eq!(fs::read_to_string(&note).unwrap(), "fresh\n", "an existing file was overwritten");
         // A folder that does not exist yet is made, not escaped.
         let nested = root.join("Deep/Newer.md");
-        assert_eq!(create_at(&state, &nested, "x\n").unwrap().status, "created");
+        assert_eq!(create_at(&state.store, &nested, "x\n").unwrap().status, "created");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -2477,12 +2004,12 @@ mod tests {
         let root = temp_vault("fresh");
         write(&root.join("a.md"), "one");
         let state = AppState::default();
-        let first = index_for(&root, &state, false).unwrap();
+        let first = index_for(&root, &state.store, false).unwrap();
         assert!(is_fresh(&root, &first));
         std::thread::sleep(std::time::Duration::from_millis(30));
         write(&root.join("b.md"), "two");
         assert!(!is_fresh(&root, &first));
-        let second = index_for(&root, &state, false).unwrap();
+        let second = index_for(&root, &state.store, false).unwrap();
         assert_eq!(second.stats.notes, 2);
         fs::remove_dir_all(&root).ok();
     }
@@ -2492,16 +2019,16 @@ mod tests {
         let root = temp_vault("cache");
         write(&root.join("a.md"), "one");
         let state = AppState::default();
-        let first = index_for(&root, &state, false).unwrap();
+        let first = index_for(&root, &state.store, false).unwrap();
         assert_eq!(first.stats.notes, 1);
-        let again = index_for(&root, &state, false).unwrap();
+        let again = index_for(&root, &state.store, false).unwrap();
         assert_eq!(first.stats.notes, again.stats.notes);
         assert_eq!(first.generated_ms, again.generated_ms);
         // A warm hit hands out the same index; it must not deep-copy the vault.
         assert!(Arc::ptr_eq(&first, &again), "warm hit deep-cloned the index");
         fs::write(root.join("c.md"), "three").unwrap();
-        mark_changed(&state.changes);
-        let third = index_for(&root, &state, false).unwrap();
+        mark_changed(&state.store.changes);
+        let third = index_for(&root, &state.store, false).unwrap();
         assert_eq!(third.stats.notes, 2);
         // A rebuild hands out a new index. (Comparing generated_ms here was
         // flaky: a fast rebuild lands in the same millisecond.)
@@ -2649,11 +2176,11 @@ mod tests {
         backdate(&root.join("Alpha.md"), 60_000);
         backdate(&root.join("Beta.md"), 60_000);
         let state = AppState::default();
-        let first = index_for(&root, &state, false).unwrap();
+        let first = index_for(&root, &state.store, false).unwrap();
         // fs::rename keeps the mtime and the count; no watcher event is sent here.
         fs::rename(root.join("Alpha.md"), root.join("Renamed.md")).unwrap();
         assert!(!is_fresh(&root, &first), "a rename with the same mtime looked fresh");
-        let second = index_for(&root, &state, false).unwrap();
+        let second = index_for(&root, &state.store, false).unwrap();
         let names: Vec<&str> = second.files.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["Beta.md", "Renamed.md"]);
         fs::remove_dir_all(&root).ok();
@@ -2665,11 +2192,11 @@ mod tests {
         write(&root.join("Alpha.md"), "a");
         backdate(&root.join("Alpha.md"), 60_000);
         let state = AppState::default();
-        let first = index_for(&root, &state, false).unwrap();
+        let first = index_for(&root, &state.store, false).unwrap();
         fs::remove_file(root.join("Alpha.md")).unwrap();
         write(&root.join("Gamma.md"), "g");
         backdate(&root.join("Gamma.md"), 60_000);
-        let second = index_for(&root, &state, false).unwrap();
+        let second = index_for(&root, &state.store, false).unwrap();
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.files[0].name, "Gamma.md");
         fs::remove_dir_all(&root).ok();
@@ -2683,18 +2210,18 @@ mod tests {
         let state = AppState::default();
         // A scan reads the counter (0), a change lands while it runs (counter 1),
         // and the scan finishes and is cached with the value it started from.
-        let during = Arc::new(build_index_at(&root, state.changes.load(Ordering::SeqCst)));
-        mark_changed(&state.changes);
-        *state.cache.lock().unwrap() = Some(during.clone());
+        let during = Arc::new(build_index_at(&root, state.store.changes.load(Ordering::SeqCst)));
+        mark_changed(&state.store.changes);
+        *state.store.cache.lock().unwrap() = Some(during.clone());
         // The finished scan did not clear anything: the next request builds again.
-        let next = index_for(&root, &state, false).unwrap();
+        let next = index_for(&root, &state.store, false).unwrap();
         assert!(!Arc::ptr_eq(&during, &next), "a change during the scan was forgotten");
         assert_eq!(next.generation, 1);
         // And now it is fresh: no further change, same files.
-        assert!(Arc::ptr_eq(&next, &index_for(&root, &state, false).unwrap()));
+        assert!(Arc::ptr_eq(&next, &index_for(&root, &state.store, false).unwrap()));
         // An older build that finishes last does not replace the newer one.
-        keep_newest(&mut state.cache.lock().unwrap(), Arc::new(build_index_at(&root, 0)));
-        assert_eq!(state.cache.lock().unwrap().as_ref().unwrap().generation, 1);
+        keep_newest(&mut state.store.cache.lock().unwrap(), Arc::new(build_index_at(&root, 0)));
+        assert_eq!(state.store.cache.lock().unwrap().as_ref().unwrap().generation, 1);
         fs::remove_dir_all(&root).ok();
     }
 
@@ -2731,7 +2258,7 @@ mod tests {
         let mut cold = Vec::new();
         for _ in 0..3 {
             let started = Instant::now();
-            let index = index_for(&root, &state, true).unwrap();
+            let index = index_for(&root, &state.store, true).unwrap();
             assert_eq!(index.stats.notes, notes);
             assert_eq!(index.stats.tasks, notes * 2);
             assert!(index.stats.edges > 0);
@@ -2741,7 +2268,7 @@ mod tests {
         let mut warm = Vec::new();
         for _ in 0..5 {
             let started = Instant::now();
-            let index = index_for(&root, &state, false).unwrap();
+            let index = index_for(&root, &state.store, false).unwrap();
             assert_eq!(index.stats.notes, notes);
             warm.push(started.elapsed().as_millis() as u64);
         }
@@ -2814,14 +2341,14 @@ mod tests {
         let mut notes = 0;
         for _ in 0..runs {
             let t = Instant::now();
-            let index = index_for(&root, &state, true).unwrap();
+            let index = index_for(&root, &state.store, true).unwrap();
             cold.push(ms(t));
             notes = index.stats.notes;
         }
         let mut cached = Vec::new();
         for _ in 0..runs {
             let t = Instant::now();
-            index_for(&root, &state, false).unwrap();
+            index_for(&root, &state.store, false).unwrap();
             cached.push(ms(t));
         }
         // What one save costs the index: the write marks a change, and the next
@@ -2830,12 +2357,12 @@ mod tests {
         let mut after_save = Vec::new();
         for k in 0..runs {
             fs::write(&scratch, format!("# Scratch\n\nedit {k} links [[Note 1]]\n")).unwrap();
-            mark_changed(&state.changes);
+            mark_changed(&state.store.changes);
             let t = Instant::now();
-            index_for(&root, &state, false).unwrap();
+            index_for(&root, &state.store, false).unwrap();
             after_save.push(ms(t));
         }
-        let index = index_for(&root, &state, false).unwrap();
+        let index = index_for(&root, &state.store, false).unwrap();
         let mut metadata = Vec::new();
         for _ in 0..runs {
             let t = Instant::now();
@@ -3056,9 +2583,9 @@ mod tests {
         write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
         write(&root.join("Note.md"), "hi");
         let state = AppState::default();
-        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.changes).unwrap();
+        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.store.changes).unwrap();
         assert_eq!(Path::new(&canvas).file_name().unwrap().to_string_lossy(), "Plan.canvas");
-        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.changes).unwrap();
+        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.store.changes).unwrap();
         assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
         fs::remove_dir_all(&root).ok();
     }
@@ -3073,7 +2600,7 @@ mod tests {
         let at = |name: &str| root.join(name).to_string_lossy().to_string();
 
         // A dot in the title is not an extension: the note stays a note, in the tree.
-        let renamed = rename_note_at(at("Alpha.md"), "Release 1.2".into(), &state.changes).unwrap();
+        let renamed = rename_note_at(at("Alpha.md"), "Release 1.2".into(), &state.store.changes).unwrap();
         assert_eq!(renamed, at("Release 1.2.md"));
         assert!(!root.join("Alpha.md").exists(), "the old path is gone");
         assert!(!root.join("Release 1.2").exists(), "no extension-less file was made");
@@ -3081,20 +2608,20 @@ mod tests {
         assert!(index.files.iter().any(|f| f.path == renamed), "the renamed note is still indexed");
 
         // Typing the note's own extension is the same rename.
-        let again = rename_note_at(renamed.clone(), "Release 1.3.MD".into(), &state.changes).unwrap();
+        let again = rename_note_at(renamed.clone(), "Release 1.3.MD".into(), &state.store.changes).unwrap();
         assert_eq!(again, at("Release 1.3.md"));
 
         // A note never becomes a canvas, nor a canvas a note.
-        let err = rename_note_at(again.clone(), "Plan.canvas".into(), &state.changes).unwrap_err();
+        let err = rename_note_at(again.clone(), "Plan.canvas".into(), &state.store.changes).unwrap_err();
         assert!(err.contains("cannot become a canvas"), "{err}");
         assert!(root.join("Release 1.3.md").exists());
-        let err = rename_note_at(at("Board.canvas"), "Plan.md".into(), &state.changes).unwrap_err();
+        let err = rename_note_at(at("Board.canvas"), "Plan.md".into(), &state.store.changes).unwrap_err();
         assert!(err.contains("cannot become a note"), "{err}");
-        let board = rename_note_at(at("Board.canvas"), "Plan v2".into(), &state.changes).unwrap();
+        let board = rename_note_at(at("Board.canvas"), "Plan v2".into(), &state.store.changes).unwrap();
         assert_eq!(board, at("Plan v2.canvas"));
 
         // A collision changes nothing.
-        let err = rename_note_at(again.clone(), "Taken".into(), &state.changes).unwrap_err();
+        let err = rename_note_at(again.clone(), "Taken".into(), &state.store.changes).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(fs::read_to_string(root.join("Taken.md")).unwrap(), "t");
         assert!(root.join("Release 1.3.md").exists(), "the old name survives a refused rename");
@@ -3446,7 +2973,7 @@ mod tests {
 
         // A save of the flat note clears its own journal and must leave the other alone.
         let state = vault_state(&root);
-        assert_eq!(save_at(&state, &flat, "flat now\n", None).unwrap().status, "saved");
+        assert_eq!(save_at(&state.store, &flat, "flat now\n", None).unwrap().status, "saved");
         let listed = journal_entries(&vault);
         assert_eq!(listed.len(), 1, "the nested draft vanished: {listed:?}");
         assert_eq!(listed[0].content, "nested draft\n");
@@ -3462,7 +2989,7 @@ mod tests {
         write(&note, "one\n");
         let state = vault_state(&root);
         fs::remove_file(&note).unwrap();
-        let gone = save_at(&state, &note, "my draft\n", Some(&revision_of(b"one\n"))).unwrap();
+        let gone = save_at(&state.store, &note, "my draft\n", Some(&revision_of(b"one\n"))).unwrap();
         assert_eq!(gone.status, "missing");
         assert!(gone.message.as_deref().unwrap().contains(".zephyr-journal"),
                 "the answer never said where the draft went: {:?}", gone.message);
@@ -3481,7 +3008,7 @@ mod tests {
         let vault = root.canonicalize().unwrap();
         // The journal entry's own path is a directory, so nothing can be written there.
         fs::create_dir_all(vault.join(JOURNAL_DIR).join("Alpha.md.zjournal")).unwrap();
-        let clash = save_at(&state, &note, "mine\n", Some(&revision_of(b"other\n"))).unwrap();
+        let clash = save_at(&state.store, &note, "mine\n", Some(&revision_of(b"other\n"))).unwrap();
         assert_eq!(clash.status, "conflict");
         assert!(clash.message.as_deref().unwrap().contains("recovery copy failed"),
                 "a swallowed journal error: {:?}", clash.message);

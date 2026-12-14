@@ -4,7 +4,7 @@
 // resolution as the app, and like the app it never touches a file outside
 // the vault.
 
-use super::*;
+use crate::*;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
 

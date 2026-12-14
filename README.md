@@ -139,7 +139,7 @@ To start Zephyr without a terminal window:
 
 ### Command line (`zephyr-cli`)
 
-The same build also produces `src-tauri/target/release/zephyr-cli`: the vault commands without a window, printing JSON, so scripts and agents can work with a vault. It uses the same index, search and link resolution as the app and never touches a file outside the vault.
+`./Zephyr.sh` also builds `src-tauri/target/release/zephyr-cli`: the vault commands without a window, printing JSON, so scripts and agents can work with a vault. It is built from `src-tauri/crates/vault`, the crate that holds the app's storage, index, search, link resolution and task rules, so the two cannot drift apart, and it needs no Tauri or WebView to build: `cd src-tauri && cargo build --release -p zephyr-vault` works on a headless machine. Like the app, it never touches a file outside the vault.
 
 ```bash
 zephyr-cli list   --vault ~/notes          # every note: path, rel, name, words, tags, links, headings
@@ -156,7 +156,7 @@ Set `ZEPHYR_VAULT` instead of passing `--vault` every time. A note is a name (`A
 
 ### Frontend harness (dev-only)
 
-`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of the Rust backend (`src-tauri/src/lib.rs` and `src-tauri/src/vault/`) (same ordering, scoring, link resolution, task toggling, cache-freshness, frontmatter rows, due dates, attachments, asset reads, graph physics and watcher rules). It exercises the real frontend in a browser without the native folder picker.
+`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub backed by a Python mirror of the Rust backend (`src-tauri/src/lib.rs` and `src-tauri/crates/vault/`) (same ordering, scoring, link resolution, task toggling, cache-freshness, frontmatter rows, due dates, attachments, asset reads, graph physics and watcher rules). It exercises the real frontend in a browser without the native folder picker.
 
 ```bash
 python dev/ipc-harness/server.py     # http://127.0.0.1:8123/index.html

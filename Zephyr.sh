@@ -57,6 +57,10 @@ fi
 
 echo "Building Zephyr..."
 cargo tauri build --no-bundle
+# zephyr-cli lives in its own crate (src-tauri/crates/vault), which the app build
+# does not produce; it lands beside the app in the same target folder.
+( cd "$root/src-tauri" && cargo build --release -p zephyr-vault --bin zephyr-cli ) \
+    || echo "zephyr-cli did not build; the app is unaffected."
 
 if [[ ! -x "$bin" ]]; then
     echo "Build finished but $bin is missing."

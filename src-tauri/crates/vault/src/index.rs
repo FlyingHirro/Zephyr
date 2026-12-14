@@ -6,7 +6,7 @@ use crate::*;
 
 /// Stat-only, split across threads: serially this probe cost more than the
 /// rebuild it was supposed to skip. Sorted by path, so two stamps compare whole.
-pub(crate) fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
+pub fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
     let threads = paths.len().div_ceil(200).clamp(1, 8);
     let chunk = paths.len().div_ceil(threads).max(1);
     let mut handles = Vec::new();
@@ -27,14 +27,14 @@ pub(crate) fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
     out
 }
 
-pub(crate) fn is_ignored(dir: &Path) -> bool {
+pub fn is_ignored(dir: &Path) -> bool {
     dir
         .file_name()
         .map(|n| IGNORED_DIRS.contains(&n.to_string_lossy().as_ref()))
         .unwrap_or(false)
 }
 
-pub(crate) fn collect_md_files(root: &Path) -> Vec<PathBuf> {
+pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
     WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -52,7 +52,7 @@ pub(crate) fn collect_md_files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-pub(crate) fn extract_links(content: &str) -> Vec<String> {
+pub fn extract_links(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while let Some(pos) = content[cursor..].find("[[") {
@@ -68,7 +68,7 @@ pub(crate) fn extract_links(content: &str) -> Vec<String> {
     out
 }
 
-pub(crate) fn extract_headings(content: &str) -> Vec<String> {
+pub fn extract_headings(content: &str) -> Vec<String> {
     content
         .lines()
         .filter_map(|line| {
@@ -93,7 +93,7 @@ pub(crate) fn extract_headings(content: &str) -> Vec<String> {
 /// Splits leading YAML frontmatter from a note: `(Some(frontmatter), body)`.
 /// It must open on the very first line with `---` and close with a `---` or
 /// `...` line; anything else is ordinary Markdown and `(None, content)`.
-pub(crate) fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
+pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
     let text = content.strip_prefix('\u{feff}').unwrap_or(content);
     let Some(after_open) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) else {
         return (None, content);
@@ -112,7 +112,7 @@ pub(crate) fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
 /// One tag as written (`#Project/Alpha`, `"draft"`) to its index form
 /// (`project/alpha`), or None when it is not a usable tag. Letters, digits,
 /// `_`, `-` and `/` only, and not all digits, so `#123` stays an issue number.
-pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
+pub fn normalize_tag(raw: &str) -> Option<String> {
     let tag = raw
         .trim()
         .trim_matches(|c| c == '"' || c == '\'')
@@ -127,7 +127,7 @@ pub(crate) fn normalize_tag(raw: &str) -> Option<String> {
 /// Tags from frontmatter, in the shapes notes actually use:
 /// `tags: a, b` · `tags: a b` · `tags: [a, "b"]` · a `- item` list on the
 /// following lines. `tag:` is accepted as a synonym. Not a YAML parser.
-pub(crate) fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
+pub fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_list = false;
     for line in frontmatter.lines() {
@@ -165,7 +165,7 @@ pub(crate) fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
 /// starts the text or follows whitespace or `(`, so headings (`# Title`),
 /// URL fragments and `[[Note#Heading]]` are not tags. Fenced code blocks and
 /// inline code spans are skipped.
-pub(crate) fn inline_tags(body: &str) -> Vec<String> {
+pub fn inline_tags(body: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut fence: Option<&str> = None;
     for line in body.lines() {
@@ -205,7 +205,7 @@ pub(crate) fn inline_tags(body: &str) -> Vec<String> {
 }
 
 /// All tags of a note, lowercased, sorted and deduplicated.
-pub(crate) fn extract_tags(content: &str) -> Vec<String> {
+pub fn extract_tags(content: &str) -> Vec<String> {
     let (frontmatter, body) = split_frontmatter(content);
     let mut tags = frontmatter.map(frontmatter_tags).unwrap_or_default();
     tags.extend(inline_tags(body));
@@ -214,7 +214,7 @@ pub(crate) fn extract_tags(content: &str) -> Vec<String> {
     tags
 }
 
-pub(crate) fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
+pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
     let mut out = Vec::new();
     for (i, line) in content.lines().enumerate() {
         let indent = line.len() - line.trim_start().len();
@@ -253,7 +253,7 @@ pub(crate) fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<T
 
 /// A `📅 YYYY-MM-DD` annotation anywhere on a task line: the marker, optional
 /// spaces, then a date-shaped token. Anything else is not a due date.
-pub(crate) fn extract_due(text: &str) -> Option<String> {
+pub fn extract_due(text: &str) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
     let at = chars.iter().position(|c| *c == '📅')?;
     let mut i = at + 1;
@@ -269,7 +269,7 @@ pub(crate) fn extract_due(text: &str) -> Option<String> {
 }
 
 /// `2026-12-11` and nothing else: four digits, two, two.
-pub(crate) fn valid_date(raw: &str) -> Option<String> {
+pub fn valid_date(raw: &str) -> Option<String> {
     let parts: Vec<&str> = raw.split('-').collect();
     let shape = parts.len() == 3
         && parts[0].len() == 4
@@ -279,7 +279,7 @@ pub(crate) fn valid_date(raw: &str) -> Option<String> {
     shape.then(|| raw.to_string())
 }
 
-pub(crate) fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
+pub fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
     let content = fs::read_to_string(path).ok()?;
     let name = path.file_name()?.to_string_lossy().to_string();
     let meta = NoteMeta {
@@ -299,14 +299,14 @@ pub(crate) fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
 /// A note's identity: its vault-relative path with `/` separators, the one
 /// recognised extension dropped, case folded. A dot anywhere else belongs to the
 /// title ("Release 1.2"). Same rule as `noteKey` in qol.js and the Python harness.
-pub(crate) fn note_key(rel: &str) -> String {
+pub fn note_key(rel: &str) -> String {
     let s = rel.replace('\\', "/");
     let s = s.trim_start_matches('/');
     strip_md(s).to_lowercase()
 }
 
 /// One trailing `.md`, in any case.
-pub(crate) fn strip_md(s: &str) -> &str {
+pub fn strip_md(s: &str) -> &str {
     let n = s.len();
     if n >= 3 && s.is_char_boundary(n - 3) && s[n - 3..].eq_ignore_ascii_case(".md") {
         &s[..n - 3]
@@ -316,7 +316,7 @@ pub(crate) fn strip_md(s: &str) -> &str {
 }
 
 /// What a link asks for, in the same shape as `note_key`.
-pub(crate) fn link_key(ident: &str) -> String {
+pub fn link_key(ident: &str) -> String {
     let s = ident.trim().trim_end_matches('\\');
     let mut s = s.replace('\\', "/");
     while let Some(rest) = s.strip_prefix("./") {
@@ -326,7 +326,7 @@ pub(crate) fn link_key(ident: &str) -> String {
     strip_md(s).to_lowercase()
 }
 
-pub(crate) fn rel_of(root: &Path, path: &str) -> String {
+pub fn rel_of(root: &Path, path: &str) -> String {
     match Path::new(path).strip_prefix(root) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => Path::new(path)
@@ -344,10 +344,10 @@ pub struct Resolution {
     pub candidates: Vec<String>,
 }
 
-pub(crate) struct LinkEntry {
-    pub(crate) path: String,
-    pub(crate) key: String,
-    pub(crate) depth: usize,
+pub struct LinkEntry {
+    pub path: String,
+    pub key: String,
+    pub depth: usize,
 }
 
 /// The vault's notes, keyed for link lookups. Built once per index; every caller
@@ -418,7 +418,7 @@ impl LinkTable {
 
 /// Resolve a note identifier (absolute path, vault-relative path, or bare name,
 /// with or without `.md`) to the indexed file's absolute path.
-pub(crate) fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
+pub fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
     LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).path
 }
 
@@ -427,11 +427,11 @@ pub fn note_candidates(index: &VaultIndex, root: &Path, ident: &str) -> Vec<Stri
     LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).candidates
 }
 
-pub(crate) fn build_index(root: &Path) -> VaultIndex {
+pub fn build_index(root: &Path) -> VaultIndex {
     build_index_at(root, 0)
 }
 
-pub(crate) fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
+pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     let started = Instant::now();
     let scan_started_ms = now_ms();
     let paths = collect_md_files(root);
@@ -569,7 +569,7 @@ pub(crate) fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
 /// none of them stamped at or after the scan start (it may have changed while it
 /// was being read). Count and timestamps alone are not enough: an outside rename
 /// keeps both.
-pub(crate) fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
+pub fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
     if cached.root != root.to_string_lossy() {
         return false;
     }
@@ -577,7 +577,7 @@ pub(crate) fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
     now == cached.snapshot && now.iter().all(|(_, mtime, _)| *mtime < cached.scan_started_ms)
 }
 
-pub(crate) fn index_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<VaultIndex>, String> {
+pub fn index_for(root: &Path, state: &Store, force: bool) -> Result<Arc<VaultIndex>, String> {
     // Read before the scan: a change that arrives while the scan runs moves the
     // counter past this value, so the index it produces is already stale and the
     // next request builds again. Nothing is ever "cleared".
@@ -597,7 +597,7 @@ pub(crate) fn index_for(root: &Path, state: &AppState, force: bool) -> Result<Ar
 }
 
 /// Two builds may race: an older one finishing last must not replace a newer one.
-pub(crate) fn keep_newest(slot: &mut Option<Arc<VaultIndex>>, index: Arc<VaultIndex>) {
+pub fn keep_newest(slot: &mut Option<Arc<VaultIndex>>, index: Arc<VaultIndex>) {
     let newer_held = slot
         .as_ref()
         .is_some_and(|held| held.root == index.root && held.generation > index.generation);

@@ -1,12 +1,12 @@
 //! Versioned reads, exclusive creates and safe replacement: the rules that keep a
-//! note's bytes intact. Moved out of lib.rs unchanged (P2.3); the tauri commands
+//! note's bytes intact. Moved out of lib.rs unchanged (P2.3), then into this crate; the tauri commands
 //! that call these stay in lib.rs.
 
 use crate::*;
 
 /// The version of a file's exact bytes. Content-derived, so an edit made by
 /// another program that left the modification time alone is still a new version.
-pub(crate) fn revision_of(bytes: &[u8]) -> String {
+pub fn revision_of(bytes: &[u8]) -> String {
     let len = bytes.len();
     let mut forward: u64 = 0xcbf29ce4842223f5;
     let mut back: u64 = 0x9e3779b97f4a7c15;
@@ -21,7 +21,7 @@ pub(crate) fn revision_of(bytes: &[u8]) -> String {
     format!("v{len}-{forward:016x}-{back:016x}")
 }
 
-pub(crate) fn read_content_at(path: &Path) -> Result<FileContent, String> {
+pub fn read_content_at(path: &Path) -> Result<FileContent, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let content = String::from_utf8(bytes.clone())
         .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
@@ -35,21 +35,21 @@ pub(crate) fn read_content_at(path: &Path) -> Result<FileContent, String> {
     })
 }
 
-pub(crate) fn disk_state_at(path: &Path) -> DiskState {
+pub fn disk_state_at(path: &Path) -> DiskState {
     match fs::read(path) {
         Ok(bytes) => DiskState { exists: true, revision: revision_of(&bytes), bytes: bytes.len(), mtime_ms: mtime_ms(path) },
         Err(_) => DiskState { exists: false, revision: String::new(), bytes: 0, mtime_ms: 0 },
     }
 }
 
-pub(crate) fn tmp_name(target: &Path, counter: u64) -> String {
+pub fn tmp_name(target: &Path, counter: u64) -> String {
     let base = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // Nothing after the last dot, so a temp file never looks like a note or a canvas.
     format!(".zephyr-tmp-{base}-{counter}")
 }
 
 /// Put `tmp` in place of `target` without deleting the original first.
-pub(crate) fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
+pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
@@ -80,7 +80,7 @@ pub(crate) fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
 
 /// The bytes land in a temporary file that is flushed and synced, the target is
 /// checked again while the write gate is held, then the temp replaces it.
-pub(crate) fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
+pub fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
     let mut file = fs::OpenOptions::new().write(true).create_new(true).open(tmp)
         .map_err(|e| format!("{}: {e}", tmp.display()))?;
     #[cfg(unix)]
@@ -100,7 +100,7 @@ pub(crate) fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: 
     replace_file(target, tmp)
 }
 
-pub(crate) fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str, journal_warning: Option<String>) -> WriteOutcome {
+pub fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str, journal_warning: Option<String>) -> WriteOutcome {
     let preview: String = String::from_utf8_lossy(disk).chars().take(MAX_CONFLICT_PREVIEW).collect();
     let message = match journal_warning {
         Some(w) => format!("The file on disk changed since Zephyr read it. Nothing was written; your draft is in the editor, but the recovery copy failed: {w}"),
@@ -119,7 +119,7 @@ pub(crate) fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str, journal_
 
 /// Where a draft that could not be written is kept: one entry per document,
 /// replaced by the next failed save and removed once a save lands.
-pub(crate) fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
+pub fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
     // Mirror the vault's own layout inside the journal. Flatting `Projects/Gamma.md`
     // to `Projects-Gamma.md` gave it the same entry as a note literally named
     // `Projects-Gamma.md`, and saving one erased the other's recovery draft.
@@ -127,7 +127,7 @@ pub(crate) fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(format!("{}.zjournal", vault.join(JOURNAL_DIR).join(rel).display())))
 }
 
-pub(crate) fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
+pub fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
     let Some(file) = journal_path(vault, target) else { return Ok(()); };
     if content.len() > JOURNAL_MAX_BYTES {
         return Err(format!("the draft is {} bytes (max {JOURNAL_MAX_BYTES}), too big to journal", content.len()));
@@ -156,7 +156,7 @@ pub(crate) fn journal_write(vault: &Path, target: &Path, content: &str, message:
     })
 }
 
-pub(crate) fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<JournalEntry>, String> {
+pub fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<JournalEntry>, String> {
     let Some(file) = journal_path(vault, target) else { return Ok(None); };
     if !file.exists() {
         return Ok(None);
@@ -165,14 +165,14 @@ pub(crate) fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<Jour
     Ok(Some(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display()))?))
 }
 
-pub(crate) fn journal_clear(vault: &Path, target: &Path) {
+pub fn journal_clear(vault: &Path, target: &Path) {
     if let Some(file) = journal_path(vault, target) {
         fs::remove_file(file).ok();
     }
 }
 
 /// Every journaled draft in the vault, by path.
-pub(crate) fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
+pub fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
     let dir = vault.join(JOURNAL_DIR);
     if !dir.is_dir() {
         return Vec::new();
@@ -194,7 +194,7 @@ pub(crate) fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
 
 /// Save `content` over `path`. The caller must already hold `state.gate`; the
 /// version check, the temp write and the replace happen under that one lock.
-pub(crate) fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
+pub fn save_locked(vault: &Path, state: &Store, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
     let bytes = content.as_bytes();
     let mine = revision_of(bytes);
     let disk = match fs::read(path) {
@@ -248,7 +248,7 @@ pub(crate) fn save_locked(vault: &Path, state: &AppState, path: &Path, content: 
     Ok(WriteOutcome { status: "saved".to_string(), revision: mine.clone(), disk_revision: Some(mine), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) })
 }
 
-pub(crate) fn save_at(state: &AppState, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
+pub fn save_at(state: &Store, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
     let vault = state.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     let _gate = state.gate.lock().map_err(|e| e.to_string())?;
     save_locked(&vault, state, path, content, expected)
@@ -256,7 +256,7 @@ pub(crate) fn save_at(state: &AppState, path: &Path, content: &str, expected: Op
 
 /// Exclusive creation: `create_new` means the file is never overwritten, and the
 /// bytes are flushed and synced before the outcome is reported.
-pub(crate) fn create_at(state: &AppState, path: &Path, text: &str) -> Result<WriteOutcome, String> {
+pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -281,7 +281,7 @@ pub(crate) fn create_at(state: &AppState, path: &Path, text: &str) -> Result<Wri
 
 /// The vault's trash folder: a deleted file is moved there rather than removed,
 /// and the index skips it, so one careless click is not a data loss.
-pub(crate) fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
+pub fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
