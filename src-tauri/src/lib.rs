@@ -447,6 +447,53 @@ struct GraphSim {
     hold: Option<(usize, f64, f64)>,
 }
 
+/// The open graph's layout, with the generation the page gave it. Seeds, ticks
+/// and stops run on the thread pool and can overtake one another; generations
+/// keep a stop from being undone by a seed that was already on its way, and a
+/// tick for an old layout from moving a new one. Generation 0 means "untagged".
+#[derive(Default)]
+struct GraphSlot {
+    sim: Option<GraphSim>,
+    generation: u64,
+    /// The newest generation the page has closed.
+    stopped: u64,
+}
+
+fn slot_seed(slot: &Mutex<GraphSlot>, sim: GraphSim, generation: u64) -> Result<(), String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if generation != 0 && (generation <= slot.stopped || generation < slot.generation) {
+        return Err("That graph layout was already closed or replaced".to_string());
+    }
+    slot.sim = Some(sim);
+    slot.generation = generation;
+    Ok(())
+}
+
+fn slot_tick(slot: &Mutex<GraphSlot>, hold: Option<[f64; 3]>, generation: u64) -> Result<GraphTick, String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if generation != 0 && generation != slot.generation {
+        return Err("That graph layout was replaced".to_string());
+    }
+    let Some(sim) = slot.sim.as_mut() else {
+        return Err("No graph is running".to_string());
+    };
+    sim.hold = hold.map(|[i, x, y]| (i as usize, x, y));
+    Ok(sim_step(sim))
+}
+
+fn slot_stop(slot: &Mutex<GraphSlot>, generation: u64) -> Result<(), String> {
+    let mut slot = slot.lock().map_err(|e| e.to_string())?;
+    if generation == 0 {
+        slot.sim = None;
+        return Ok(());
+    }
+    slot.stopped = slot.stopped.max(generation);
+    if slot.generation <= generation {
+        slot.sim = None;
+    }
+    Ok(())
+}
+
 /// A background watcher on the vault folder. notify's inotify backend is the
 /// only new dependency: it reports real changes instead of the page polling the
 /// disk, and the debounce loop below turns a burst into one refresh.
@@ -466,7 +513,7 @@ pub struct AppState {
     /// The table view's rows, derived from the same scan as the index.
     meta: Mutex<Option<Arc<MetaCache>>>,
     /// The graph layout while the graph view is open.
-    graph: Mutex<Option<GraphSim>>,
+    graph: Mutex<GraphSlot>,
     /// The notify watcher on the open vault.
     watcher: Mutex<Option<VaultWatch>>,
     /// The vault's change counter. Every Zephyr write, rename, delete and every
@@ -2779,6 +2826,7 @@ fn graph_seed(
     nodes: Vec<String>,
     edges: Vec<usize>,
     positions: Option<Vec<f64>>,
+    generation: Option<u64>,
     state: tauri::State<'_, AppState>,
 ) -> Result<GraphTick, String> {
     let mut sim = make_sim(nodes, edges)?;
@@ -2790,7 +2838,7 @@ fn graph_seed(
         }
     }
     let tick = sim_step(&mut sim);
-    *state.graph.lock().map_err(|e| e.to_string())? = Some(sim);
+    slot_seed(&state.graph, sim, generation.unwrap_or(0))?;
     Ok(tick)
 }
 
@@ -2837,20 +2885,15 @@ fn rows_in_folder(rows: &[MetadataRow], folder: &str) -> Vec<MetadataRow> {
 #[tauri::command(async)]
 fn graph_tick(
     hold: Option<[f64; 3]>,
+    generation: Option<u64>,
     state: tauri::State<'_, AppState>,
 ) -> Result<GraphTick, String> {
-    let mut slot = state.graph.lock().map_err(|e| e.to_string())?;
-    let Some(sim) = slot.as_mut() else {
-        return Err("No graph is running".to_string());
-    };
-    sim.hold = hold.map(|[i, x, y]| (i as usize, x, y));
-    Ok(sim_step(sim))
+    slot_tick(&state.graph, hold, generation.unwrap_or(0))
 }
 
 #[tauri::command]
-fn graph_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    *state.graph.lock().map_err(|e| e.to_string())? = None;
-    Ok(())
+fn graph_stop(generation: Option<u64>, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    slot_stop(&state.graph, generation.unwrap_or(0))
 }
 
 /// Watch the vault in the background and emit `vault-changed` when something
@@ -4161,6 +4204,49 @@ mod tests {
         assert_eq!(tick.positions[4], 123.0);
         assert_eq!(tick.positions[5], -45.0);
         assert!(tick.alpha >= 0.12, "a drag keeps the layout warm");
+    }
+
+    fn small_sim() -> GraphSim {
+        make_sim((0..3).map(|i| format!("n{i}")).collect(), vec![0, 1, 1, 2]).expect("sim")
+    }
+
+    #[test]
+    fn a_stop_that_overtakes_its_seed_is_not_undone_by_it() {
+        let slot = Mutex::new(GraphSlot::default());
+        // Page: seed layout 5, then close the graph. The stop is handled first.
+        slot_stop(&slot, 5).unwrap();
+        assert!(slot_seed(&slot, small_sim(), 5).is_err(), "the closed layout must not start");
+        assert!(slot.lock().unwrap().sim.is_none());
+        // Opening the graph again is a newer layout, and runs.
+        slot_seed(&slot, small_sim(), 6).unwrap();
+        assert!(slot_tick(&slot, None, 6).is_ok());
+    }
+
+    #[test]
+    fn a_tick_for_an_old_layout_does_not_move_the_new_one() {
+        let slot = Mutex::new(GraphSlot::default());
+        slot_seed(&slot, small_sim(), 7).unwrap();
+        slot_seed(&slot, small_sim(), 8).unwrap();
+        let before = slot.lock().unwrap().sim.as_ref().unwrap().pos.clone();
+        assert!(slot_tick(&slot, None, 7).is_err());
+        assert_eq!(slot.lock().unwrap().sim.as_ref().unwrap().pos, before);
+        // An older seed arriving late does not replace the newer layout either.
+        assert!(slot_seed(&slot, small_sim(), 7).is_err());
+        assert_eq!(slot.lock().unwrap().generation, 8);
+        // A stop for the old layout leaves the new one running.
+        slot_stop(&slot, 7).unwrap();
+        assert!(slot_tick(&slot, None, 8).is_ok());
+        slot_stop(&slot, 8).unwrap();
+        assert!(slot_tick(&slot, None, 8).is_err());
+    }
+
+    #[test]
+    fn untagged_requests_behave_as_before() {
+        let slot = Mutex::new(GraphSlot::default());
+        slot_seed(&slot, small_sim(), 0).unwrap();
+        assert!(slot_tick(&slot, None, 0).is_ok());
+        slot_stop(&slot, 0).unwrap();
+        assert!(slot_tick(&slot, None, 0).is_err());
     }
 
     #[test]

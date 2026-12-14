@@ -1634,17 +1634,29 @@ def sim_step(sim: GraphSim) -> dict:
     return {"positions": list(sim.pos), "alpha": sim.alpha}
 
 
+# Mirror of lib.rs GraphSlot: the layout and the generation the page gave it, and
+# the newest generation the page has closed. 0 means untagged.
+graph_slot = {"generation": 0, "stopped": 0}
+
+
 def cmd_graph_seed(args):
     sim = GraphSim(list(args.get("nodes") or []), [int(e) for e in (args.get("edges") or [])])
     positions = args.get("positions")
     if positions and len(positions) == len(sim.pos):
         sim.pos = [float(p) for p in positions]
     tick = sim_step(sim)
+    generation = int(args.get("generation") or 0)
+    if generation and (generation <= graph_slot["stopped"] or generation < graph_slot["generation"]):
+        raise ValueError("That graph layout was already closed or replaced")
     state["graph"] = sim
+    graph_slot["generation"] = generation
     return tick
 
 
 def cmd_graph_tick(args):
+    generation = int(args.get("generation") or 0)
+    if generation and generation != graph_slot["generation"]:
+        raise ValueError("That graph layout was replaced")
     sim = state["graph"]
     if sim is None:
         raise ValueError("No graph is running")
@@ -1654,7 +1666,13 @@ def cmd_graph_tick(args):
 
 
 def cmd_graph_stop(args):
-    state["graph"] = None
+    generation = int(args.get("generation") or 0)
+    if not generation:
+        state["graph"] = None
+        return None
+    graph_slot["stopped"] = max(graph_slot["stopped"], generation)
+    if graph_slot["generation"] <= generation:
+        state["graph"] = None
     return None
 
 

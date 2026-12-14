@@ -42,6 +42,9 @@
         // positions are kept, so showing it again carries on where it was.
         let visible = true;
         let backendHolds = false;      // the backend has a layout of ours to forget
+        // The backend's name for the current layout: new on every seed, and taken
+        // from the clock so it keeps increasing across a page reload.
+        let layout = 0;
         let raw = { nodes: [], edges: [] }, total = { nodes: 0, edges: 0 };
         // A backend that refuses, or answers with nothing, hands the physics back
         // to this canvas instead of waiting on a frame that never lands.
@@ -369,10 +372,10 @@
             inflight = mine;
             const held = drag ? indexById.get(drag.id) : undefined;
             const hold = drag && held !== undefined ? [held, drag.tx, drag.ty] : null;
-            if (seed) backendHolds = true;
+            if (seed) { backendHolds = true; layout = Math.max(Date.now(), layout + 1); }
             const request = seed
-                ? sim.seed(order, simEdges, nodes.flatMap(n => [n.x, n.y]), alpha)
-                : sim.tick(hold);
+                ? sim.seed(order, simEdges, nodes.flatMap(n => [n.x, n.y]), alpha, layout)
+                : sim.tick(hold, layout);
             const stale = () => inflight !== mine;
             request.then((tick) => {
                 if (stale()) return;
@@ -416,7 +419,7 @@
             if (sim && backendLive && backendHolds) {
                 needsSeed = true;
                 backendHolds = false;
-                if (sim.stop) sim.stop();
+                if (sim.stop) sim.stop(layout);
             }
             drag = null; pan = null;
         }

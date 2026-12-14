@@ -434,6 +434,31 @@ check('and at most 1500 edges', big.shown().edges <= 1500, JSON.stringify(big.sh
 check('the totals still say how much there is', big.shown().ofNodes === 2000 && big.shown().ofEdges === 6000,
     JSON.stringify(big.shown()));
 big.pause();
+
+// Every request names its layout: a seed starts a new generation, ticks carry
+// it, and the stop names it, so the backend can refuse whatever arrives late.
+rafQueue.length = 0;
+const seen = { seeds: [], ticks: [], stops: [] };
+const tagged = globalThis.window.ZephyrGraph.create(canvas, () => {}, {
+    async seed(ids, edges, positions, alpha, generation) {
+        seen.seeds.push(generation);
+        return { positions: ids.flatMap((_, i) => [i, i]), alpha: 0.5 };
+    },
+    async tick(hold, generation) { seen.ticks.push(generation); return { positions: [0, 0, 1, 1], alpha: 0.5 }; },
+    stop(generation) { seen.stops.push(generation); }
+});
+tagged.setData(nodes(2), []);
+rafFlush(); await settle();
+rafFlush(); await settle();
+tagged.pause();
+tagged.resume();
+rafFlush(); await settle();
+check('a seed carries a generation and its ticks carry the same one',
+    seen.seeds[0] > 0 && seen.ticks.length >= 1 && seen.ticks[0] === seen.seeds[0], JSON.stringify(seen));
+check('the stop names the layout it closes', seen.stops[0] === seen.seeds[0], JSON.stringify(seen));
+check('showing it again is a newer generation', seen.seeds.length === 2 && seen.seeds[1] > seen.seeds[0],
+    JSON.stringify(seen));
+tagged.pause();
 rafQueue.length = 0;   // leave no frame pending when the file finishes
 
 
