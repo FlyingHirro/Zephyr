@@ -3,8 +3,12 @@ name = "zephyr"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-# Two binaries: the app and zephyr-cli. `cargo run` and `cargo tauri dev` mean the app.
+# The app. zephyr-cli is built from crates/vault, which holds the vault code
+# both share; `cargo run` and `cargo tauri dev` mean the app.
 default-run = "zephyr"
+
+[workspace]
+members = ["crates/vault"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -15,6 +19,7 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 walkdir = "2"
+zephyr-vault = { path = "crates/vault" }
 # The two extras the blueprint asked for: notify watches the vault so changes made
 # outside the app refresh the views, rayon spreads the graph force math over cores.
 # Frontmatter is parsed by hand in lib.rs rather than with a crate like gray_matter

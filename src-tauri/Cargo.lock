@@ -4770,6 +4770,16 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "walkdir",
+ "zephyr-vault",
+]
+
+[[package]]
+name = "zephyr-vault"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "walkdir",
 ]
 
 [[package]]

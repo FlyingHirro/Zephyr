@@ -27,11 +27,15 @@ def harness():
     return module
 
 
+RUST_SOURCES = [ROOT / "src-tauri" / "src" / "lib.rs",
+                *sorted((ROOT / "src-tauri" / "crates" / "vault" / "src").glob("*.rs"))]
+
+
 def rust_limits():
-    """Every `const MAX_…: usize = …;` in lib.rs, evaluated."""
-    source = (ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+    """Every `const MAX_…: usize = …;` in the app and the shared vault crate, evaluated."""
+    source = "\n".join(p.read_text(encoding="utf-8") for p in RUST_SOURCES)
     out = {}
-    for name, expr in re.findall(r"^const (MAX_\w+): \w+ = ([^;]+);", source, flags=re.M):
+    for name, expr in re.findall(r"^(?:pub )?const (MAX_\w+): \w+ = ([^;]+);", source, flags=re.M):
         if re.fullmatch(r"[\d_ *+]+", expr.strip()):
             out[name] = eval(expr.replace("_", ""))  # digits, spaces and * only
     return out
@@ -90,6 +94,9 @@ class LimitsTest(unittest.TestCase):
         h = harness()
         limits = rust_limits()
         self.assertGreater(len(limits), 10, "the lib.rs pattern stopped matching")
+        # Two that live in the shared crate, so a move cannot drop them unseen.
+        self.assertIn("MAX_SEARCH_FILES", limits)
+        self.assertIn("MAX_CONFLICT_PREVIEW", limits)
         for name, value in limits.items():
             self.assertTrue(hasattr(h, name), f"the harness has no {name}")
             self.assertEqual(getattr(h, name), value, name)
