@@ -1,0 +1,230 @@
+{
+ "about": "Text rules that lib.rs, the Python harness and the page must agree on. Run by lib.rs (shared_text_rules_hold), tests/test_shared_rules.py and documents.test.mjs. Where they differ, lib.rs is the reference.",
+ "revision": [
+  {
+   "text": "",
+   "revision": "v0-cbf29ce4842223f5-9e3779b97f4a7c15"
+  },
+  {
+   "text": "hello\n",
+   "revision": "v6-6b5512cb4faaff83-37a4855651159b87"
+  },
+  {
+   "text": "a\r\nb",
+   "revision": "v4-4ba2071cc933feab-ac51be8fd97f0bd7"
+  },
+  {
+   "text": "ünïcode 📅\n",
+   "revision": "v15-9839d2f92b5b8c7e-3bbe26c18ffe274a"
+  },
+  {
+   "text": "- [ ] task\n- [ ] task\n- [ ] task\n",
+   "revision": "v33-b0cafec611970d6b-2021e829fcac04a7"
+  }
+ ],
+ "eol": [
+  {
+   "text": "a\r\nb",
+   "eol": "crlf",
+   "final_newline": false
+  },
+  {
+   "text": "a\nb\n",
+   "eol": "lf",
+   "final_newline": true
+  },
+  {
+   "text": "",
+   "eol": "lf",
+   "final_newline": false
+  },
+  {
+   "text": "a\rb\r",
+   "eol": "lf",
+   "final_newline": false,
+   "why": "a lone CR is not a line ending Zephyr writes"
+  },
+  {
+   "text": "mixed\nline\r\n",
+   "eol": "crlf",
+   "final_newline": true,
+   "why": "any CRLF makes the file CRLF"
+  }
+ ],
+ "task_line": [
+  {
+   "line": "- [ ] buy milk",
+   "done": true,
+   "expect": "- [x] buy milk"
+  },
+  {
+   "line": "- [X] Done thing",
+   "done": false,
+   "expect": "- [ ] Done thing"
+  },
+  {
+   "line": "  * [ ] indented",
+   "done": true,
+   "expect": "  * [x] indented"
+  },
+  {
+   "line": "+   [ ] wide gap",
+   "done": true,
+   "expect": "+   [x] wide gap"
+  },
+  {
+   "line": "[ ] bare",
+   "done": true,
+   "expect": "[x] bare"
+  },
+  {
+   "line": "-[ ] no space",
+   "done": true,
+   "expect": "-[x] no space"
+  },
+  {
+   "line": "- not a task [ ]",
+   "done": true,
+   "expect": null
+  },
+  {
+   "line": "- [x] has [ ] inside",
+   "done": false,
+   "expect": "- [ ] has [ ] inside",
+   "why": "only the leading marker counts"
+  },
+  {
+   "line": "- [ ] already open",
+   "done": false,
+   "expect": "- [ ] already open"
+  },
+  {
+   "line": "- [ ] call 📅 2026-12-01 later",
+   "due": "2026-12-20",
+   "expect": "- [ ] call 📅 2026-12-20 later"
+  },
+  {
+   "line": "- [ ] call  ",
+   "due": "2026-12-20",
+   "expect": "- [ ] call 📅 2026-12-20"
+  },
+  {
+   "line": "- [ ] call 📅 2026-12-01 ",
+   "due": "",
+   "expect": "- [ ] call ",
+   "why": "the token and the space before it go; the trailing space stays"
+  },
+  {
+   "line": "- [ ] no date",
+   "due": "",
+   "expect": "- [ ] no date"
+  },
+  {
+   "line": "- [ ] pay rent",
+   "done": true,
+   "due": "2026-12-31",
+   "expect": "- [x] pay rent 📅 2026-12-31"
+  },
+  {
+   "line": " - [ ] nbsp indent",
+   "done": true,
+   "expect": " - [x] nbsp indent",
+   "why": "NBSP is whitespace to both"
+  },
+  {
+   "line": "\u001f- [ ] unit separator",
+   "done": true,
+   "expect": null,
+   "why": "U+001F is not White_Space in Rust (Python's isspace says it is)"
+  },
+  {
+   "line": "　- [ ] ideographic space",
+   "done": true,
+   "expect": "　- [x] ideographic space"
+  }
+ ],
+ "task_text": [
+  {
+   "line": "- [ ]   spaced text  ",
+   "text": "spaced text"
+  },
+  {
+   "line": "- [x] with 📅 2026-12-01",
+   "text": "with 📅 2026-12-01"
+  },
+  {
+   "line": "- [ ] ends in a unit separator\u001f",
+   "text": "ends in a unit separator\u001f",
+   "why": "Rust's trim keeps U+001F"
+  },
+  {
+   "line": "plain line",
+   "text": null
+  }
+ ],
+ "line_body": [
+  {
+   "content": "a\r\nb\r\n",
+   "line": 2,
+   "expect": "b"
+  },
+  {
+   "content": "a\r\nb\r\n",
+   "line": 3,
+   "expect": null
+  },
+  {
+   "content": "x",
+   "line": 1,
+   "expect": "x"
+  },
+  {
+   "content": "",
+   "line": 1,
+   "expect": null
+  },
+  {
+   "content": "a\n\nb",
+   "line": 2,
+   "expect": ""
+  },
+  {
+   "content": "a\nb",
+   "line": 0,
+   "expect": null
+  }
+ ],
+ "splice": [
+  {
+   "content": "a\r\n- [ ] t\r\nc",
+   "line": 2,
+   "body": "- [x] t",
+   "expect": "a\r\n- [x] t\r\nc"
+  },
+  {
+   "content": "a\nb",
+   "line": 2,
+   "body": "B",
+   "expect": "a\nB"
+  },
+  {
+   "content": "a\nb",
+   "line": 3,
+   "body": "C",
+   "expect": null
+  },
+  {
+   "content": "a\n",
+   "line": 2,
+   "body": "C",
+   "expect": null,
+   "why": "nothing after the final newline is a line"
+  },
+  {
+   "content": "  - [ ] sub \n",
+   "line": 1,
+   "body": "  - [x] sub ",
+   "expect": "  - [x] sub \n"
+  }
+ ]
+}

@@ -598,3 +598,13 @@ test('a flush reports a rejected write instead of throwing', async () => {
     assert.equal(session.state, 'blocked');
     assert.equal(session.writing, false, 'a failed write is not left marked as in flight');
 });
+
+// tests/fixtures/text-rules.json: the page computes the same revision for the
+// same bytes as lib.rs and the harness, so "unchanged" means the same thing on
+// both sides of the IPC.
+const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
+for (const c of textRules.revision) {
+    test(`the page's revision of ${JSON.stringify(c.text).slice(0, 30)} matches lib.rs`, () => {
+        assert.equal(rev(c.text), c.revision);
+    });
+}

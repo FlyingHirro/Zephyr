@@ -343,16 +343,32 @@ def disk_state_at(path: Path) -> dict:
 
 # ---------- one task operation ----------
 
+# Rust's char::is_whitespace, str::trim and friends use the Unicode White_Space
+# property. Python's isspace() and strip() also count U+001C–U+001F, so a line
+# Rust calls plain text would be a task here. tests/fixtures/text-rules.json pins it.
+RUST_WHITESPACE = frozenset("\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+                            "\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000")
+RUST_WS = "".join(sorted(RUST_WHITESPACE))
+
+
+def rust_lstrip(text: str) -> str:
+    return text.lstrip(RUST_WS)
+
+
+def rust_strip(text: str) -> str:
+    return text.strip(RUST_WS)
+
+
 def task_marker(line: str):
     """Mirror of lib.rs task_marker: only a marker at the start of the line counts, so
     a literal `[ ]` inside the task's own text is never touched."""
-    indent = len(line) - len(line.lstrip())
+    indent = len(line) - len(rust_lstrip(line))
     body = line[indent:]
     if body[:1] in ("-", "*", "+"):
         after = body[1:]
-        if not after.lstrip().startswith("["):
+        if not rust_lstrip(after).startswith("["):
             return None
-        marker_start = indent + 1 + (len(after) - len(after.lstrip()))
+        marker_start = indent + 1 + (len(after) - len(rust_lstrip(after)))
     elif body.startswith("["):
         marker_start = indent
     else:
@@ -369,7 +385,7 @@ def task_marker(line: str):
 
 def task_text(line: str):
     hit = task_marker(line)
-    return None if hit is None else line[hit[1]:].strip()
+    return None if hit is None else rust_strip(line[hit[1]:])
 
 
 def set_task_state(line: str, done: bool):
@@ -389,16 +405,16 @@ def set_due_token(line: str, due):
     try:
         at = chars.index("\N{CALENDAR}")
     except ValueError:
-        return f"{line.rstrip()} \N{CALENDAR} {due}" if due is not None else line
+        return f"{line.rstrip(RUST_WS)} \N{CALENDAR} {due}" if due is not None else line
     i = at + 1
-    while i < len(chars) and chars[i].isspace():
+    while i < len(chars) and chars[i] in RUST_WHITESPACE:
         i += 1
     j = i
-    while j < len(chars) and not chars[j].isspace():
+    while j < len(chars) and chars[j] not in RUST_WHITESPACE:
         j += 1
     if due is not None:
         return "".join(chars[:i]) + due + "".join(chars[j:])
-    return "".join(chars[:at]).rstrip() + "".join(chars[j:])
+    return "".join(chars[:at]).rstrip(RUST_WS) + "".join(chars[j:])
 
 
 def line_body(content: str, line: int):
@@ -413,15 +429,25 @@ def line_body(content: str, line: int):
 
 def splice_line(content: str, line: int, new_body: str):
     """Mirror of lib.rs splice_line: only the line's body changes, so CRLF,
-    indentation and a missing final newline all survive."""
+    indentation and a missing final newline all survive. Lines are split the way
+    Rust's split_inclusive does: nothing after a final newline is a line."""
     start = 0
-    for i, raw in enumerate(content.split("\n")):
-        end = start + len(raw)
+    for i, raw in enumerate(_split_inclusive(content)):
         if i + 1 == line:
-            body = raw[:-1] if raw.endswith("\r") else raw
+            body = raw[:-1] if raw.endswith("\n") else raw
+            body = body[:-1] if body.endswith("\r") else body
             return content[:start] + new_body + content[start + len(body):]
-        start = end + 1
+        start += len(raw)
     return None
+
+
+def _split_inclusive(content: str) -> list[str]:
+    """str::split_inclusive('\n'): every piece keeps its '\n'; no empty tail."""
+    parts = content.split("\n")
+    out = [p + "\n" for p in parts[:-1]]
+    if parts[-1]:
+        out.append(parts[-1])
+    return out
 
 
 def apply_task_edit_at(path: Path, line: int, expected_text, expected_revision, done, due) -> dict:

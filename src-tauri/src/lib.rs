@@ -4024,6 +4024,56 @@ mod tests {
         }
     }
 
+    /// tests/fixtures/text-rules.json: revisions, line endings, task lines and
+    /// line splicing, the same cases the harness and the page run. lib.rs is the
+    /// reference: where the others differ, they are wrong.
+    #[test]
+    fn shared_text_rules_hold() {
+        let f: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/text-rules.json")).unwrap();
+        let opt = |v: &serde_json::Value| v.as_str().map(str::to_string);
+        for c in f["revision"].as_array().unwrap() {
+            let text = c["text"].as_str().unwrap();
+            assert_eq!(revision_of(text.as_bytes()), c["revision"].as_str().unwrap(), "revision of {text:?}");
+        }
+        for c in f["eol"].as_array().unwrap() {
+            let root = temp_vault("text-rules-eol");
+            let path = root.join("n.md");
+            fs::write(&path, c["text"].as_str().unwrap()).unwrap();
+            let read = read_content_at(&path).unwrap();
+            assert_eq!(read.eol, c["eol"].as_str().unwrap(), "eol of {:?}", c["text"]);
+            assert_eq!(read.final_newline, c["final_newline"].as_bool().unwrap(), "final newline of {:?}", c["text"]);
+            fs::remove_dir_all(&root).ok();
+        }
+        for c in f["task_line"].as_array().unwrap() {
+            let line = c["line"].as_str().unwrap();
+            let got = if task_marker(line).is_none() {
+                None
+            } else {
+                let mut out = line.to_string();
+                if let Some(done) = c["done"].as_bool() {
+                    out = set_task_state(&out, done).unwrap();
+                }
+                if let Some(due) = c["due"].as_str() {
+                    out = set_due_token(&out, if due.is_empty() { None } else { Some(due) });
+                }
+                Some(out)
+            };
+            assert_eq!(got, opt(&c["expect"]), "task line {line:?}");
+        }
+        for c in f["task_text"].as_array().unwrap() {
+            assert_eq!(task_text(c["line"].as_str().unwrap()), opt(&c["text"]), "task text of {:?}", c["line"]);
+        }
+        for c in f["line_body"].as_array().unwrap() {
+            let got = line_body(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize);
+            assert_eq!(got, opt(&c["expect"]), "line {} of {:?}", c["line"], c["content"]);
+        }
+        for c in f["splice"].as_array().unwrap() {
+            let got = splice_line(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize, c["body"].as_str().unwrap());
+            assert_eq!(got, opt(&c["expect"]), "splice line {} of {:?}", c["line"], c["content"]);
+        }
+    }
+
     #[test]
     fn the_index_links_a_partial_path_and_prefers_the_root_note() {
         let root = temp_vault("link-index");
