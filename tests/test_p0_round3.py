@@ -227,7 +227,7 @@ class CloseUnlockTest(BrowserHarness):
             self.invoke(page, "harness_fail", {"commands": ["write_file"], "times": 3})
             page.keyboard.press("Control+Shift+x")   # request a close
             page.wait_for_selector("#modal-title")
-            expect(page.locator("#modal-title")).to_have_text("Outside change")
+            expect(page.locator("#modal-title")).to_have_text("Save failed")
             page.click("#modal-cancel")
             page.wait_for_timeout(400)
             expect(self.editor(page)).to_be_editable()
