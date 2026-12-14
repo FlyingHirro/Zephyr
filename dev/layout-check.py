@@ -66,13 +66,18 @@ def main():
               abs(ed['h'] - wrap['h']) < 2 and abs(ed['w'] - wrap['w']) < 2,
               f"editor {ed['w']:.0f}x{ed['h']:.0f} in a {wrap['w']:.0f}x{wrap['h']:.0f} pane")
 
-        # 2. Header hairlines sit level with the buttons they split.
+        # 2. Header hairlines sit level with the buttons they split. Measured in a
+        # window wide enough that every cluster (and so every hairline) is shown.
+        page.set_viewport_size({'width': 1700, 'height': 720})
+        page.wait_for_timeout(150)
         seps = page.evaluate("() => [...document.querySelectorAll('.action-sep')]"
                              ".map(n => { const r = n.getBoundingClientRect(); return r.y + r.height / 2; })")
         btn = page.evaluate("() => { const r = document.querySelector('.editor-actions .icon-btn')"
                             ".getBoundingClientRect(); return r.y + r.height / 2; }")
         check('the header hairlines are centred on the buttons',
               seps and all(abs(y - btn) < 3 for y in seps), f"seps {seps} vs button {btn:.1f}")
+        page.set_viewport_size({'width': 1100, 'height': 720})
+        page.wait_for_timeout(150)
 
         # 3. The brand name cannot spill onto the vault buttons.
         clip = page.evaluate("() => ({ hidden: getComputedStyle(document.querySelector('.brand')).overflow === 'hidden',"
@@ -159,7 +164,7 @@ def main():
 
         # 9. Split view puts the preview beside the editor, not under it.
         page.set_viewport_size({'width': 1100, 'height': 720})
-        page.click('#toggle-split')
+        page.keyboard.press('Control+e')      # split is in the "more" menu at this pane width
         page.wait_for_timeout(250)
         pair = page.evaluate("() => { const e = document.getElementById('editor').getBoundingClientRect();"
                              " const p = document.getElementById('preview').getBoundingClientRect();"

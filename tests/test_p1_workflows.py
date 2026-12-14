@@ -66,7 +66,7 @@ class RenameTest(BrowserHarness):
         def body(page, root, expect):
             self.jump(page, "Alpha")
             expect(self.editor(page)).to_have_value("alpha body\n")
-            page.click("#rename-file")
+            self.act(page, "rename-file")
             page.fill("#rename-input", "Release 1.2")
             page.press("#rename-input", "Enter")
             expect(page.locator("#current-file")).to_have_text("Release 1.2")
@@ -84,7 +84,7 @@ class RenameTest(BrowserHarness):
     def test_a_note_cannot_be_renamed_into_a_canvas(self):
         def body(page, root, expect):
             self.jump(page, "Alpha")
-            page.click("#rename-file")
+            self.act(page, "rename-file")
             page.fill("#rename-input", "Board.canvas")
             page.press("#rename-input", "Enter")
             expect(page.locator("#modal-body")).to_contain_text("cannot become a canvas")
@@ -324,6 +324,177 @@ class BoardDateTest(BrowserHarness):
     def test_utc_plus_10_at_half_past_midnight(self):
         # 2026-12-12T14:30Z is 00:30 on the 13th in Brisbane.
         self.check_zone("Australia/Brisbane", "2026-12-12T14:30:00Z", "2026-12-13", "2026-12-14")
+
+
+HEADER_METRICS = """() => {
+  const r = (n) => n.getBoundingClientRect();
+  const shown = (n) => n && getComputedStyle(n).display !== 'none' && r(n).width > 0;
+  const overlap = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  const head = document.getElementById('editor-header');
+  const title = document.getElementById('current-file');
+  const save = document.getElementById('save-state');
+  const acts = [...document.querySelectorAll('#editor-header .editor-actions .icon-btn')].filter(shown);
+  const misses = [];
+  for (const b of acts) {
+    const x = r(b);
+    const hit = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2);
+    if (!hit || !(b === hit || b.contains(hit))) misses.push(b.id + ' -> ' + (hit ? (hit.id || hit.className) : 'nothing'));
+  }
+  const ids = ['toggle-preview', 'toggle-find', 'toggle-outline', 'toggle-split', 'toggle-graph', 'toggle-table',
+               'toggle-board', 'toggle-zen', 'pin-file', 'templates', 'rename-file', 'delete-file'];
+  return {
+    title: r(title).width, titleNeeds: title.scrollWidth,
+    saveShown: shown(save) && save.textContent.length > 0, saveText: save.textContent,
+    saveClipped: r(save).right > r(head).right + 0.5 || save.scrollWidth > save.clientWidth + 1,
+    saveOverlaps: acts.filter((b) => overlap(r(save), r(b))).map((b) => b.id),
+    titleOverlaps: acts.filter((b) => overlap(r(title), r(b))).map((b) => b.id),
+    misses,
+    hidden: ids.filter((id) => !shown(document.getElementById(id))),
+    moreShown: shown(document.getElementById('more-actions')),
+  };
+}"""
+
+
+class HeaderLayoutTest(BrowserHarness):
+    """P1.5: with a real note open (long name, unsaved, a failed save, the widest
+    side bars, larger text), every visible header button is the thing under its
+    centre, the title keeps a usable width, the save state is whole and clear of the
+    buttons, and every hidden action is in the "more" menu."""
+
+    SIZES = [(760, 480), (1100, 720), (1280, 720), (1440, 900)]
+    LONG = "Quarterly planning notes for the platform team, second draft"
+    MIN_TITLE = 72
+
+    def check_header(self, page, label):
+        m = page.evaluate(HEADER_METRICS)
+        where = f"{label}: {m}"
+        self.assertEqual(m["misses"], [], where)
+        self.assertGreaterEqual(m["title"], min(self.MIN_TITLE, m["titleNeeds"]), where)
+        self.assertTrue(m["saveShown"], where)
+        self.assertFalse(m["saveClipped"], where)
+        self.assertEqual(m["saveOverlaps"], [], where)
+        self.assertEqual(m["titleOverlaps"], [], where)
+        if m["hidden"]:
+            self.assertTrue(m["moreShown"], where)
+            page.click("#more-actions")
+            offered = page.eval_on_selector_all("#actions-menu .menu-item", "els => els.map(e => e.dataset.action)")
+            self.assertEqual(offered, m["hidden"], f"{label}: the menu must list exactly the hidden actions")
+            page.keyboard.press("Escape")
+        else:
+            self.assertFalse(m["moreShown"], where)
+        return m
+
+    def open_long_note(self, page, expect):
+        self.jump(page, "Quarterly planning")
+        expect(page.locator("#current-file")).to_have_text(self.LONG)
+
+    def test_every_size_with_an_unsaved_long_note(self):
+        def body(page, root, expect):
+            self.open_long_note(page, expect)
+            page.evaluate("() => window.__TAURI__.core.invoke('harness_delay', {ms: 60000, commands: ['write_file']})")
+            page.fill("#editor", "typing, not saved yet")
+            expect(self.badge(page)).to_contain_text("Unsaved")
+            for w, h in self.SIZES:
+                page.set_viewport_size({"width": w, "height": h})
+                page.wait_for_timeout(150)
+                self.check_header(page, f"{w}x{h} unsaved")
+
+        self.run_page({f"{self.LONG}.md": b"body\n", "Other.md": b"x\n"}, body)
+
+    def test_every_size_with_a_failed_save_and_the_widest_side_bars(self):
+        def body(page, root, expect):
+            self.open_long_note(page, expect)
+            page.evaluate("() => window.__TAURI__.core.invoke('harness_fail', {commands: ['write_file'], times: 5})")
+            page.fill("#editor", "this will not land")
+            page.keyboard.press("Control+s")
+            expect(page.locator("#modal-title")).to_have_text("Save failed")
+            page.click("#modal-cancel")
+            expect(self.badge(page)).to_have_text("save failed — resolve")
+            for w, h in self.SIZES:
+                page.set_viewport_size({"width": w, "height": h})
+                page.wait_for_timeout(150)
+                self.check_header(page, f"{w}x{h} failed save")
+            # Side bars dragged to their widest narrow the pane without the window
+            # changing: the header follows the pane, not the window.
+            page.set_viewport_size({"width": 1280, "height": 720})
+            page.evaluate("() => { const s = document.documentElement.style;"
+                          " s.setProperty('--sidebar-w', '420px'); s.setProperty('--panel-w', '460px'); }")
+            page.wait_for_timeout(150)
+            m = self.check_header(page, "1280x720, widest side bars")
+            self.assertIn("rename-file", m["hidden"])
+
+        self.run_page({f"{self.LONG}.md": b"body\n"}, body)
+
+    def test_larger_text_still_fits(self):
+        # Browser zoom at 125% is what "larger text" does to a page: the same window
+        # holds 1/1.25 as many CSS pixels, drawn at 1.25 device pixels each. (The CSS
+        # `zoom` property is not the same thing: media queries never see it.)
+        def body(page, root, expect):
+            self.open_long_note(page, expect)
+            for w, h in self.SIZES:
+                page.set_viewport_size({"width": round(w / 1.25), "height": round(h / 1.25)})
+                page.wait_for_timeout(150)
+                self.check_header(page, f"{w}x{h} window at 125%")
+
+        self.run_page({f"{self.LONG}.md": b"body\n"}, body, page_options={"device_scale_factor": 1.25})
+
+    def test_the_header_and_the_rows_work_from_the_keyboard(self):
+        def body(page, root, expect):
+            self.open_long_note(page, expect)
+            page.set_viewport_size({"width": 1100, "height": 720})
+            # The "more" menu: focus it, open it with Enter, walk to Rename, use it.
+            page.focus("#more-actions")
+            page.keyboard.press("Enter")
+            expect(page.locator("#actions-menu")).to_be_visible()
+            self.assertEqual(page.evaluate("document.activeElement.getAttribute('role')"), "menuitem")
+            for _ in range(20):
+                if page.evaluate("document.activeElement.dataset.action") == "rename-file":
+                    break
+                page.keyboard.press("ArrowDown")
+            page.keyboard.press("Enter")
+            expect(page.locator("#rename-input")).to_be_visible()
+            page.keyboard.press("Escape")
+            # Esc on the menu closes it and gives the focus back to its button.
+            page.focus("#more-actions")
+            page.keyboard.press("Enter")
+            page.keyboard.press("Escape")
+            expect(page.locator("#actions-menu")).to_be_hidden()
+            self.assertEqual(page.evaluate("document.activeElement.id"), "more-actions")
+            # A tree row is a tab stop and opens on Enter.
+            row = page.locator(".tree-item", has_text="Other")
+            self.assertEqual(row.get_attribute("role"), "button")
+            row.focus()
+            page.keyboard.press("Enter")
+            expect(page.locator("#current-file")).to_have_text("Other")
+            # Every icon-only control has a name a screen reader can say.
+            unnamed = page.evaluate("() => [...document.querySelectorAll('button')].filter(b =>"
+                                    " !b.textContent.trim() && !b.getAttribute('aria-label')).map(b => b.id)")
+            self.assertEqual(unnamed, [])
+
+        self.run_page({f"{self.LONG}.md": b"body\n", "Other.md": b"x\n"}, body)
+
+
+class WideBoardTest(BrowserHarness):
+    """P1.5: the board can take the whole window, and says when columns are off
+    to the side."""
+
+    def test_full_width_folds_the_side_bars_and_shows_every_column(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Tasks")).to_have_count(1)
+            page.set_viewport_size({"width": 1100, "height": 720})
+            page.keyboard.press("Control+Shift+g")
+            expect(page.locator(".board-scroll-hint")).to_be_visible()
+            page.locator(".board-bar .chip-btn", has_text="Full width").click()
+            expect(page.locator("#sidebar")).to_be_hidden()
+            expect(page.locator("#right-panel")).to_be_hidden()
+            page.wait_for_timeout(150)
+            fits = page.evaluate("() => { const g = document.querySelector('.board-grid');"
+                                 " return g.scrollWidth <= document.getElementById('board-view').clientWidth + 1; }")
+            self.assertTrue(fits, "five columns still do not fit at full width")
+            page.keyboard.press("Escape")                     # back to the note: the bars return
+            expect(page.locator("#sidebar")).to_be_visible()
+
+        self.run_page({"Tasks.md": b"- [ ] one\n"}, body)
 
 
 if __name__ == "__main__":
