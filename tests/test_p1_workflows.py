@@ -266,5 +266,65 @@ class DatabaseViewTest(BrowserHarness):
         capture(self.FILES, body)
 
 
+class BoardDateTest(BrowserHarness):
+    """P1.4: board moves set the box and the date together, on the user's local
+    calendar day, near midnight on both sides of UTC; a card dropped back into its
+    own column changes nothing."""
+
+    TASKS = ("- [ ] Ship\n"
+             "- [x] Finished \U0001F4C5 2026-12-10\n"
+             "- [ ] Tomorrow \U0001F4C5 {tomorrow}\n")
+
+    def drag(self, page, text, column):
+        card = page.locator(".board-card", has_text=text)
+        card.drag_to(page.locator(f".board-col[data-col='{column}']"))
+
+    def wait_for(self, page, path, wanted):
+        for _ in range(60):
+            if path.read_text(encoding="utf-8") == wanted:
+                return
+            page.wait_for_timeout(100)
+        self.assertEqual(path.read_text(encoding="utf-8"), wanted)
+
+    def check_zone(self, zone, instant, today, tomorrow):
+        tasks = self.TASKS.format(tomorrow=tomorrow).encode()
+
+        def body(page, root, expect):
+            path = root / "Tasks.md"
+            expect(page.locator(".tree-name", has_text="Tasks")).to_have_count(1)
+            page.click("#toggle-board")
+            # The board's own label names the local day, not the UTC one.
+            expect(page.locator(".board-bar")).to_contain_text(today)
+            # Dropping "Tomorrow" back into Upcoming changes nothing.
+            self.drag(page, "Tomorrow", "upcoming")
+            page.wait_for_timeout(400)
+            self.assertEqual(path.read_bytes(), tasks)
+            # Today dates an open task today ...
+            self.drag(page, "Ship", "today")
+            expected = tasks.decode().replace("- [ ] Ship\n", f"- [ ] Ship \U0001F4C5 {today}\n")
+            self.wait_for(page, path, expected)
+            # ... and reopens a finished one with today's date, in one edit.
+            expect(page.locator(".board-col[data-col='done'] .board-card", has_text="Finished")).to_have_count(1)
+            self.drag(page, "Finished", "today")
+            expected = expected.replace("- [x] Finished \U0001F4C5 2026-12-10", f"- [ ] Finished \U0001F4C5 {today}")
+            self.wait_for(page, path, expected)
+            expect(page.locator(".board-col[data-col='today'] .board-card", has_text="Finished")).to_have_count(1)
+            # Done ticks it and keeps the date.
+            self.drag(page, "Ship", "done")
+            self.wait_for(page, path, expected.replace("- [ ] Ship", "- [x] Ship"))
+
+        self.run_page({"Tasks.md": tasks}, body,
+                      before=lambda page: page.clock.install(time=instant),
+                      page_options={"timezone_id": zone})
+
+    def test_utc_minus_8_at_half_past_eleven_at_night(self):
+        # 2026-12-13T07:30Z is 23:30 on the 12th in Los Angeles.
+        self.check_zone("America/Los_Angeles", "2026-12-13T07:30:00Z", "2026-12-12", "2026-12-13")
+
+    def test_utc_plus_10_at_half_past_midnight(self):
+        # 2026-12-12T14:30Z is 00:30 on the 13th in Brisbane.
+        self.check_zone("Australia/Brisbane", "2026-12-12T14:30:00Z", "2026-12-13", "2026-12-14")
+
+
 if __name__ == "__main__":
     unittest.main()
