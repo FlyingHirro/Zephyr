@@ -43,14 +43,8 @@
         tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
         tasksShown: 300,   // rows the Tasks panel draws before "Show more"
         panelPeek: false,  // right panel shown in full preview after a #tag click
-        meta: null,        // database rows from get_folder_metadata
-        metaFolder: '',    // folder the database view is narrowed to ('' = whole vault)
-        metaKey: '',       // column to sort by ('' = file name)
-        metaDir: 1,        // 1 ascending, -1 descending
-        metaFilter: '',    // substring filter over name, folder, tags and columns
-        metaGallery: false, // cards instead of rows
-        metaStatus: 'idle', // idle, loading, ready or failed: see loadMeta
-        metaError: ''      // why the last load failed, shown beside Retry
+        // The database view keeps its own rows, folder, filter and sort
+        // (src/views/database.js).
     };
     let appliedView = null;
 
@@ -474,13 +468,7 @@
         state.prevView = 'edit';
         state.index = null;
         state.canvases = [];
-        state.meta = null;
-        state.metaStatus = 'idle';     // a new vault gets a fresh try, even after a failure
-        state.metaError = '';
-        metaTicket++;
-        tableShell = null;
-        state.metaFolder = '';
-        state.metaFilter = '';
+        database.reset();              // a new vault gets a fresh try, even after a failure
         state.tagFilter = null;
         state.tasksShown = LIST_PAGE;
         board.reset();
@@ -1981,7 +1969,7 @@
         { label: 'Database view of this folder', keys: 'Ctrl+Shift+V', run: toggleTable },
         { label: 'Kanban board of every task', keys: 'Ctrl+Shift+G', run: toggleBoard },
         { label: 'Edit the table cell under the cursor', keys: 'Ctrl+Shift+A', run: openCellEditor },
-        { label: 'Reload the database view', keys: '', run: () => loadMeta(true).then(renderTable) },
+        { label: 'Reload the database view', keys: '', run: () => database.reload(true) },
         { label: 'Outline of this note', keys: 'Ctrl+Shift+O', run: () => switchTab('outline') },
         { label: 'Tasks panel', keys: 'Alt+2', run: () => switchTab('tasks') },
         { label: 'Tags panel', keys: 'Alt+3', run: () => switchTab('tags') },
@@ -2801,204 +2789,11 @@
     const ASSET_CACHE_CHARS = 32 * 1024 * 1024;
     const assetUrls = Q.sizedCache(ASSET_CACHE_CHARS);
 
-    // The table's rows go through four states: idle (nothing asked yet), loading,
-    // ready and failed. A failure stays a failure until the user retries, chooses
-    // another folder or reloads: rendering never asks again on its own, so a broken
-    // backend costs one request, not one per frame.
-    let metaTicket = 0;
-    function invalidateMeta() {
-        state.meta = null;
-        if (state.metaStatus !== 'failed') state.metaStatus = 'idle';
-    }
-
-    async function loadMeta(force) {
-        if (!state.root) { state.meta = null; state.metaStatus = 'idle'; return []; }
-        const root = state.root, folder = state.metaFolder;
-        const ticket = ++metaTicket;
-        state.metaStatus = 'loading';
-        try {
-            const cache = await invoke('get_folder_metadata', {
-                root,
-                folder: folder || null,
-                force: !!force
-            });
-            // Rows for another vault, another folder or an older request belong to a
-            // question nobody is waiting on any more.
-            if (ticket !== metaTicket || state.root !== root || state.metaFolder !== folder) return state.meta;
-            state.meta = cache.rows || [];
-            state.metaStatus = 'ready';
-            state.metaError = '';
-        } catch (e) {
-            if (ticket !== metaTicket || state.root !== root) return state.meta;
-            state.meta = null;
-            state.metaStatus = 'failed';
-            state.metaError = window.ZephyrIpc.errorText(e);
-        }
-        return state.meta;
-    }
-
-    // A user action (folder chip, Reload, Retry) is allowed to ask again.
-    function reloadTable(force) {
-        state.meta = null;
-        state.metaStatus = 'idle';
-        loadMeta(force).then(() => { if (state.view === 'table') renderTable(); });
-        renderTable();
-    }
-
     function chipButton(label, active, onClick, title) {
         const chip = el('button', 'chip-btn' + (active ? ' active' : ''), label);
         if (title) chip.title = title;
         chip.onclick = (ev) => { ev.stopPropagation(); onClick(); };
         return chip;
-    }
-
-    function relTime(ms) {
-        const days = Math.round((Date.now() - Number(ms || 0)) / 86400000);
-        if (days <= 0) return 'today';
-        if (days === 1) return 'yesterday';
-        if (days < 30) return `${days}d ago`;
-        return new Date(Number(ms)).toLocaleDateString();
-    }
-
-    // The table is a shell built once per vault: the folder chips, the filter input,
-    // the sort chips and the rows each have their own container and are redrawn on
-    // their own. Typing in the filter redraws only the rows and the count, so the
-    // input keeps its focus, its selection and any IME composition in progress.
-    let tableShell = null;
-    const TABLE_COLUMNS = 8;
-
-    function renderTable() {
-        if (!state.root) {
-            tableShell = null;
-            tableView.textContent = '';
-            tableView.appendChild(el('div', 'empty-note', 'Open a vault'));
-            return;
-        }
-        if (!tableShell || tableShell.root !== state.root || !tableView.contains(tableShell.bar)) buildTableShell();
-        if (state.metaStatus === 'idle') {
-            loadMeta(false).then(() => { if (state.view === 'table') renderTable(); });
-        }
-        renderTableFolders();
-        renderTableSort();
-        renderTableBody();
-    }
-
-    function buildTableShell() {
-        tableView.textContent = '';
-        const bar = el('div', 'table-bar');
-        const nav = el('div', 'table-folders');
-        const tools = el('div', 'table-tools');
-        const filter = el('input', 'table-filter');
-        filter.type = 'text';
-        filter.placeholder = 'Filter rows';
-        filter.setAttribute('aria-label', 'Filter rows');
-        filter.value = state.metaFilter;
-        filter.oninput = () => { state.metaFilter = filter.value; renderTableBody(); };
-        tools.appendChild(filter);
-        const layout = chipButton('', false, () => { state.metaGallery = !state.metaGallery; renderTableSort(); renderTableBody(); }, 'Cards or rows');
-        tools.appendChild(layout);
-        tools.appendChild(chipButton('Reload', false, () => reloadTable(true), 'Re-read every note'));
-        const wide = el('span', 'table-wide');
-        tools.appendChild(wide);
-        const sort = el('div', 'table-sort');
-        const count = el('span', 'table-count');
-        bar.appendChild(nav);
-        bar.appendChild(tools);
-        bar.appendChild(sort);
-        const body = el('div', 'table-body');
-        tableView.appendChild(bar);
-        tableView.appendChild(body);
-        tableShell = { root: state.root, bar, nav, filter, layout, sort, count, body, wide };
-    }
-
-    function renderTableFolders() {
-        const { nav } = tableShell;
-        nav.textContent = '';
-        const choose = (folder) => () => { state.metaFolder = folder; reloadTable(false); };
-        nav.appendChild(chipButton('Whole vault', state.metaFolder === '', choose(''), 'Every note in the vault'));
-        const rels = state.index ? state.index.files.map((f) => relPath(f.path)) : [];
-        for (const { folder, count } of Q.vaultFolders(rels)) {
-            nav.appendChild(chipButton(folder.replace(/\//g, ' / '), state.metaFolder === folder,
-                choose(folder), `${count} note${count === 1 ? '' : 's'} in ${folder} and below`));
-        }
-    }
-
-    function tableKeys() {
-        const all = state.meta ? Q.metaColumns(state.meta, Infinity) : [];
-        return { shown: all.slice(0, TABLE_COLUMNS), hidden: all.slice(TABLE_COLUMNS) };
-    }
-
-    function renderTableSort() {
-        const { sort, layout, count, wide } = tableShell;
-        wide.textContent = '';
-        wide.appendChild(wideChip());
-        layout.textContent = state.metaGallery ? 'Gallery' : 'Rows';
-        layout.classList.toggle('active', state.metaGallery);
-        sort.textContent = '';
-        const { shown, hidden } = tableKeys();
-        for (const key of [Q.META_NAME_KEY, '__folder', '__modified', '__words', '__tasks', ...shown]) {
-            const label = key.startsWith('__') ? key.slice(2) : key;
-            const active = (state.metaKey || Q.META_NAME_KEY) === key;
-            const chip = chipButton(label + (active ? (state.metaDir === 1 ? ' ↑' : ' ↓') : ''), active, () => {
-                if ((state.metaKey || Q.META_NAME_KEY) === key) state.metaDir = -state.metaDir;
-                else { state.metaKey = key; state.metaDir = 1; }
-                renderTableSort();
-                renderTableBody();
-            }, active ? (state.metaDir === 1 ? 'Ascending — click to flip' : 'Descending — click to flip') : 'Sort by this column');
-            sort.appendChild(chip);
-        }
-        // The column limit is stated, not silent: the rest are still searchable.
-        if (hidden.length) {
-            const more = el('span', 'table-more', `+${hidden.length} more field${hidden.length === 1 ? '' : 's'}`);
-            more.title = `Only the ${TABLE_COLUMNS} most-used fields get a column. The filter still searches these: ${hidden.join(', ')}`;
-            sort.appendChild(more);
-        }
-        sort.appendChild(count);
-    }
-
-    function renderTableBody() {
-        const { body, count } = tableShell;
-        body.textContent = '';
-        if (state.metaStatus === 'failed') {
-            count.textContent = '';
-            const box = el('div', 'empty-note table-failed');
-            box.appendChild(el('div', undefined, 'The table could not be loaded: ' + (state.metaError || 'unknown error')));
-            box.appendChild(chipButton('Retry', false, () => reloadTable(false), 'Ask again'));
-            body.appendChild(box);
-            return;
-        }
-        if (!state.meta) {
-            count.textContent = '';
-            body.appendChild(el('div', 'empty-note', 'Loading…'));
-            return;
-        }
-        const { shown: keys, hidden } = tableKeys();
-        const rows = Q.metaSort(Q.metaFilter(state.meta, state.metaFilter, keys.concat(hidden)),
-            state.metaKey || Q.META_NAME_KEY, state.metaDir);
-        count.textContent = rows.length === state.meta.length
-            ? `${rows.length} notes` : `${rows.length} of ${state.meta.length} notes`;
-        if (!state.meta.length) {
-            body.appendChild(el('div', 'empty-note', state.metaFolder ? `No notes in ${state.metaFolder}` : 'No notes in this vault yet'));
-            return;
-        }
-        if (!rows.length) {
-            body.appendChild(el('div', 'empty-note', 'No notes match that filter'));
-            return;
-        }
-        if (state.metaGallery) {
-            const grid = el('div', 'table-gallery');
-            for (const row of rows) grid.appendChild(galleryCard(row, keys));
-            body.appendChild(grid);
-            return;
-        }
-        const head = el('div', 'table-row head');
-        head.appendChild(el('span', 'table-cell name', 'name'));
-        for (const key of keys) head.appendChild(el('span', 'table-cell', key));
-        head.appendChild(el('span', 'table-cell num', 'words'));
-        head.appendChild(el('span', 'table-cell num', 'tasks'));
-        head.appendChild(el('span', 'table-cell num', 'edited'));
-        body.appendChild(head);
-        for (const row of rows) body.appendChild(tableRowEl(row, keys));
     }
 
     // A row opens its note through the shared transition, and the editor is shown
@@ -3013,45 +2808,18 @@
         saveSession();
     }
 
-    function tableRowEl(row, keys) {
-        const line = el('div', 'table-row');
-        const name = el('span', 'table-cell name');
-        name.appendChild(el('b', undefined, row.name));
-        if (row.folder) name.appendChild(el('span', 'sub', row.folder.replace(/\//g, ' / ')));
-        line.appendChild(name);
-        for (const key of keys) {
-            const value = Q.metaValue(row, key);
-            const cell = el('span', 'table-cell', value || '·');
-            if (!value) cell.classList.add('blank');
-            cell.title = value ? `${key}: ${value}` : `${key}: not set`;
-            line.appendChild(cell);
-        }
-        line.appendChild(el('span', 'table-cell num', String(row.words)));
-        line.appendChild(el('span', 'table-cell num',
-            row.open_tasks ? `${row.open_tasks} open` : row.done_tasks ? `${row.done_tasks} done` : '—'));
-        line.appendChild(el('span', 'table-cell num', relTime(row.mtime_ms)));
-        line.title = row.path;
-        line.onclick = () => { openFromTable(row.path); };
-        return line;
-    }
-
-    function galleryCard(row, keys) {
-        const card = el('div', 'table-card');
-        card.appendChild(el('div', 'table-card-name', row.name));
-        const fields = el('div', 'table-card-fields');
-        for (const key of keys.slice(0, 4)) {
-            const value = Q.metaValue(row, key);
-            if (value) fields.appendChild(el('span', 'table-card-field', `${key}: ${value}`));
-        }
-        if (row.tags.length) fields.appendChild(el('span', 'table-card-field', row.tags.map(t => `#${t}`).join(' ')));
-        if (!fields.childNodes.length) fields.appendChild(el('span', 'sub', 'no frontmatter'));
-        card.appendChild(fields);
-        card.appendChild(el('div', 'table-card-foot',
-            `${row.words} words · ${row.open_tasks} open tasks · ${relTime(row.mtime_ms)}`));
-        card.title = row.path;
-        card.onclick = () => { openFromTable(row.path); };
-        return card;
-    }
+    // The table itself is src/views/database.js; this side owns what opening a
+    // row means.
+    const database = window.ZephyrDatabase.create(tableView, {
+        invoke, errorText: window.ZephyrIpc.errorText, el, chipButton, relPath,
+        root: () => state.root,
+        index: () => state.index,
+        shown: () => state.view === 'table',
+        barExtras: () => [wideChip()],
+        onOpen: (path) => { openFromTable(path); },
+    });
+    const renderTable = () => database.render();
+    const invalidateMeta = () => database.invalidate();
 
     // ---------- Kanban hub ----------
     // Columns come from the 📅 date on each task. Dragging a card runs the same

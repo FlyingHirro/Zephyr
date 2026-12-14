@@ -351,5 +351,38 @@ class BoardMoveTest(BrowserHarness):
 
         self.run_page({"Chores.md": self.NOTE}, body, watch=("apply_task_edit",))
 
+class DatabaseStateTest(BrowserHarness):
+    """P2.3: the table owns its state in src/views/database.js. A new vault
+    clears the folder and the filter and loads that vault's rows; the sort the
+    user chose survives, as it did when the state lived in app.js."""
+
+    def test_a_new_vault_starts_the_table_again_but_keeps_the_sort(self):
+        from tempfile import TemporaryDirectory
+
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            page.click("#toggle-table") if page.locator("#toggle-table").is_visible() else page.keyboard.press("Control+Shift+v")
+            expect(page.locator(".table-count")).to_have_text("3 notes")
+            page.locator(".table-folders .chip-btn", has_text="Projects").click()
+            expect(page.locator(".table-count")).to_have_text("2 notes")
+            page.fill(".table-filter", "beta")
+            expect(page.locator(".table-count")).to_have_text("1 of 2 notes")
+            page.locator(".table-sort .chip-btn", has_text="words").click()
+            expect(page.locator(".table-sort .chip-btn.active")).to_contain_text("words")
+            with TemporaryDirectory() as other:
+                (Path(other) / "OnlyInB.md").write_bytes(b"b\n")
+                self.server.VAULT = Path(other).resolve()
+                self.server.state["index"] = None
+                page.click("#open-folder")
+                expect(page.locator(".tree-name", has_text="OnlyInB")).to_have_count(1)
+                page.keyboard.press("Control+Shift+v")
+                expect(page.locator(".table-count")).to_have_text("1 notes")
+                expect(page.locator(".table-filter")).to_have_value("")
+                expect(page.locator(".table-folders .chip-btn.active")).to_have_text("Whole vault")
+                expect(page.locator(".table-sort .chip-btn.active")).to_contain_text("words")
+
+        self.run_page({"Alpha.md": b"a\n", "Projects/Beta.md": b"beta\n", "Projects/Gamma.md": b"g\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()
