@@ -52,6 +52,7 @@ class BrowserHarness(unittest.TestCase):
             server.state["index"] = None
             server.state["dirty"] = True
             for name, data in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(data)
             requests = []
             with ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as http:

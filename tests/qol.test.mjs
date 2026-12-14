@@ -886,3 +886,48 @@ test('KANBAN_COLUMNS carries a tone for each column', () => {
     assert.equal(Q.KANBAN_COLUMNS[0].tone, 'danger');
     assert.equal(Q.KANBAN_COLUMNS[4].tone, 'success');
 });
+
+// ---------- link resolution: the shared fixture ----------
+// The same cases run against lib.rs and the Python harness.
+
+const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/link-resolution.json', import.meta.url)), 'utf8'));
+{
+  const root = '/vault';
+  const abs = (rel) => `${root}/${rel}`;
+  const table = Q.linkTable(linkFixture.files.map(abs), (p) => p.slice(root.length + 1));
+  for (const c of linkFixture.resolve) {
+    const got = table.resolve(c.link);
+    test(`link ${JSON.stringify(c.link)} resolves like lib.rs and the harness`, () => {
+      assert.equal(got.path, c.path === null ? null : abs(c.path), c.why || '');
+      assert.deepEqual(got.candidates, c.candidates.map(abs));
+    });
+  }
+  test('an absolute path resolves to itself', () => {
+    assert.equal(table.resolve(abs('Projects/Gamma.md')).path, abs('Projects/Gamma.md'));
+  });
+  for (const c of linkFixture.extract) {
+    test(`wiki-links in ${JSON.stringify(c.text)}`, () => assert.deepEqual(Q.wikiLinks(c.text), c.links));
+  }
+}
+
+// ---------- a rename carries the remembered places ----------
+{
+  const mem = new Map();
+  const store = Q.createStore({ getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, v) });
+  const vault = '/v';
+  Q.pushRecent(store, vault, '/v/B.md');
+  Q.pushRecent(store, vault, '/v/Alpha.md');
+  Q.togglePin(store, vault, '/v/Alpha.md');
+  Q.saveSession(store, vault, { file: '/v/Alpha.md', view: 'preview' });
+  const changed = Q.renamePath(store, vault, '/v/Alpha.md', '/v/Release 1.2.md');
+  test('a rename moves the recent entry in place', () => {
+    assert.deepEqual(Q.recentPaths(store, vault), ['/v/Release 1.2.md', '/v/B.md']);
+  });
+  test('a rename moves the pin', () => {
+    assert.deepEqual([...Q.pins(store, vault)], ['/v/Release 1.2.md']);
+  });
+  test('a rename moves the remembered session and keeps the rest of it', () => {
+    assert.deepEqual(Q.loadSession(store, vault), { file: '/v/Release 1.2.md', view: 'preview' });
+  });
+  test('renamePath reports what it touched', () => assert.deepEqual(changed, { recent: true, pinned: true, session: true }));
+}

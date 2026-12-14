@@ -1,0 +1,42 @@
+{
+  "about": "One vault, one set of links, one expected answer. Rust (lib.rs), the Python harness and the page (qol.js) are each tested against this file, so a link resolves the same way in the preview, the Links panel, the graph, backlinks and the CLI.",
+  "files": [
+    "Alpha.md",
+    "Gamma.md",
+    "Projects/Gamma.md",
+    "Projects/Plan.md",
+    "Archive/Plan.md",
+    "Work/Projects/Delta.md",
+    "Release 1.2.md",
+    "Docs/Readme.MD"
+  ],
+  "resolve": [
+    { "link": "Alpha", "path": "Alpha.md", "candidates": ["Alpha.md"] },
+    { "link": "alpha", "path": "Alpha.md", "candidates": ["Alpha.md"] },
+    { "link": "Alpha.md", "path": "Alpha.md", "candidates": ["Alpha.md"] },
+    { "link": "  Alpha  ", "path": "Alpha.md", "candidates": ["Alpha.md"] },
+    { "link": "Gamma", "path": "Gamma.md", "candidates": ["Gamma.md"], "why": "the root-relative match wins over Projects/Gamma" },
+    { "link": "Projects/Gamma", "path": "Projects/Gamma.md", "candidates": ["Projects/Gamma.md"] },
+    { "link": "Projects/Gamma.md", "path": "Projects/Gamma.md", "candidates": ["Projects/Gamma.md"] },
+    { "link": "projects\\gamma", "path": "Projects/Gamma.md", "candidates": ["Projects/Gamma.md"] },
+    { "link": "./Projects/Gamma", "path": "Projects/Gamma.md", "candidates": ["Projects/Gamma.md"] },
+    { "link": "/Projects/Gamma", "path": "Projects/Gamma.md", "candidates": ["Projects/Gamma.md"] },
+    { "link": "Plan", "path": "Archive/Plan.md", "candidates": ["Archive/Plan.md", "Projects/Plan.md"], "why": "ambiguous: the page offers a picker, the index and CLI take the first in this order" },
+    { "link": "Projects/Delta", "path": "Work/Projects/Delta.md", "candidates": ["Work/Projects/Delta.md"], "why": "a partial path matches the end of exactly one note path" },
+    { "link": "Delta", "path": "Work/Projects/Delta.md", "candidates": ["Work/Projects/Delta.md"] },
+    { "link": "Release 1.2", "path": "Release 1.2.md", "candidates": ["Release 1.2.md"], "why": "a dot in a title is not an extension" },
+    { "link": "Release 1.2.md", "path": "Release 1.2.md", "candidates": ["Release 1.2.md"] },
+    { "link": "Readme", "path": "Docs/Readme.MD", "candidates": ["Docs/Readme.MD"], "why": "the extension is recognised in any case" },
+    { "link": "Gamma\\", "path": "Gamma.md", "candidates": ["Gamma.md"], "why": "[[Gamma\\|alias]] inside a table leaves the escape behind" },
+    { "link": "Missing", "path": null, "candidates": [] },
+    { "link": "Projects/Missing", "path": null, "candidates": [] },
+    { "link": "rojects/Gamma", "path": null, "candidates": [], "why": "a partial path matches whole folder names only" },
+    { "link": "", "path": null, "candidates": [] }
+  ],
+  "extract": [
+    { "text": "See [[Projects/Gamma#Plan|Work]] and [[Alpha]].", "links": ["Projects/Gamma", "Alpha"] },
+    { "text": "[[Gamma|Alias]] [[Gamma#Heading]] [[ Spaced ]]", "links": ["Gamma", "Gamma", "Spaced"] },
+    { "text": "| [[Gamma\\|alias]] | cell |", "links": ["Gamma\\"] },
+    { "text": "[[]] [[#Only heading]] [[unclosed", "links": [] }
+  ]
+}

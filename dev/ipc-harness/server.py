@@ -710,13 +710,65 @@ def scan_note(path: Path):
     return meta, extract_tasks(content, meta["path"], meta["name"])
 
 
-def relative_key(root: Path, path: str) -> str:
+def strip_md(s: str) -> str:
+    """One trailing .md, in any case (lib.rs strip_md)."""
+    return s[:-3] if s.lower().endswith(".md") else s
+
+
+def note_key(rel: str) -> str:
+    """lib.rs note_key / qol.js noteKey: vault path, / separators, no .md, folded."""
+    return strip_md(rel.replace("\\", "/").lstrip("/")).lower()
+
+
+def link_key(ident: str) -> str:
+    s = ident.strip().rstrip("\\").replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return strip_md(s.lstrip("/").strip()).lower()
+
+
+def rel_of(root: Path, path: str) -> str:
     p = Path(path)
     try:
-        rel = p.relative_to(root)
+        return str(p.relative_to(root)).replace("\\", "/")
     except ValueError:
-        rel = Path(p.name)
-    return trim_md(str(rel).replace("\\", "/").lower())
+        return p.name
+
+
+class LinkTable:
+    """lib.rs LinkTable: the answers are pinned by tests/fixtures/link-resolution.json."""
+
+    def __init__(self, root: Path, paths):
+        entries = []
+        for p in paths:
+            key = note_key(rel_of(root, p))
+            entries.append({"path": p, "key": key, "depth": len(key.split("/"))})
+        entries.sort(key=lambda e: (e["depth"], e["key"], e["path"]))
+        self.entries = entries
+        self.by_key, self.by_stem, self.by_path = {}, {}, {}
+        for e in entries:
+            self.by_key.setdefault(e["key"], e)
+            self.by_stem.setdefault(e["key"].rsplit("/", 1)[-1], []).append(e)
+            self.by_path[e["path"].lower()] = e
+
+    @staticmethod
+    def answer(hits):
+        return {"path": hits[0]["path"] if hits else None, "candidates": [e["path"] for e in hits]}
+
+    def resolve(self, ident: str) -> dict:
+        raw = (ident or "").strip()
+        whole = self.by_path.get(raw.lower())
+        if whole:
+            return self.answer([whole])
+        key = link_key(raw)
+        if not key:
+            return self.answer([])
+        if key in self.by_key:
+            return self.answer([self.by_key[key]])
+        if "/" not in key:
+            return self.answer(self.by_stem.get(key, []))
+        tail = "/" + key
+        return self.answer([e for e in self.entries if e["key"].endswith(tail)])
 
 
 def collect_canvas_files(root: Path) -> list[Path]:
@@ -916,10 +968,7 @@ def build_index(root: Path) -> dict:
     scanned = [pair for pair in (scan_note(p) for p in collect_md_files(root)) if pair]
     scanned.sort(key=lambda pair: pair[0]["name"].lower())
 
-    by_rel, by_name = {}, {}
-    for meta, _ in scanned:
-        by_rel.setdefault(relative_key(root, meta["path"]), meta["path"])
-        by_name.setdefault(trim_md(meta["name"].lower()), meta["path"])
+    table = LinkTable(root, [m["path"] for m, _ in scanned])
 
     nodes = [{"id": m["path"], "name": trim_md(m["name"]), "degree": 0, "resolved": True} for m, _ in scanned]
     degree: dict[str, int] = {}
@@ -929,8 +978,7 @@ def build_index(root: Path) -> dict:
 
     for meta, _ in scanned:
         for link in meta["links"]:
-            rel = trim_md(link.replace("\\", "/").lower())
-            target = by_rel.get(rel) or by_name.get(trim_md(link.lower()))
+            target = table.resolve(link)["path"]
             if target:
                 if target == meta["path"]:
                     continue
@@ -1140,16 +1188,7 @@ def cmd_journal_save(args):
 
 
 def resolve_note(index: dict, root: Path, ident: str):
-    rel = trim_md(ident.replace("\\", "/")).lower()
-    stem = trim_md(ident).lower()
-    # Like lib.rs: an exact vault path or full path wins over a bare name.
-    for f in index["files"]:
-        if relative_key(root, f["path"]) == rel or f["path"].lower() == ident.lower():
-            return f["path"]
-    for f in index["files"]:
-        if trim_md(f["name"].lower()) == stem:
-            return f["path"]
-    return None
+    return LinkTable(root, [f["path"] for f in index["files"]]).resolve(ident)["path"]
 
 
 def cmd_list_dir(args):
@@ -1279,23 +1318,39 @@ def cmd_get_backlinks(args):
     return index["backlinks"].get(target, [])
 
 
-def cmd_rename_note(args):
-    name = (args.get("newName") or args.get("new_name") or "").strip()
+def renamed_file_name(old: Path, typed: str) -> str:
+    """lib.rs renamed_file_name: the extension comes from the document, not the name."""
+    ext = old.suffix[1:].lower()
+    if ext not in ("md", "canvas"):
+        raise ValueError("Only notes and canvases can be renamed here")
+    other = "canvas" if ext == "md" else "md"
+    name = typed.strip()
+    if name.lower().endswith("." + ext):
+        name = name[: -len(ext) - 1]
+    elif name.lower().endswith("." + other):
+        raise ValueError('A note cannot become a canvas by renaming it: leave out ".canvas"' if ext == "md"
+                         else 'A canvas cannot become a note by renaming it: leave out ".md"')
+    name = name.strip()
     if not name:
         raise ValueError("Empty name")
-    # An explicit extension is kept (Board.canvas stays a canvas); a bare name
-    # defaults to .md, same as lib.rs.
-    name = name if "." in name else f"{name}.md"
     if "/" in name or "\\" in name:
         raise ValueError("Name must not contain path separators")
+    if not name.strip("."):
+        raise ValueError("Name must not be only dots")
+    return f"{name}.{ext}"
+
+
+def cmd_rename_note(args):
     old = Path(args["path"])
+    name = renamed_file_name(old, args.get("newName") or args.get("new_name") or "")
     target = old.parent / name
     if target == old:
         return str(old)
-    if target.exists():
-        raise ValueError(f"A note named {name} already exists")
-    old.rename(target)
-    state["dirty"] = True
+    with lock:
+        if target.exists() and not old.samefile(target):
+            raise ValueError(f"A file named {name} already exists — nothing was renamed")
+        old.rename(target)
+        state["dirty"] = True
     return str(target)
 
 

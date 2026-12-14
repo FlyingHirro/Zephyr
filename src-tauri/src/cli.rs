@@ -135,8 +135,19 @@ fn note_json(root: &Path, f: &NoteMeta) -> Value {
     })
 }
 
+/// The CLI's picker for an ambiguous bare name is the error message: it names every
+/// candidate as a vault path, so the next command can be exact.
 fn find_note(index: &VaultIndex, root: &Path, ident: &str) -> Result<String, CliError> {
-    resolve_note(index, root, ident).ok_or_else(|| failed(format!("No note matches {ident:?}")))
+    let candidates = note_candidates(index, root, ident);
+    match candidates.as_slice() {
+        [] => Err(failed(format!("No note matches {ident:?}"))),
+        [one] => Ok(one.clone()),
+        many => Err(failed(format!(
+            "{ident:?} could be {} notes: {}. Name one by its vault path.",
+            many.len(),
+            many.iter().map(|p| rel(root, p)).collect::<Vec<_>>().join(", ")
+        ))),
+    }
 }
 
 fn one_arg<'a>(rest: &'a [String], what: &str) -> Result<&'a str, CliError> {

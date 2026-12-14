@@ -1064,33 +1064,135 @@ fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
     Some((meta, tasks))
 }
 
-/// Resolve a note identifier (absolute path, vault-relative path, or bare
-/// name, with or without `.md`) to the indexed file's absolute path.
-fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
-    let rel = ident.replace('\\', "/").trim_end_matches(".md").to_lowercase();
-    let stem = ident.trim_end_matches(".md").to_lowercase();
-    // Most specific first: a vault-relative path or full path beats a bare
-    // name, so "Beta" means the root Beta.md even when Projects/Beta.md
-    // happens to sort earlier.
-    let files = &index.files;
-    files
-        .iter()
-        .find(|f| relative_key(root, &f.path) == rel || f.path.to_lowercase() == ident.to_lowercase())
-        .or_else(|| files.iter().find(|f| f.name.to_lowercase().trim_end_matches(".md") == stem))
-        .map(|f| f.path.clone())
+/// A note's identity: its vault-relative path with `/` separators, the one
+/// recognised extension dropped, case folded. A dot anywhere else belongs to the
+/// title ("Release 1.2"). Same rule as `noteKey` in qol.js and the Python harness.
+fn note_key(rel: &str) -> String {
+    let s = rel.replace('\\', "/");
+    let s = s.trim_start_matches('/');
+    strip_md(s).to_lowercase()
 }
 
-fn relative_key(root: &Path, path: &str) -> String {
-    let stem = |s: String| s.replace('\\', "/").trim_end_matches(".md").to_lowercase();
-    match Path::new(path).strip_prefix(root) {
-        Ok(rel) => stem(rel.to_string_lossy().to_string()),
-        Err(_) => stem(
-            Path::new(path)
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        ),
+/// One trailing `.md`, in any case.
+fn strip_md(s: &str) -> &str {
+    let n = s.len();
+    if n >= 3 && s.is_char_boundary(n - 3) && s[n - 3..].eq_ignore_ascii_case(".md") {
+        &s[..n - 3]
+    } else {
+        s
     }
+}
+
+/// What a link asks for, in the same shape as `note_key`.
+fn link_key(ident: &str) -> String {
+    let s = ident.trim().trim_end_matches('\\');
+    let mut s = s.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    let s = s.trim_start_matches('/').trim();
+    strip_md(s).to_lowercase()
+}
+
+fn rel_of(root: &Path, path: &str) -> String {
+    match Path::new(path).strip_prefix(root) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => Path::new(path)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// Where a link goes. `candidates` holds more than one path when a bare name is
+/// ambiguous: the page offers a picker, the index and the CLI take the first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolution {
+    pub path: Option<String>,
+    pub candidates: Vec<String>,
+}
+
+struct LinkEntry {
+    path: String,
+    key: String,
+    depth: usize,
+}
+
+/// The vault's notes, keyed for link lookups. Built once per index; every caller
+/// (graph edges, backlinks, `get_backlinks`, the CLI) resolves through it, and
+/// tests/fixtures/link-resolution.json pins its answers to the page's and the
+/// harness's.
+pub struct LinkTable {
+    entries: Vec<LinkEntry>,
+    by_key: HashMap<String, usize>,
+    by_stem: HashMap<String, Vec<usize>>,
+    by_path: HashMap<String, usize>,
+}
+
+impl LinkTable {
+    pub fn new<'a>(root: &Path, paths: impl IntoIterator<Item = &'a str>) -> LinkTable {
+        let mut entries: Vec<LinkEntry> = paths
+            .into_iter()
+            .map(|p| {
+                let key = note_key(&rel_of(root, p));
+                let depth = key.split('/').count();
+                LinkEntry { path: p.to_string(), key, depth }
+            })
+            .collect();
+        // Shallower first, then by key, then by path: the order every candidate
+        // list uses, so "first" means the same thing in all three implementations.
+        entries.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.key.cmp(&b.key)).then_with(|| a.path.cmp(&b.path)));
+        let mut by_key = HashMap::new();
+        let mut by_stem: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_path = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            by_key.entry(e.key.clone()).or_insert(i);
+            let stem = e.key.rsplit('/').next().unwrap_or("").to_string();
+            by_stem.entry(stem).or_default().push(i);
+            by_path.insert(e.path.to_lowercase(), i);
+        }
+        LinkTable { entries, by_key, by_stem, by_path }
+    }
+
+    fn answer(&self, hits: &[usize]) -> Resolution {
+        Resolution {
+            path: hits.first().map(|&i| self.entries[i].path.clone()),
+            candidates: hits.iter().map(|&i| self.entries[i].path.clone()).collect(),
+        }
+    }
+
+    pub fn resolve(&self, ident: &str) -> Resolution {
+        let raw = ident.trim();
+        if let Some(&i) = self.by_path.get(&raw.to_lowercase()) {
+            return self.answer(&[i]);
+        }
+        let key = link_key(raw);
+        if key.is_empty() {
+            return self.answer(&[]);
+        }
+        if let Some(&i) = self.by_key.get(&key) {
+            return self.answer(&[i]);
+        }
+        // A bare name matches any note with that name; a partial path matches the
+        // end of a note path at a folder boundary.
+        if !key.contains('/') {
+            return self.answer(self.by_stem.get(&key).map(Vec::as_slice).unwrap_or(&[]));
+        }
+        let tail = format!("/{key}");
+        let hits: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].key.ends_with(&tail)).collect();
+        self.answer(&hits)
+    }
+}
+
+/// Resolve a note identifier (absolute path, vault-relative path, or bare name,
+/// with or without `.md`) to the indexed file's absolute path.
+fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
+    LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).path
+}
+
+/// Every note a bare name or path could mean, for a caller that must not guess.
+pub fn note_candidates(index: &VaultIndex, root: &Path, ident: &str) -> Vec<String> {
+    LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).candidates
 }
 
 
@@ -1123,17 +1225,8 @@ fn build_index(root: &Path) -> VaultIndex {
     }
     scanned.sort_by_key(|a| a.0.name.to_lowercase());
 
-    // Wiki-link resolution: vault-relative path first, then bare basename.
-    let mut by_rel: HashMap<String, String> = HashMap::new();
-    let mut by_name: HashMap<String, String> = HashMap::new();
-    for (meta, _) in &scanned {
-        by_rel
-            .entry(relative_key(root, &meta.path))
-            .or_insert_with(|| meta.path.clone());
-        by_name
-            .entry(meta.name.to_lowercase().trim_end_matches(".md").to_string())
-            .or_insert_with(|| meta.path.clone());
-    }
+    // Wiki-link resolution goes through the same table as the page and the CLI.
+    let table = LinkTable::new(root, scanned.iter().map(|(m, _)| m.path.as_str()));
 
     let mut nodes: Vec<GraphNode> = scanned
         .iter()
@@ -1151,11 +1244,8 @@ fn build_index(root: &Path) -> VaultIndex {
 
     for (meta, _) in &scanned {
         for link in &meta.links {
-            let rel = link.replace('\\', "/").trim_end_matches(".md").to_lowercase();
-            let target = by_rel
-                .get(&rel)
-                .or_else(|| by_name.get(link.to_lowercase().trim_end_matches(".md")));
-            match target {
+            let target = table.resolve(link).path;
+            match target.as_ref() {
                 Some(target) => {
                     if target == &meta.path {
                         continue;
@@ -1623,28 +1713,50 @@ fn get_backlinks(
 #[tauri::command]
 fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     vault_path(&state, &path)?;
+    // Through the write gate, so a rename never lands between a save's version
+    // check and its replace.
+    let _gate = state.gate.lock().map_err(|e| e.to_string())?;
     rename_note_at(path, new_name, &state.dirty)
 }
 
-fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result<String, String> {
-    let name = new_name.trim();
+/// The file name a rename produces. The extension comes from the document being
+/// renamed, never from the typed name: "Release 1.2" stays a note called
+/// "Release 1.2.md", typing the note's own extension is accepted, and typing the
+/// other type's extension is refused rather than turning a note into a board.
+fn renamed_file_name(old: &Path, typed: &str) -> Result<String, String> {
+    let ext = old
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .filter(|e| e == "md" || e == "canvas")
+        .ok_or_else(|| "Only notes and canvases can be renamed here".to_string())?;
+    let other = if ext == "md" { "canvas" } else { "md" };
+    let mut name = typed.trim().to_string();
+    let lower = name.to_lowercase();
+    if lower.ends_with(&format!(".{ext}")) {
+        name.truncate(name.len() - ext.len() - 1);
+    } else if lower.ends_with(&format!(".{other}")) {
+        return Err(if ext == "md" {
+            "A note cannot become a canvas by renaming it: leave out \".canvas\"".to_string()
+        } else {
+            "A canvas cannot become a note by renaming it: leave out \".md\"".to_string()
+        });
+    }
+    let name = name.trim();
     if name.is_empty() {
         return Err("Empty name".to_string());
     }
-    // A name carrying an extension is used as-is (so Board.canvas stays a
-    // canvas); a bare name keeps the historical .md default.
-    let name = if name.contains('.') {
-        name.to_string()
-    } else {
-        format!("{name}.md")
-    };
     if name.contains(['/', '\\']) {
         return Err("Name must not contain path separators".to_string());
     }
     if name.trim_matches('.').is_empty() {
         return Err("Name must not be only dots".to_string());
     }
+    Ok(format!("{name}.{ext}"))
+}
+
+fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result<String, String> {
     let old = PathBuf::from(&path);
+    let name = renamed_file_name(&old, &new_name)?;
     let parent = old
         .parent()
         .ok_or_else(|| "No parent directory".to_string())?;
@@ -1652,12 +1764,23 @@ fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result
     if target == old {
         return Ok(path);
     }
-    if target.exists() {
-        return Err(format!("A note named {name} already exists"));
+    // A collision changes nothing: the old file keeps its name. A case-only rename
+    // on a case-insensitive disk finds "itself" here, which is the same file and
+    // may go ahead.
+    if target.exists() && !same_file(&old, &target) {
+        return Err(format!("A file named {name} already exists — nothing was renamed"));
     }
     fs::rename(&old, &target).map_err(|e| e.to_string())?;
     *dirty.lock().map_err(|e| e.to_string())? = true;
     Ok(target.to_string_lossy().to_string())
+}
+
+/// Two paths name one file (a case-only rename on a case-insensitive disk).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 /// The checkbox of a task line as a byte range, plus whether it is ticked. Only a
@@ -3557,6 +3680,83 @@ mod tests {
         assert_eq!(Path::new(&canvas).file_name().unwrap().to_string_lossy(), "Plan.canvas");
         let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.dirty).unwrap();
         assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_rename_keeps_the_documents_type_and_the_dots_in_its_title() {
+        let root = temp_vault("rename-dots");
+        write(&root.join("Alpha.md"), "a");
+        write(&root.join("Taken.md"), "t");
+        write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        let state = AppState::default();
+        let at = |name: &str| root.join(name).to_string_lossy().to_string();
+
+        // A dot in the title is not an extension: the note stays a note, in the tree.
+        let renamed = rename_note_at(at("Alpha.md"), "Release 1.2".into(), &state.dirty).unwrap();
+        assert_eq!(renamed, at("Release 1.2.md"));
+        assert!(!root.join("Alpha.md").exists(), "the old path is gone");
+        assert!(!root.join("Release 1.2").exists(), "no extension-less file was made");
+        let index = build_index(&root);
+        assert!(index.files.iter().any(|f| f.path == renamed), "the renamed note is still indexed");
+
+        // Typing the note's own extension is the same rename.
+        let again = rename_note_at(renamed.clone(), "Release 1.3.MD".into(), &state.dirty).unwrap();
+        assert_eq!(again, at("Release 1.3.md"));
+
+        // A note never becomes a canvas, nor a canvas a note.
+        let err = rename_note_at(again.clone(), "Plan.canvas".into(), &state.dirty).unwrap_err();
+        assert!(err.contains("cannot become a canvas"), "{err}");
+        assert!(root.join("Release 1.3.md").exists());
+        let err = rename_note_at(at("Board.canvas"), "Plan.md".into(), &state.dirty).unwrap_err();
+        assert!(err.contains("cannot become a note"), "{err}");
+        let board = rename_note_at(at("Board.canvas"), "Plan v2".into(), &state.dirty).unwrap();
+        assert_eq!(board, at("Plan v2.canvas"));
+
+        // A collision changes nothing.
+        let err = rename_note_at(again.clone(), "Taken".into(), &state.dirty).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(root.join("Taken.md")).unwrap(), "t");
+        assert!(root.join("Release 1.3.md").exists(), "the old name survives a refused rename");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// tests/fixtures/link-resolution.json: the same answers the page (qol.js) and
+    /// the Python harness give.
+    #[test]
+    fn links_resolve_like_the_page_and_the_harness() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/link-resolution.json")).unwrap();
+        let root = PathBuf::from("/vault");
+        let abs = |rel: &str| root.join(rel).to_string_lossy().to_string();
+        let files: Vec<String> = fixture["files"].as_array().unwrap().iter().map(|f| abs(f.as_str().unwrap())).collect();
+        let table = LinkTable::new(&root, files.iter().map(String::as_str));
+        for case in fixture["resolve"].as_array().unwrap() {
+            let link = case["link"].as_str().unwrap();
+            let got = table.resolve(link);
+            let want = case["path"].as_str().map(abs);
+            assert_eq!(got.path, want, "link {link:?}: {}", case["why"]);
+            let candidates: Vec<String> = case["candidates"].as_array().unwrap().iter().map(|c| abs(c.as_str().unwrap())).collect();
+            assert_eq!(got.candidates, candidates, "candidates for {link:?}");
+        }
+        assert_eq!(table.resolve(&abs("Projects/Gamma.md")).path, Some(abs("Projects/Gamma.md")));
+        for case in fixture["extract"].as_array().unwrap() {
+            let want: Vec<String> = case["links"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+            assert_eq!(extract_links(case["text"].as_str().unwrap()), want, "{}", case["text"]);
+        }
+    }
+
+    #[test]
+    fn the_index_links_a_partial_path_and_prefers_the_root_note() {
+        let root = temp_vault("link-index");
+        write(&root.join("Gamma.md"), "root gamma");
+        write(&root.join("Projects/Gamma.md"), "project gamma");
+        write(&root.join("Hub.md"), "[[Gamma]] [[Projects/Gamma#Plan|Work]] [[Projects/Gamma.md]]");
+        let index = build_index(&root);
+        let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
+        assert_eq!(index.backlinks.get(&at("Gamma.md")).map(Vec::len), Some(1));
+        assert_eq!(index.backlinks.get(&at("Projects/Gamma.md")).map(Vec::len), Some(2));
+        assert_eq!(index.stats.unresolved, 0);
         fs::remove_dir_all(&root).ok();
     }
 

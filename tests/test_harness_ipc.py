@@ -389,6 +389,30 @@ class HarnessIPCTest(unittest.TestCase):
         note = self.invoke("rename_note", {"path": str(self.vault / "Alpha.md"), "newName": "Renamed"})
         self.assertEqual(note["result"], str(self.vault / "Renamed.md"))
 
+    def test_rename_keeps_the_documents_type_and_the_dots_in_its_title(self):
+        renamed = self.invoke("rename_note", {"path": str(self.vault / "Alpha.md"), "newName": "Release 1.2"})
+        self.assertEqual(renamed["result"], str(self.vault / "Release 1.2.md"))
+        self.assertFalse((self.vault / "Release 1.2").exists())
+        index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        self.assertIn(str(self.vault / "Release 1.2.md"), [f["path"] for f in index["files"]])
+        cross = self.invoke("rename_note", {"path": str(self.vault / "Release 1.2.md"), "newName": "Plan.canvas"})
+        self.assertFalse(cross["ok"])
+        self.assertIn("cannot become a canvas", cross["error"])
+        self.assertTrue((self.vault / "Release 1.2.md").is_file())
+
+    def test_links_resolve_like_lib_rs_and_the_page(self):
+        """tests/fixtures/link-resolution.json: the same cases lib.rs and qol.js run."""
+        fixture = json.loads((ROOT / "tests" / "fixtures" / "link-resolution.json").read_text(encoding="utf-8"))
+        root = Path("/vault")
+        table = self.harness.LinkTable(root, [str(root / f) for f in fixture["files"]])
+        for case in fixture["resolve"]:
+            got = table.resolve(case["link"])
+            want = None if case["path"] is None else str(root / case["path"])
+            self.assertEqual(got["path"], want, f"{case['link']!r}: {case.get('why', '')}")
+            self.assertEqual(got["candidates"], [str(root / c) for c in case["candidates"]], case["link"])
+        for case in fixture["extract"]:
+            self.assertEqual(self.harness.extract_links(case["text"]), case["links"], case["text"])
+
     def test_index_html_serves_the_tauri_stub(self):
         with urllib.request.urlopen(
             f"http://127.0.0.1:{self.port}/index.html", timeout=REQUEST_TIMEOUT) as response:
