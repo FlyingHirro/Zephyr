@@ -173,3 +173,16 @@ fn an_injected_failure_preserves_the_old_bytes() {
         fs::remove_dir_all(&root).ok();
     }
 }
+
+/// The CLI writes through storage, like the app: `add` is `create_at`, so it is
+/// exclusive and synced to disk the same way, and the CLI has no write path of
+/// its own that could drift from the app's.
+#[test]
+fn the_cli_has_no_write_path_of_its_own() {
+    let src = include_str!("cli.rs");
+    let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+    for own in ["OpenOptions", "fs::write", "File::create", "write_all"] {
+        assert!(!code.contains(own), "cli.rs writes by itself ({own}); go through storage");
+    }
+    assert!(code.contains("create_at("), "add goes through storage::create_at");
+}
