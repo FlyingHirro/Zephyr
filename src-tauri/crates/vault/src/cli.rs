@@ -6,7 +6,7 @@
 
 use crate::*;
 use serde_json::{json, Value};
-use std::io::{IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read};
 
 pub const USAGE: &str = "\
 zephyr-cli — use a Zephyr vault without opening the app. Prints JSON.
@@ -226,16 +226,9 @@ pub fn run(args: &[String], env_vault: Option<String>, stdin: &mut dyn Read) -> 
             } else {
                 words.join(" ")
             };
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent).map_err(|e| failed(e.to_string()))?;
-            }
-            // create_new: never clobber a note that appeared since the check.
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|e| failed(format!("{}: {e}", path.display())))?;
-            file.write_all(content.as_bytes()).map_err(|e| failed(e.to_string()))?;
+            // The app's create: folders as needed, exclusive (never clobbers a note
+            // that appeared since the check above) and synced to disk.
+            create_at(&Store::default(), &path, &content).map_err(failed)?;
             let path = path.to_string_lossy().to_string();
             json!({ "created": true, "path": path, "rel": rel(&root, &path), "bytes": content.len() })
         }
