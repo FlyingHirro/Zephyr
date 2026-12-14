@@ -23,6 +23,7 @@ NODE_FILES = [
     "tests/qol.test.mjs",
     "tests/dates.test.mjs",
     "tests/ipc.test.mjs",
+    "tests/navigation.test.mjs",
 ]
 
 # Claims that must exist in the suites, so a deleted check cannot pass silently.
@@ -46,6 +47,11 @@ REQUIRED = {
         "a write that lands while newer keystrokes exist re-arms autosave",
         "throwing a draft away keeps the document open and savable",
         "a flush reports a rejected write instead of throwing",
+    ],
+    "tests/navigation.test.mjs": [
+        # P2.3: leaving and opening, against the real save engine.
+        "a failed save blocks a transition",
+        "only the latest navigation lands",
     ],
     "tests/ipc.test.mjs": [
         # P2.3: the page's one door to the backend.
