@@ -104,7 +104,12 @@
         },
         async tick(hold) {
             try { return await invoke('graph_tick', { hold }); }
-            catch (e) { graphSim.live = false; fail(e); return null; }
+            catch (e) {
+                // A tick that lost the race with graph_stop is no failure: the graph
+                // was closed and has already stopped listening.
+                if (graphSim.live) { graphSim.live = false; fail(e); }
+                return null;
+            }
         },
         stop() {
             if (!graphSim.live) return;
@@ -1322,7 +1327,13 @@
         $('canvas-tools').classList.toggle('hidden', !canvasOn);
         $('graph-tools').classList.toggle('hidden', !graphOn);
         document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn && !state.panelPeek);
-        if (graphOn) requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
+        if (graphOn) {
+            if (graph) graph.resume();
+            if (graphStale || !graph) renderGraph();
+            requestAnimationFrame(() => { if (graph) { graph.resize(); graph.fit(); } });
+        } else if (graph) {
+            graph.pause();
+        }
         document.body.classList.toggle('wide-view', !!prefs.wideViews && (tableOn || boardOn));
         if (tableOn) renderTable();
         if (boardOn) renderBoard();
@@ -1421,7 +1432,13 @@
 
     // ---------- graph ----------
 
+    // The graph is drawn only while it is on screen. Anything that changes its
+    // data while it is hidden just marks it stale; opening it draws once from the
+    // current index, and leaving it stops the layout here and in Rust.
+    let graphStale = true;
     function renderGraph() {
+        if (state.view !== 'graph') { graphStale = true; return; }
+        graphStale = false;
         if (!graph) graph = window.ZephyrGraph.create(graphCanvas, (node) => {
             // Clicking a node leaves graph view and opens the note behind it.
             if (state.view === 'graph') state.view = state.canvas ? 'edit' : (state.prevView || 'edit');

@@ -8,7 +8,11 @@
     // With the Rust layout there is no canvas budget; the ceiling is Rust's.
     // The local fallback keeps the old limit so a tab without IPC stays smooth.
     const LOCAL_MAX_NODES = 380;
+    // step() pays for every edge every frame as well as every pair of nodes, so
+    // the local layout has an edge ceiling too. Rust's are 4000 and 8000.
+    const LOCAL_MAX_EDGES = 1500;
     const SIM_MAX_NODES = 4000;
+    const SIM_MAX_EDGES = 8000;
     const MIN_SCALE = 0.2, MAX_SCALE = 4;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
@@ -28,7 +32,17 @@
     function create(canvas, onSelect, sim) {
         const ctx = canvas.getContext('2d');
         let nodes = [], edges = [], byId = new Map(), active = null, hover = null;
-        let order = [], simEdges = [], indexById = new Map(), needsSeed = false, inflight = false;
+        let order = [], simEdges = [], indexById = new Map(), needsSeed = false;
+        // Each backend request carries a ticket; `inflight` is the ticket being
+        // waited for, 0 when none is. pause() and a fresh seed move on to a new
+        // ticket, so an answer for an older layout or a closed view is dropped and
+        // never schedules another frame.
+        let ticket = 0, inflight = 0;
+        // Hidden means no frames and no backend requests at all. The data and the
+        // positions are kept, so showing it again carries on where it was.
+        let visible = true;
+        let backendHolds = false;      // the backend has a layout of ours to forget
+        let raw = { nodes: [], edges: [] }, total = { nodes: 0, edges: 0 };
         // A backend that refuses, or answers with nothing, hands the physics back
         // to this canvas instead of waiting on a frame that never lands.
         let backendLive = !!sim;
@@ -63,11 +77,22 @@
 
         function setData(rawNodes, rawEdges, activePath) {
             active = activePath || null;
-            const cap = sim ? SIM_MAX_NODES : LOCAL_MAX_NODES;
+            raw = { nodes: rawNodes, edges: rawEdges };
+            build(sim && backendLive);
+        }
+
+        // The best-connected notes, and the edges between them, up to the ceilings
+        // of whichever layout is running. A backend that fails mid-way hands a big
+        // graph to step(), which is quadratic: it is cut down to the local ceilings
+        // first instead of freezing the window.
+        function build(onBackend) {
+            const maxNodes = onBackend ? SIM_MAX_NODES : LOCAL_MAX_NODES;
+            const maxEdges = onBackend ? SIM_MAX_EDGES : LOCAL_MAX_EDGES;
+            const rawNodes = raw.nodes, rawEdges = raw.edges;
             let list = rawNodes.slice();
-            if (list.length > cap) {
+            if (list.length > maxNodes) {
                 list.sort((a, b) => b.degree - a.degree);
-                const keep = new Set(list.slice(0, cap).map(n => n.id));
+                const keep = new Set(list.slice(0, maxNodes).map(n => n.id));
                 list = list.filter(n => keep.has(n.id));
             }
             const ids = new Set(list.map(n => n.id));
@@ -81,7 +106,8 @@
                 vy: prev.has(n.id) ? prev.get(n.id).vy : 0,
                 r: Math.min(13, 3.5 + Math.sqrt(n.degree) * 2.4)
             }));
-            edges = rawEdges.filter(e => ids.has(e.from) && ids.has(e.to));
+            edges = rawEdges.filter(e => ids.has(e.from) && ids.has(e.to)).slice(0, maxEdges);
+            total = { nodes: rawNodes.length, edges: rawEdges.length };
             // Rebuilt once per data change, not once per frame: step() and draw()
             // both look nodes up by id, and 380 allocations per frame is a stutter.
             byId = new Map(nodes.map(x => [x.id, x]));
@@ -91,6 +117,8 @@
             indexById = new Map(order.map((id, i) => [id, i]));
             simEdges = edges.flatMap(e => [indexById.get(e.from), indexById.get(e.to)]);
             needsSeed = true;
+            ticket++;                   // an answer about the previous data is stale
+            inflight = 0;
             // New nodes need a real settle; a plain refresh only nudges.
             const fresh = prev.size && list.every(n => prev.has(n.id));
             alpha = fresh ? Math.max(alpha, 0.15) : 1;
@@ -323,7 +351,9 @@
         // false means the backend has nothing to say, which is how the canvas
         // learns it is on its own again.
         function applyTick(tick) {
-            if (!tick || !Array.isArray(tick.positions)) return false;
+            // An answer for a different number of nodes is no answer: applying it
+            // would write undefined positions into the layout.
+            if (!tick || !Array.isArray(tick.positions) || tick.positions.length !== nodes.length * 2) return false;
             for (let i = 0; i < nodes.length; i++) {
                 nodes[i].x = tick.positions[2 * i];
                 nodes[i].y = tick.positions[2 * i + 1];
@@ -335,28 +365,71 @@
         // One frame per call: the answer repaints, and while there is still energy
         // (or a drag pinning a node) the next frame is asked for.
         function tickBackend(seed) {
-            inflight = true;
+            const mine = ++ticket;
+            inflight = mine;
             const held = drag ? indexById.get(drag.id) : undefined;
             const hold = drag && held !== undefined ? [held, drag.tx, drag.ty] : null;
+            if (seed) backendHolds = true;
             const request = seed
                 ? sim.seed(order, simEdges, nodes.flatMap(n => [n.x, n.y]), alpha)
                 : sim.tick(hold);
+            const stale = () => inflight !== mine;
             request.then((tick) => {
-                inflight = false;
-                if (!applyTick(tick)) { backendLive = false; alpha = Math.max(alpha, 0.3); }
+                if (stale()) return;
+                inflight = 0;
+                if (!applyTick(tick)) { fallBack(); return; }
                 draw();
                 if (alpha > 0.02 || drag || pan) kick();
             }).catch(() => {
-                inflight = false;
-                backendLive = false;
-                alpha = Math.max(alpha, 0.3);
-                kick();
+                if (stale()) return;
+                inflight = 0;
+                fallBack();
             });
             draw();
         }
 
+        // The backend is gone for this graph: carry on locally, within the local
+        // ceilings, from the positions already on screen.
+        function fallBack() {
+            backendLive = false;
+            if (nodes.length > LOCAL_MAX_NODES || edges.length > LOCAL_MAX_EDGES) {
+                const at = new Map(nodes.map(n => [n.id, n]));
+                build(false);
+                for (const n of nodes) {
+                    const was = at.get(n.id);
+                    if (was) { n.x = was.x; n.y = was.y; }
+                }
+            }
+            alpha = Math.max(alpha, 0.3);
+            kick();
+        }
+
+        function pause() {
+            if (!visible) return;
+            visible = false;
+            if (raf) cancelAnimationFrame(raf);
+            raf = 0;
+            ticket++;
+            inflight = 0;
+            // The backend forgets this layout; showing it again seeds from the
+            // positions kept here.
+            if (sim && backendLive && backendHolds) {
+                needsSeed = true;
+                backendHolds = false;
+                if (sim.stop) sim.stop();
+            }
+            drag = null; pan = null;
+        }
+
+        function resume() {
+            if (visible) return;
+            visible = true;
+            if (alpha > 0.02) kick();
+            else draw();
+        }
+
         function kick() {
-            if (raf || inflight) return;
+            if (!visible || raf || inflight) return;
             const loop = () => {
                 raf = 0;
                 if (sim && backendLive) {      // physics in Rust, one call per frame
@@ -467,7 +540,10 @@
         resize();
 
         const api = {
-            setData, resize, redraw: draw, fit, zoomBy,
+            setData, resize, redraw: draw, fit, zoomBy, pause, resume,
+            visible: () => visible,
+            // How much of the graph is drawn, against how much there is.
+            shown: () => ({ nodes: nodes.length, edges: edges.length, ofNodes: total.nodes, ofEdges: total.edges }),
             setActive: (p) => { active = p; draw(); },
             camera: () => ({ ...cam }),
             positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y })),
