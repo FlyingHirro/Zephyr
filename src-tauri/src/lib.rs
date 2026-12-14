@@ -95,6 +95,32 @@ pub struct NoteMeta {
     pub tags: Vec<String>,
 }
 
+/// A file as the freshness probe sees it: path, mtime in ms, length in bytes.
+pub type FileStamp = (String, u64, u64);
+
+/// Stat-only, split across threads: serially this probe cost more than the
+/// rebuild it was supposed to skip. Sorted by path, so two stamps compare whole.
+fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
+    let threads = paths.len().div_ceil(200).clamp(1, 8);
+    let chunk = paths.len().div_ceil(threads).max(1);
+    let mut handles = Vec::new();
+    for group in paths.chunks(chunk) {
+        let group = group.to_vec();
+        handles.push(thread::spawn(move || {
+            group
+                .iter()
+                .map(|p| {
+                    let len = p.metadata().map(|m| m.len()).unwrap_or(0);
+                    (p.to_string_lossy().to_string(), mtime_ms(p), len)
+                })
+                .collect::<Vec<_>>()
+        }));
+    }
+    let mut out: Vec<FileStamp> = handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect();
+    out.sort();
+    out
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct TagCount {
     pub tag: String,
@@ -271,6 +297,14 @@ pub struct VaultIndex {
     /// index stale. Backend-only: the frontend never sees it.
     #[serde(skip)]
     pub scan_started_ms: u64,
+    /// The change counter this index was built against. The page compares it to
+    /// the last one it saw to know the table and the board are out of date.
+    pub generation: u64,
+    /// Every note path with its mtime and size, as seen when the scan began. The
+    /// freshness probe compares the whole set: an outside rename that keeps the
+    /// mtime, or a delete plus a create that keeps the count, still changes it.
+    #[serde(skip)]
+    pub snapshot: Vec<FileStamp>,
     pub files: Vec<NoteMeta>,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
@@ -312,6 +346,9 @@ pub struct MetaCache {
     pub root: String,
     #[serde(skip)]
     pub scan_started_ms: u64,
+    /// The index generation these rows came from, so the page can tell a table
+    /// built from an older index from the current one.
+    pub generation: u64,
     pub rows: Vec<MetadataRow>,
 }
 
@@ -432,7 +469,12 @@ pub struct AppState {
     graph: Mutex<Option<GraphSim>>,
     /// The notify watcher on the open vault.
     watcher: Mutex<Option<VaultWatch>>,
-    dirty: Mutex<bool>,
+    /// The vault's change counter. Every Zephyr write, rename, delete and every
+    /// watcher event moves it; an index remembers the value it was built against,
+    /// so a change that lands during a scan is never cleared by that scan finishing.
+    /// Shared with the watcher's callback, which bumps it the moment a change
+    /// arrives instead of after the debounce.
+    changes: Arc<AtomicU64>,
     /// Every Zephyr write goes through this gate, so two saves of one file cannot
     /// interleave and a version check cannot be undercut by a concurrent write.
     gate: Mutex<()>,
@@ -446,6 +488,11 @@ pub struct AppState {
     /// sets it, and every file command refuses paths outside it, so a script
     /// that got into the webview still cannot touch the rest of the disk.
     vault: Mutex<Option<PathBuf>>,
+}
+
+/// Something in the vault changed: any cached index is now suspect.
+fn mark_changed(changes: &AtomicU64) {
+    changes.fetch_add(1, Ordering::SeqCst);
 }
 
 fn outside_vault(path: &Path) -> String {
@@ -784,7 +831,7 @@ fn save_locked(vault: &Path, state: &AppState, path: &Path, content: &str, expec
         });
     }
     journal_clear(vault, path);
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    mark_changed(&state.changes);
     Ok(WriteOutcome { status: "saved".to_string(), revision: mine.clone(), disk_revision: Some(mine), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) })
 }
 
@@ -1197,9 +1244,16 @@ pub fn note_candidates(index: &VaultIndex, root: &Path, ident: &str) -> Vec<Stri
 
 
 fn build_index(root: &Path) -> VaultIndex {
+    build_index_at(root, 0)
+}
+
+fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     let started = Instant::now();
     let scan_started_ms = now_ms();
     let paths = collect_md_files(root);
+    // Stamped before any file is read: a change after this point shows up as a
+    // different stamp (or an mtime at or after the scan start) on the next probe.
+    let snapshot = stamp_files(&paths);
 
     let workers = thread::available_parallelism()
         .map(|n| n.get())
@@ -1304,6 +1358,8 @@ fn build_index(root: &Path) -> VaultIndex {
         root: root.to_string_lossy().to_string(),
         generated_ms: now_ms(),
         scan_started_ms,
+        generation,
+        snapshot,
         files: scanned.iter().map(|(m, _)| m.clone()).collect(),
         nodes,
         edges,
@@ -1324,44 +1380,46 @@ fn build_index(root: &Path) -> VaultIndex {
     }
 }
 
-/// Cheap freshness probe: stat-only walk, no file contents read.
+/// Cheap freshness probe: stat-only walk, no file contents read. Fresh means the
+/// same set of paths with the same mtime and size as when the scan began, and
+/// none of them stamped at or after the scan start (it may have changed while it
+/// was being read). Count and timestamps alone are not enough: an outside rename
+/// keeps both.
 fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
     if cached.root != root.to_string_lossy() {
         return false;
     }
-    let paths = collect_md_files(root);
-    if paths.len() != cached.files.len() {
-        return false;
-    }
-    // Stat-only, and split across threads like the index build: serially this
-    // probe cost more than the rebuild it was supposed to skip.
-    // Strictly before the scan began: a file stamped in the same millisecond
-    // the scan started may have been written after it was read.
-    let started = cached.scan_started_ms;
-    let threads = paths.len().div_ceil(200).clamp(1, 8);
-    let chunk = paths.len().div_ceil(threads).max(1);
-    let mut handles = Vec::new();
-    for group in paths.chunks(chunk) {
-        let group = group.to_vec();
-        handles.push(thread::spawn(move || {
-            group.iter().all(|p| mtime_ms(p) < started)
-        }));
-    }
-    handles.into_iter().all(|h| h.join().unwrap_or(false))
+    let now = stamp_files(&collect_md_files(root));
+    now == cached.snapshot && now.iter().all(|(_, mtime, _)| *mtime < cached.scan_started_ms)
 }
 
 fn index_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<VaultIndex>, String> {
-    let cache = state.cache.lock().map_err(|e| e.to_string())?;
-    let dirty = *state.dirty.lock().map_err(|e| e.to_string())?;
-    if !force && !dirty && cache.as_ref().map(|c| is_fresh(root, c)).unwrap_or(false) {
-        // Arc clone: bump the refcount, do not copy the vault.
-        return Ok(cache.clone().expect("cached index"));
+    // Read before the scan: a change that arrives while the scan runs moves the
+    // counter past this value, so the index it produces is already stale and the
+    // next request builds again. Nothing is ever "cleared".
+    let generation = state.changes.load(Ordering::SeqCst);
+    {
+        let cache = state.cache.lock().map_err(|e| e.to_string())?;
+        if let Some(hit) = cache.as_ref() {
+            if !force && hit.generation == generation && is_fresh(root, hit) {
+                // Arc clone: bump the refcount, do not copy the vault.
+                return Ok(hit.clone());
+            }
+        }
     }
-    drop(cache);
-    let index = Arc::new(build_index(root));
-    *state.cache.lock().map_err(|e| e.to_string())? = Some(index.clone());
-    *state.dirty.lock().map_err(|e| e.to_string())? = false;
+    let index = Arc::new(build_index_at(root, generation));
+    keep_newest(&mut *state.cache.lock().map_err(|e| e.to_string())?, index.clone());
     Ok(index)
+}
+
+/// Two builds may race: an older one finishing last must not replace a newer one.
+fn keep_newest(slot: &mut Option<Arc<VaultIndex>>, index: Arc<VaultIndex>) {
+    let newer_held = slot
+        .as_ref()
+        .is_some_and(|held| held.root == index.root && held.generation > index.generation);
+    if !newer_held {
+        *slot = Some(index);
+    }
 }
 
 
@@ -1381,7 +1439,7 @@ async fn open_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) ->
     let path = picked.into_path().map_err(|e| e.to_string())?;
     let real = path.canonicalize().map_err(|e| e.to_string())?;
     *state.vault.lock().map_err(|e| e.to_string())? = Some(real);
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    mark_changed(&state.changes);
     // The path as picked, not canonical: on Windows canonicalize() yields
     // \\?\C:\... paths the frontend's path helpers do not expect.
     Ok(Some(path.to_string_lossy().to_string()))
@@ -1522,7 +1580,7 @@ fn create_at(state: &AppState, path: &Path, text: &str) -> Result<WriteOutcome, 
         .map_err(|e| format!("{} already exists or could not be created: {e}", path.display()))?;
     file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     file.sync_all().map_err(|e| e.to_string())?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    mark_changed(&state.changes);
     Ok(WriteOutcome {
         status: "created".to_string(),
         revision: revision_of(text.as_bytes()),
@@ -1569,7 +1627,7 @@ fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String
     // recreate the file the user just threw away.
     let _gate = state.gate.lock().map_err(|e| e.to_string())?;
     let trash = move_to_trash(&vault, &path)?;
-    *state.dirty.lock().map_err(|e| e.to_string())? = true;
+    mark_changed(&state.changes);
     Ok(trash.to_string_lossy().to_string())
 }
 
@@ -1716,7 +1774,7 @@ fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>
     // Through the write gate, so a rename never lands between a save's version
     // check and its replace.
     let _gate = state.gate.lock().map_err(|e| e.to_string())?;
-    rename_note_at(path, new_name, &state.dirty)
+    rename_note_at(path, new_name, &state.changes)
 }
 
 /// The file name a rename produces. The extension comes from the document being
@@ -1754,7 +1812,7 @@ fn renamed_file_name(old: &Path, typed: &str) -> Result<String, String> {
     Ok(format!("{name}.{ext}"))
 }
 
-fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result<String, String> {
+fn rename_note_at(path: String, new_name: String, changes: &AtomicU64) -> Result<String, String> {
     let old = PathBuf::from(&path);
     let name = renamed_file_name(&old, &new_name)?;
     let parent = old
@@ -1771,7 +1829,7 @@ fn rename_note_at(path: String, new_name: String, dirty: &Mutex<bool>) -> Result
         return Err(format!("A file named {name} already exists — nothing was renamed"));
     }
     fs::rename(&old, &target).map_err(|e| e.to_string())?;
-    *dirty.lock().map_err(|e| e.to_string())? = true;
+    mark_changed(changes);
     Ok(target.to_string_lossy().to_string())
 }
 
@@ -2360,13 +2418,14 @@ fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<MetaCa
     if !force
         && hit
             .as_ref()
-            .is_some_and(|m| m.root == index.root && m.scan_started_ms == index.scan_started_ms)
+            .is_some_and(|m| m.root == index.root && m.scan_started_ms == index.scan_started_ms && m.generation == index.generation)
     {
         return Ok(hit.expect("cached metadata"));
     }
     let cache = Arc::new(MetaCache {
         root: index.root.clone(),
         scan_started_ms: index.scan_started_ms,
+        generation: index.generation,
         rows: build_metadata(root, &index),
     });
     *state.meta.lock().map_err(|e| e.to_string())? = Some(cache.clone());
@@ -2396,6 +2455,7 @@ fn get_folder_metadata(
     Ok(Arc::new(MetaCache {
         root: cache.root.clone(),
         scan_started_ms: cache.scan_started_ms,
+        generation: cache.generation,
         rows: rows_in_folder(&cache.rows, want),
     }))
 }
@@ -2811,11 +2871,14 @@ fn watch_vault(
     }
     let flag = Arc::new(AtomicBool::new(false));
     let debounce_flag = flag.clone();
+    let changes = state.changes.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if res.is_ok() {
-            debounce_flag.store(true, Ordering::Relaxed);
-        }
+        // An error is a change we could not see: invalidate rather than trust the
+        // cache (a dropped event queue reports here).
+        let _ = res;
+        mark_changed(&changes);
+        debounce_flag.store(true, Ordering::Relaxed);
     })
     .map_err(|e| format!("Vault watcher could not start: {e}"))?;
     watcher
@@ -3292,7 +3355,7 @@ mod tests {
         // A warm hit hands out the same index; it must not deep-copy the vault.
         assert!(Arc::ptr_eq(&first, &again), "warm hit deep-cloned the index");
         fs::write(root.join("c.md"), "three").unwrap();
-        *state.dirty.lock().unwrap() = true;
+        mark_changed(&state.changes);
         let third = index_for(&root, &state, false).unwrap();
         assert_eq!(third.stats.notes, 2);
         // A rebuild hands out a new index. (Comparing generated_ms here was
@@ -3400,7 +3463,7 @@ mod tests {
     fn rename_refuses_dot_only_names() {
         let root = temp_vault("dots");
         write(&root.join("a.md"), "one");
-        let dirty = Mutex::new(false);
+        let dirty = AtomicU64::new(0);
         let path = root.join("a.md").to_string_lossy().to_string();
         assert!(rename_note_at(path.clone(), "..".into(), &dirty).is_err());
         assert!(rename_note_at(path, "...".into(), &dirty).is_err());
@@ -3423,6 +3486,70 @@ mod tests {
             .set_modified(stamp)
             .unwrap();
         assert!(!is_fresh(&root, &index), "same-millisecond edit was treated as fresh");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    /// Backdate a file, so the probe's "stamped at or after the scan" rule cannot
+    /// be what makes these checks pass: only the path set may.
+    fn backdate(path: &Path, ms_ago: u64) {
+        let stamp = std::time::SystemTime::now() - std::time::Duration::from_millis(ms_ago);
+        fs::File::options().write(true).open(path).unwrap().set_modified(stamp).unwrap();
+    }
+
+    #[test]
+    fn an_outside_rename_that_keeps_the_mtime_is_seen() {
+        let root = temp_vault("rename-mtime");
+        write(&root.join("Alpha.md"), "a");
+        write(&root.join("Beta.md"), "b");
+        backdate(&root.join("Alpha.md"), 60_000);
+        backdate(&root.join("Beta.md"), 60_000);
+        let state = AppState::default();
+        let first = index_for(&root, &state, false).unwrap();
+        // fs::rename keeps the mtime and the count; no watcher event is sent here.
+        fs::rename(root.join("Alpha.md"), root.join("Renamed.md")).unwrap();
+        assert!(!is_fresh(&root, &first), "a rename with the same mtime looked fresh");
+        let second = index_for(&root, &state, false).unwrap();
+        let names: Vec<&str> = second.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["Beta.md", "Renamed.md"]);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_delete_plus_a_create_that_keeps_the_count_is_seen() {
+        let root = temp_vault("swap");
+        write(&root.join("Alpha.md"), "a");
+        backdate(&root.join("Alpha.md"), 60_000);
+        let state = AppState::default();
+        let first = index_for(&root, &state, false).unwrap();
+        fs::remove_file(root.join("Alpha.md")).unwrap();
+        write(&root.join("Gamma.md"), "g");
+        backdate(&root.join("Gamma.md"), 60_000);
+        let second = index_for(&root, &state, false).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(second.files[0].name, "Gamma.md");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_change_during_a_scan_is_not_cleared_by_that_scan() {
+        let root = temp_vault("mid-scan");
+        write(&root.join("Alpha.md"), "a");
+        backdate(&root.join("Alpha.md"), 60_000);
+        let state = AppState::default();
+        // A scan reads the counter (0), a change lands while it runs (counter 1),
+        // and the scan finishes and is cached with the value it started from.
+        let during = Arc::new(build_index_at(&root, state.changes.load(Ordering::SeqCst)));
+        mark_changed(&state.changes);
+        *state.cache.lock().unwrap() = Some(during.clone());
+        // The finished scan did not clear anything: the next request builds again.
+        let next = index_for(&root, &state, false).unwrap();
+        assert!(!Arc::ptr_eq(&during, &next), "a change during the scan was forgotten");
+        assert_eq!(next.generation, 1);
+        // And now it is fresh: no further change, same files.
+        assert!(Arc::ptr_eq(&next, &index_for(&root, &state, false).unwrap()));
+        // An older build that finishes last does not replace the newer one.
+        keep_newest(&mut state.cache.lock().unwrap(), Arc::new(build_index_at(&root, 0)));
+        assert_eq!(state.cache.lock().unwrap().as_ref().unwrap().generation, 1);
         fs::remove_dir_all(&root).ok();
     }
 
@@ -3676,9 +3803,9 @@ mod tests {
         write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
         write(&root.join("Note.md"), "hi");
         let state = AppState::default();
-        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.dirty).unwrap();
+        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.changes).unwrap();
         assert_eq!(Path::new(&canvas).file_name().unwrap().to_string_lossy(), "Plan.canvas");
-        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.dirty).unwrap();
+        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.changes).unwrap();
         assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
         fs::remove_dir_all(&root).ok();
     }
@@ -3693,7 +3820,7 @@ mod tests {
         let at = |name: &str| root.join(name).to_string_lossy().to_string();
 
         // A dot in the title is not an extension: the note stays a note, in the tree.
-        let renamed = rename_note_at(at("Alpha.md"), "Release 1.2".into(), &state.dirty).unwrap();
+        let renamed = rename_note_at(at("Alpha.md"), "Release 1.2".into(), &state.changes).unwrap();
         assert_eq!(renamed, at("Release 1.2.md"));
         assert!(!root.join("Alpha.md").exists(), "the old path is gone");
         assert!(!root.join("Release 1.2").exists(), "no extension-less file was made");
@@ -3701,20 +3828,20 @@ mod tests {
         assert!(index.files.iter().any(|f| f.path == renamed), "the renamed note is still indexed");
 
         // Typing the note's own extension is the same rename.
-        let again = rename_note_at(renamed.clone(), "Release 1.3.MD".into(), &state.dirty).unwrap();
+        let again = rename_note_at(renamed.clone(), "Release 1.3.MD".into(), &state.changes).unwrap();
         assert_eq!(again, at("Release 1.3.md"));
 
         // A note never becomes a canvas, nor a canvas a note.
-        let err = rename_note_at(again.clone(), "Plan.canvas".into(), &state.dirty).unwrap_err();
+        let err = rename_note_at(again.clone(), "Plan.canvas".into(), &state.changes).unwrap_err();
         assert!(err.contains("cannot become a canvas"), "{err}");
         assert!(root.join("Release 1.3.md").exists());
-        let err = rename_note_at(at("Board.canvas"), "Plan.md".into(), &state.dirty).unwrap_err();
+        let err = rename_note_at(at("Board.canvas"), "Plan.md".into(), &state.changes).unwrap_err();
         assert!(err.contains("cannot become a note"), "{err}");
-        let board = rename_note_at(at("Board.canvas"), "Plan v2".into(), &state.dirty).unwrap();
+        let board = rename_note_at(at("Board.canvas"), "Plan v2".into(), &state.changes).unwrap();
         assert_eq!(board, at("Plan v2.canvas"));
 
         // A collision changes nothing.
-        let err = rename_note_at(again.clone(), "Taken".into(), &state.dirty).unwrap_err();
+        let err = rename_note_at(again.clone(), "Taken".into(), &state.changes).unwrap_err();
         assert!(err.contains("already exists"), "{err}");
         assert_eq!(fs::read_to_string(root.join("Taken.md")).unwrap(), "t");
         assert!(root.join("Release 1.3.md").exists(), "the old name survives a refused rename");

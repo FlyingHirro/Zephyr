@@ -413,6 +413,34 @@ class HarnessIPCTest(unittest.TestCase):
         for case in fixture["extract"]:
             self.assertEqual(self.harness.extract_links(case["text"]), case["links"], case["text"])
 
+    def test_an_outside_rename_that_keeps_the_mtime_is_seen(self):
+        root = str(self.vault)
+        first = self.invoke("vault_index", {"root": root})["result"]
+        os.rename(self.vault / "Alpha.md", self.vault / "Renamed.md")   # keeps mtime and count
+        second = self.invoke("vault_index", {"root": root})["result"]
+        self.assertEqual(sorted(f["name"] for f in second["files"]), ["Beta.md", "Renamed.md"])
+        self.assertEqual(sorted(f["name"] for f in first["files"]), ["Alpha.md", "Beta.md"])
+
+    def test_a_delete_plus_a_create_that_keeps_the_count_is_seen(self):
+        root = str(self.vault)
+        self.invoke("vault_index", {"root": root})
+        (self.vault / "Alpha.md").unlink()
+        (self.vault / "Gamma.md").write_text("g", encoding="utf-8")
+        old = time.time() - 1.0
+        os.utime(self.vault / "Gamma.md", (old, old))
+        names = sorted(f["name"] for f in self.invoke("vault_index", {"root": root})["result"]["files"])
+        self.assertEqual(names, ["Beta.md", "Gamma.md"])
+
+    def test_a_change_during_a_scan_is_not_cleared_by_it(self):
+        h = self.harness
+        stale = h.build_index(self.vault, h.state["changes"])
+        h.mark_changed()                       # lands while that scan "runs"
+        h.state["index"] = stale
+        fresh = h.index_for(self.vault, False)
+        self.assertIsNot(fresh, stale)
+        self.assertEqual(fresh["generation"], stale["generation"] + 1)
+        self.assertIs(h.index_for(self.vault, False), fresh)
+
     def test_index_html_serves_the_tauri_stub(self):
         with urllib.request.urlopen(
             f"http://127.0.0.1:{self.port}/index.html", timeout=REQUEST_TIMEOUT) as response:

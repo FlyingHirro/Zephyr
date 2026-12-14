@@ -63,7 +63,9 @@ MAX_GRAPH_EDGES = 8000
 GRAPH_CELL = 200.0
 GRAPH_REPULSION_RANGE2 = GRAPH_CELL * GRAPH_CELL
 
-state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": None,
+# "changes" is lib.rs's change counter: every write, rename and delete moves it, and
+# an index remembers the value it was built against.
+state = {"index": None, "changes": 0, "meta": None, "graph": None, "watched": None,
          # lib.rs close_state, and how many close requests the page has been given.
          "close_state": CLOSE_IDLE, "close_requests": 0,
          # Dev-only fault injection, so a browser test can watch the windows that
@@ -76,6 +78,11 @@ state = {"index": None, "dirty": False, "meta": None, "graph": None, "watched": 
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
 lock = threading.RLock()
+
+
+def mark_changed() -> None:
+    with lock:
+        state["changes"] += 1
 
 
 def now_ms() -> int:
@@ -274,7 +281,7 @@ def save_at(path: Path, content: str, expected) -> dict:
             raise ValueError(f"could not replace {path}: {exc} (and the recovery copy failed: {inner})") from exc
         raise
     journal_clear(path)
-    state["dirty"] = True
+    mark_changed()
     return {"status": "saved", "revision": mine, "disk_revision": mine, "disk_content": None,
             "message": None, "bytes": len(data), "mtime_ms": mtime_ms(path)}
 
@@ -289,7 +296,7 @@ def create_at(path: Path, text: str) -> dict:
         os.fsync(fd)
     finally:
         os.close(fd)
-    state["dirty"] = True
+    mark_changed()
     return {"status": "created", "revision": revision_of(data), "disk_revision": None,
             "disk_content": None, "message": None, "bytes": len(data), "mtime_ms": mtime_ms(path)}
 
@@ -962,10 +969,24 @@ def normalize_canvas(doc) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
-def build_index(root: Path) -> dict:
+def stamp_files(paths) -> list:
+    """lib.rs stamp_files: (path, mtime ms, length), sorted by path."""
+    out = []
+    for p in paths:
+        try:
+            size = p.stat().st_size
+        except OSError:
+            size = 0
+        out.append((str(p), mtime_ms(p), size))
+    return sorted(out)
+
+
+def build_index(root: Path, generation: int = 0) -> dict:
     started = time.perf_counter()
     scan_started_ms = now_ms()
-    scanned = [pair for pair in (scan_note(p) for p in collect_md_files(root)) if pair]
+    paths = collect_md_files(root)
+    snapshot = stamp_files(paths)
+    scanned = [pair for pair in (scan_note(p) for p in paths) if pair]
     scanned.sort(key=lambda pair: pair[0]["name"].lower())
 
     table = LinkTable(root, [m["path"] for m, _ in scanned])
@@ -1001,6 +1022,7 @@ def build_index(root: Path) -> dict:
             tag_counts[tag] = tag_counts.get(tag, 0) + 1
     tags = [{"tag": t, "count": c} for t, c in sorted(tag_counts.items(), key=lambda kv: (-kv[1], kv[0]))]
     return {"root": str(root), "generated_ms": now_ms(), "_scan_started_ms": scan_started_ms,
+            "generation": generation, "_snapshot": snapshot,
             "files": [m for m, _ in scanned], "nodes": nodes, "edges": edges,
             "backlinks": backlinks, "tasks": tasks, "tags": tags,
             "stats": {"notes": len(scanned), "words": sum(m["words"] for m, _ in scanned),
@@ -1012,25 +1034,24 @@ def build_index(root: Path) -> dict:
 
 
 def is_fresh(root: Path, cached: dict) -> bool:
+    """lib.rs is_fresh: the same paths with the same mtime and size, none stamped at
+    or after the scan start. A rename that keeps the mtime changes the path set."""
     if cached["root"] != str(root):
         return False
-    count = 0
-    for path in collect_md_files(root):
-        count += 1
-        # Same rule as lib.rs: stamped at or after the scan start means stale.
-        if mtime_ms(path) >= cached["_scan_started_ms"]:
-            return False
-    return count == len(cached["files"])
+    now = stamp_files(collect_md_files(root))
+    return now == cached["_snapshot"] and all(m < cached["_scan_started_ms"] for _, m, _ in now)
 
 
 def index_for(root: Path, force: bool) -> dict:
     with lock:
+        generation = state["changes"]
         cached = state["index"]
-        if not force and not state["dirty"] and cached and is_fresh(root, cached):
+        if not force and cached and cached["generation"] == generation and is_fresh(root, cached):
             return cached
-        index = build_index(root)
-        state["index"] = index
-        state["dirty"] = False
+        index = build_index(root, generation)
+        held = state["index"]
+        if not (held and held["root"] == index["root"] and held["generation"] > index["generation"]):
+            state["index"] = index
         return index
 
 
@@ -1110,9 +1131,11 @@ def metadata_for(root: Path, force: bool) -> dict:
     index = index_for(root, force)
     hit = state["meta"]
     if not force and hit and hit["root"] == index["root"] \
-            and hit["_scan_started_ms"] == index["_scan_started_ms"]:
+            and hit["_scan_started_ms"] == index["_scan_started_ms"] \
+            and hit["generation"] == index["generation"]:
         return hit
     cache = {"root": index["root"], "_scan_started_ms": index["_scan_started_ms"],
+             "generation": index["generation"],
              "rows": build_metadata(root, index)}
     state["meta"] = cache
     return cache
@@ -1127,7 +1150,7 @@ def cmd_get_folder_metadata(args):
     rows = cache["rows"]
     if want:
         rows = [r for r in rows if r["folder"] == want or r["folder"].startswith(f"{want}/")]
-    return {"root": cache["root"], "rows": rows}
+    return {"root": cache["root"], "generation": cache["generation"], "rows": rows}
 
 
 def cmd_close_window(args):
@@ -1162,7 +1185,10 @@ def cmd_harness_delay(args):
     state["slow_ms"] = int(args.get("ms") or 0)
     commands = args.get("commands")
     state["slow_commands"] = list(commands) if commands else ["read_file", "read_canvas", "file_state"]
-    return {"ms": state["slow_ms"], "commands": state["slow_commands"]}
+    # Optional: only calls about these vault roots are slowed, so a test can make
+    # the old vault's answer arrive after the new vault's.
+    state["slow_roots"] = list(args.get("roots") or [])
+    return {"ms": state["slow_ms"], "commands": state["slow_commands"], "roots": state["slow_roots"]}
 
 
 def cmd_harness_fail(args):
@@ -1229,7 +1255,7 @@ def cmd_delete_file(args):
         raise ValueError(f"There is no file at {path}")
     with write_gate:
         trash = move_to_trash(path)
-    state["dirty"] = True
+    mark_changed()
     return str(trash)
 
 
@@ -1350,7 +1376,7 @@ def cmd_rename_note(args):
         if target.exists() and not old.samefile(target):
             raise ValueError(f"A file named {name} already exists — nothing was renamed")
         old.rename(target)
-        state["dirty"] = True
+        mark_changed()
     return str(target)
 
 
@@ -1787,6 +1813,8 @@ class Handler(BaseHTTPRequestHandler):
             # block every other command. Browser tests use it to watch what happens
             # while a read is still loading or a save is still in flight.
             delay = state["slow_ms"] if cmd in state["slow_commands"] else 0
+            if delay and state.get("slow_roots") and args.get("root") not in state["slow_roots"]:
+                delay = 0
             if delay:
                 time.sleep(delay / 1000.0)
             if state["fail_times"].get(cmd, 0) > 0:

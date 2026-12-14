@@ -42,15 +42,16 @@ class BrowserHarness(unittest.TestCase):
     """A throwaway vault, an ephemeral port, a fresh Chromium session. Never the
     example vault: anything that touches the editor writes."""
 
-    def run_page(self, files, body, watch=("write_file", "save_canvas")):
+    def run_page(self, files, body, watch=("write_file", "save_canvas"), before=None):
         pw = playwright_module()
         server = load_harness()
+        self.server = server          # a test body may point the harness elsewhere
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             server.VAULT = root
             # The harness caches one index for one vault; this test owns a new one.
             server.state["index"] = None
-            server.state["dirty"] = True
+            server.state["changes"] += 1
             for name, data in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(data)
@@ -69,6 +70,8 @@ class BrowserHarness(unittest.TestCase):
                                     requests.append((cmd, req.post_data_json or {}))
 
                         page.on("request", record)
+                        if before:
+                            before(page)
                         page.goto(f"http://127.0.0.1:{http.server_port}/")
                         page.click("#open-folder")
                         body(page, root, pw.expect)

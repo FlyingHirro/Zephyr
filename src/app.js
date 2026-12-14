@@ -470,16 +470,53 @@
         await restoreSession();
     }
 
-    async function refresh(force) {
-        if (!state.root) return;
+    // One refresh at a time. A request that arrives while one is running is not
+    // dropped and not run in parallel: it marks one more pass, which starts when the
+    // current one ends, so a change that landed mid-scan is always picked up and
+    // a burst of watcher events costs two scans, not twenty.
+    let refreshing = null, refreshAgain = false, refreshForce = false;
+    function refresh(force) {
+        refreshForce = refreshForce || !!force;
+        if (refreshing) { refreshAgain = true; return refreshing; }
+        refreshing = (async () => {
+            try {
+                do {
+                    refreshAgain = false;
+                    const forced = refreshForce;
+                    refreshForce = false;
+                    await refreshOnce(forced);
+                } while (refreshAgain && state.root);
+            } finally {
+                refreshing = null;
+            }
+        })();
+        return refreshing;
+    }
+
+    async function refreshOnce(force) {
+        const root = state.root;
+        if (!root) return;
+        let index, canvases;
         try {
-            state.index = await invoke('vault_index', { root: state.root, force: !!force });
+            index = await invoke('vault_index', { root, force: !!force });
             // Canvas files sit beside the notes but are not part of the .md index.
-            state.canvases = await invoke('list_canvas', { root: state.root }).catch(() => []);
-            // The Rust watcher starts here and is idempotent per vault, so a
-            // re-open costs nothing. It is what makes vault-changed real.
-            invoke('watch_vault', { root: state.root }).catch(() => {});
-        } catch (e) { fail(e); return; }
+            canvases = await invoke('list_canvas', { root }).catch(() => []);
+        } catch (e) {
+            if (state.root === root) fail(e);
+            return;
+        }
+        // A reply for a vault that is no longer open must not populate this one.
+        if (state.root !== root) return;
+        // A new index means the table rows and the board are out of date too, even
+        // with no note open: they are views over the index, not over the editor.
+        const rebuilt = !state.index || state.index.generation !== index.generation
+            || state.index.generated_ms !== index.generated_ms;
+        state.index = index;
+        state.canvases = canvases;
+        if (rebuilt) state.meta = null;
+        // The Rust watcher starts here and is idempotent per vault, so a
+        // re-open costs nothing. It is what makes vault-changed real.
+        invoke('watch_vault', { root }).catch(() => {});
         renderStats();
         renderTree();
         renderLinks();
@@ -488,7 +525,7 @@
         renderGraph();
         updateEditorStats();
         assetUrls.clear();          // a note's images may have changed on disk
-        if (state.view === 'table') { await loadMeta(false); renderTable(); }
+        if (state.view === 'table' && !state.meta) { await loadMeta(false); if (state.root === root) renderTable(); }
         if (state.view === 'board') renderBoard();
     }
 
@@ -2683,14 +2720,21 @@
 
     async function loadMeta(force) {
         if (!state.root) { state.meta = null; return []; }
+        const root = state.root, folder = state.metaFolder;
         try {
             const cache = await invoke('get_folder_metadata', {
-                root: state.root,
-                folder: state.metaFolder || null,
+                root,
+                folder: folder || null,
                 force: !!force
             });
+            // Rows for another vault or another folder belong to a request nobody
+            // is waiting for any more.
+            if (state.root !== root || state.metaFolder !== folder) return state.meta;
             state.meta = cache.rows || [];
-        } catch (e) { fail(e); state.meta = null; }
+        } catch (e) {
+            if (state.root !== root) return state.meta;
+            fail(e); state.meta = null;
+        }
         return state.meta;
     }
 
@@ -3674,18 +3718,28 @@
             requestClose();
         }).catch(() => {});
     }
+    // Watcher events and the fallback poll both ask for the same thing: look at the
+    // disk again. A request made while a dialog is open is kept, not dropped, and
+    // runs once the dialog closes.
+    let syncPending = false;
+    function requestSync() {
+        syncPending = true;
+        runPendingSync();
+    }
+    function runPendingSync() {
+        if (!syncPending || !state.root || !quiet()) return;
+        syncPending = false;
+        refresh(false).catch(() => {});
+        checkDisk().catch(() => {});
+    }
     if (TAURI && TAURI.event && TAURI.event.listen) {
         TAURI.event.listen('vault-changed', () => {
             clearTimeout(metaTimer);
-            metaTimer = setTimeout(() => {
-                if (!quiet()) return;
-                refresh(false).catch(() => {});
-                checkDisk().catch(() => {});
-            }, 140);
+            metaTimer = setTimeout(requestSync, 140);
         }).catch(() => {});
     }
-    setInterval(() => {
-        if (!quiet()) return;
-        checkDisk().catch(() => {});
-    }, 15000);
+    setInterval(runPendingSync, 500);
+    // The fallback for a missed event (or a window without the event API): the
+    // backend's freshness probe is stat-only, so asking costs no file reads.
+    setInterval(requestSync, 15000);
 })();

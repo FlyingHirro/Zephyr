@@ -94,5 +94,78 @@ class RenameTest(BrowserHarness):
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
 
+class ExternalChangeTest(BrowserHarness):
+    """P1.2: outside renames, swaps and late answers converge on the real file set
+    without a restart. The harness has no watcher, so this is the fallback poll
+    finding them; Rust's watcher only makes it sooner."""
+
+    def tree(self, page):
+        return sorted(t.strip() for t in page.locator(".tree-name").all_inner_texts())
+
+    def test_a_rename_that_keeps_the_mtime_reaches_the_tree(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            (root / "Alpha.md").rename(root / "Renamed.md")     # same mtime, same count
+            page.clock.run_for(16000)
+            expect(page.locator(".tree-name", has_text="Renamed")).to_have_count(1)
+            self.assertEqual(self.tree(page), ["Beta", "Renamed"])
+
+        self.run_page({"Alpha.md": b"a\n", "Beta.md": b"b\n"}, body,
+                      before=lambda page: page.clock.install())
+
+    def test_a_delete_plus_a_create_reaches_the_tree(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            (root / "Alpha.md").unlink()
+            (root / "Gamma.md").write_bytes(b"g\n")
+            page.clock.run_for(16000)
+            expect(page.locator(".tree-name", has_text="Gamma")).to_have_count(1)
+            self.assertEqual(self.tree(page), ["Beta", "Gamma"])
+
+        self.run_page({"Alpha.md": b"a\n", "Beta.md": b"b\n"}, body,
+                      before=lambda page: page.clock.install())
+
+    def test_a_change_seen_while_a_dialog_is_open_lands_when_it_closes(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            page.click("#new-note")                       # a dialog is open
+            expect(page.locator("#modal")).to_be_visible()
+            (root / "Alpha.md").rename(root / "Renamed.md")
+            page.clock.run_for(16000)                     # the poll fires under the dialog
+            self.assertEqual(self.tree(page), ["Alpha"], "the tree changed under an open dialog")
+            page.click("#modal-cancel")
+            page.clock.run_for(1000)
+            expect(page.locator(".tree-name", has_text="Renamed")).to_have_count(1)
+
+        self.run_page({"Alpha.md": b"a\n"}, body, before=lambda page: page.clock.install())
+
+    def test_a_late_answer_from_the_old_vault_never_fills_the_new_one(self):
+        import tempfile
+
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_have_count(1)
+            other = Path(tempfile.mkdtemp(prefix="zephyr-b-")).resolve()
+            (other / "OnlyInB.md").write_bytes(b"b\n")
+            # Vault A's next index answer is slow. A save asks for it (the index is
+            # refreshed after every save), then the user switches to vault B before
+            # it arrives.
+            self.jump(page, "Alpha")
+            expect(self.editor(page)).to_have_value("a\n")
+            page.evaluate("(a) => window.__TAURI__.core.invoke('harness_delay', a)",
+                          {"ms": 1500, "commands": ["vault_index", "list_canvas"], "roots": [str(root)]})
+            page.fill("#editor", "a, edited\n")
+            page.clock.run_for(1000)             # the autosave lands
+            expect(self.badge(page)).to_contain_text("Saved")
+            page.clock.run_for(1000)             # the index refresh for vault A is asked for
+            self.server.VAULT = other
+            page.click("#open-folder")
+            expect(page.locator(".tree-name", has_text="OnlyInB")).to_have_count(1)
+            page.wait_for_timeout(2500)          # A's late answer has arrived by now
+            self.assertEqual(self.tree(page), ["OnlyInB"])
+            expect(page.locator("#modal")).to_be_hidden()
+
+        self.run_page({"Alpha.md": b"a\n"}, body, before=lambda page: page.clock.install())
+
+
 if __name__ == "__main__":
     unittest.main()
