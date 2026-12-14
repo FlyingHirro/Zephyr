@@ -1524,6 +1524,25 @@ fn graph_stop(generation: Option<u64>, state: tauri::State<'_, AppState>) -> Res
     slot_stop(&state.graph, generation.unwrap_or(0))
 }
 
+/// Whether a watcher event can mean the vault changed. notify also reports reads
+/// (it watches opens on Linux), and Zephyr reads the whole vault to index it:
+/// counting those made every index scan announce the next one, so the page
+/// refreshed about twice a second forever and the graph never stopped moving.
+/// Closing a file that was open for writing still counts.
+fn counts_as_change(res: &notify::Result<notify::Event>) -> bool {
+    use notify::event::{AccessKind, AccessMode, EventKind};
+    match res {
+        // An error is a change we could not see: invalidate rather than trust the
+        // cache (a dropped event queue reports here).
+        Err(_) => true,
+        Ok(event) => match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
+            EventKind::Access(_) => false,
+            _ => true,
+        },
+    }
+}
+
 /// Watch the vault in the background and emit `vault-changed` when something
 /// moved. Replaces any watcher from a previous vault; the old debounce thread
 /// notices `alive` and exits.
@@ -1545,9 +1564,9 @@ fn watch_vault(
     let changes = state.store.changes.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        // An error is a change we could not see: invalidate rather than trust the
-        // cache (a dropped event queue reports here).
-        let _ = res;
+        if !counts_as_change(&res) {
+            return;
+        }
         mark_changed(&changes);
         debounce_flag.store(true, Ordering::Relaxed);
     })
@@ -1644,7 +1663,60 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
     use std::time::Instant;
+
+    /// The watcher, on a real folder: reading the vault the way the app does
+    /// (index scan, freshness probe, canvas list, opening a note, its disk state)
+    /// is not a change, and every kind of write is. notify reports opens on Linux;
+    /// counting them made every index scan announce the next one, forever, and
+    /// the graph never stopped moving.
+    #[test]
+    fn the_watcher_counts_writes_and_not_reads() {
+        let root = temp_vault("watch-reads").canonicalize().unwrap();
+        for i in 0..5 {
+            write(&root.join(format!("N{i}.md")), &format!("# N{i}\n[[N0]]\n"));
+        }
+        write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
+        let counted = Arc::new(AtomicU64::new(0));
+        let tally = counted.clone();
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if counts_as_change(&res) {
+                tally.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        watcher.watch(&root, RecursiveMode::Recursive).unwrap();
+        let settle = || thread::sleep(Duration::from_millis(400));
+        let take = || { settle(); counted.swap(0, Ordering::SeqCst) };
+        settle();
+        counted.store(0, Ordering::SeqCst);
+
+        let index = build_index(&root);
+        assert!(is_fresh(&root, &index));
+        list_canvas_in(&root).unwrap();
+        read_content_at(&root.join("N1.md")).unwrap();
+        disk_state_at(&root.join("N1.md"));
+        read_canvas_at(root.join("Board.canvas").to_string_lossy().to_string()).unwrap();
+        assert_eq!(take(), 0, "reading the vault counted as a change");
+
+        let store = Store::default();
+        *store.vault.lock().unwrap() = Some(root.clone());
+        let rev = revision_of(&fs::read(root.join("N1.md")).unwrap());
+        save_at(&store, &root.join("N1.md"), "# N1\nedited\n", Some(&rev)).unwrap();
+        assert!(take() > 0, "a save was not seen");
+        fs::write(root.join("Outside.md"), "made elsewhere\n").unwrap();
+        assert!(take() > 0, "an outside create was not seen");
+        fs::OpenOptions::new().append(true).open(root.join("N2.md")).unwrap().write_all(b"more\n").unwrap();
+        assert!(take() > 0, "an outside append was not seen");
+        fs::rename(root.join("N3.md"), root.join("N3b.md")).unwrap();
+        assert!(take() > 0, "a rename was not seen");
+        fs::remove_file(root.join("N4.md")).unwrap();
+        assert!(take() > 0, "a delete was not seen");
+        assert!(counts_as_change(&Err(notify::Error::generic("queue overflow"))), "an error is a change we could not see");
+        drop(watcher);
+        fs::remove_dir_all(&root).ok();
+    }
 
     fn temp_vault(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zephyr-test-{tag}-{}-{}", now_ms(), std::process::id()));
