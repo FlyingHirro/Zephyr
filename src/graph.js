@@ -81,14 +81,16 @@
         function setData(rawNodes, rawEdges, activePath) {
             active = activePath || null;
             raw = { nodes: rawNodes, edges: rawEdges };
-            build(sim && backendLive);
+            build(sim && backendLive, true);
         }
+
+        const sameList = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 
         // The best-connected notes, and the edges between them, up to the ceilings
         // of whichever layout is running. A backend that fails mid-way hands a big
         // graph to step(), which is quadratic: it is cut down to the local ceilings
         // first instead of freezing the window.
-        function build(onBackend) {
+        function build(onBackend, refresh) {
             const maxNodes = onBackend ? SIM_MAX_NODES : LOCAL_MAX_NODES;
             const maxEdges = onBackend ? SIM_MAX_EDGES : LOCAL_MAX_EDGES;
             const rawNodes = raw.nodes, rawEdges = raw.edges;
@@ -100,6 +102,7 @@
             }
             const ids = new Set(list.map(n => n.id));
             const prev = new Map(nodes.map(n => [n.id, n]));
+            const prevOrder = order, prevEdges = simEdges;
             nodes = list.map((n, i) => ({
                 ...n,
                 // Keep existing positions so an auto-save refresh doesn't scatter the layout.
@@ -119,6 +122,13 @@
             order = nodes.map(n => n.id);
             indexById = new Map(order.map((id, i) => [id, i]));
             simEdges = edges.flatMap(e => [indexById.get(e.from), indexById.get(e.to)]);
+            // A refresh with the same notes and the same links leaves the layout as
+            // it is: only names, colours and the highlight can differ, so it is a
+            // redraw. Re-seeding here shook a settled graph on every index refresh.
+            if (refresh && sameList(prevOrder, order) && sameList(prevEdges, simEdges)) {
+                draw();
+                return;
+            }
             needsSeed = true;
             ticket++;                   // an answer about the previous data is stale
             inflight = 0;

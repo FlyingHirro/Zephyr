@@ -155,6 +155,57 @@ def png(width, height):
     return make_vault.png(width, height, width * 1000 + height)
 
 
+class GraphStillTest(GraphCalls, BrowserHarness):
+    """A settled graph stays still when the index is refreshed but its notes and
+    links are the same: a refresh is not a reason to move. (The fallback poll
+    refreshes every 15 seconds, and the native watcher reports every change; each
+    one used to re-seed the layout and shake the nodes.) A real new link still
+    moves it."""
+
+    G = "document.getElementById('graph-canvas').graph"
+
+    def open_settled(self, page, expect):
+        expect(page.locator(".tree-name", has_text="Hub")).to_have_count(1)
+        self.jump(page, "Hub")
+        page.keyboard.press("Control+g")
+        expect(page.locator("#graph-canvas")).to_be_visible()
+        self.ticks_settle(page)
+        return page.evaluate(f"{self.G}.positions()")
+
+    def drift(self, a, b):
+        return max(abs(p["x"] - q["x"]) + abs(p["y"] - q["y"]) for p, q in zip(a, b))
+
+    def changed(self, page):
+        """What the native watcher does: tell the page the vault changed."""
+        page.evaluate("window.__TAURI__.event.emit('vault-changed')")
+
+    def test_a_refresh_with_the_same_notes_and_links_moves_nothing(self):
+        def body(page, root, expect):
+            settled = self.open_settled(page, expect)
+            self.calls(page, reset=True)
+            for _ in range(3):
+                self.changed(page)
+                page.wait_for_timeout(700)
+            self.ticks_settle(page)
+            self.assertGreaterEqual(self.calls(page).get("vault_index", 0), 3, "the refreshes happened")
+            self.assertEqual(self.graph_calls(page), {"graph_seed": 0, "graph_tick": 0, "graph_stop": 0})
+            self.assertEqual(self.drift(settled, page.evaluate(f"{self.G}.positions()")), 0)
+
+        self.run_page(LINKED, body)
+
+    def test_a_new_link_still_moves_it(self):
+        def body(page, root, expect):
+            settled = self.open_settled(page, expect)
+            self.calls(page, reset=True)
+            (root / "Beta.md").write_bytes(b"# Beta\n\n[[Gamma]] [[Hub]]\n")
+            self.changed(page)
+            self.ticks_settle(page)
+            self.assertEqual(self.graph_calls(page)["graph_seed"], 1)
+            self.assertGreater(self.drift(settled, page.evaluate(f"{self.G}.positions()")), 1)
+
+        self.run_page(LINKED, body)
+
+
 class GraphGenerationTest(GraphCalls, BrowserHarness):
     def test_closing_the_graph_while_its_seed_is_on_its_way_leaves_no_layout_behind(self):
         def body(page, root, expect):
