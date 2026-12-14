@@ -41,6 +41,8 @@
         canvas: null,      // CanvasDoc while a .canvas file is open, else null
         canvases: [],      // canvas files in the vault, from list_canvas
         tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
+        tasksShown: 300,   // rows the Tasks panel draws before "Show more"
+        boardShown: {},    // cards drawn per board column, past the first page
         panelPeek: false,  // right panel shown in full preview after a #tag click
         meta: null,        // database rows from get_folder_metadata
         metaFolder: '',    // folder the database view is narrowed to ('' = whole vault)
@@ -121,6 +123,8 @@
     // ---------- QoL: prefs, themes, recents, session ----------
 
     const Q = window.ZephyrQol;
+    // Long lists (tasks, board columns) draw this many rows, then offer more.
+    const LIST_PAGE = 300;
     const store = Q.createStore(window.localStorage);
     const DEFAULT_PREFS = {
         theme: 'dark', zen: false, wideViews: false, editorSize: 13.5, autosaveMs: 700,
@@ -154,17 +158,20 @@
         (state.index && state.index.files.find(f => f.path === path)) ||
         state.canvases.find(c => c.path === path) || {};
 
-    const recentRank = (path) => {
-        if (Q.pins(store, state.root).has(path)) return -1;
-        const i = Q.recentPaths(store, state.root).indexOf(path);
-        return i < 0 ? 1000 : i;
-    };
-    const TREE_SORTS = {
-        name: (a, b) => a.name.localeCompare(b.name),
-        mtime: (a, b) => (b.mtime_ms || 0) - (a.mtime_ms || 0) || a.name.localeCompare(b.name),
-        words: (a, b) => (b.words || 0) - (a.words || 0) || a.name.localeCompare(b.name),
-        recent: (a, b) => recentRank(a.path) - recentRank(b.path) || a.name.localeCompare(b.name)
-    };
+    // A comparator per sort mode. "recent" ranks every path once, up front: the
+    // comparator used to read pins and recents out of localStorage on every
+    // comparison, some 130,000 JSON parses to sort a 10,000-note tree.
+    function treeSorter(mode, pinned) {
+        const byName = (a, b) => a.name.localeCompare(b.name);
+        if (mode === 'mtime') return (a, b) => (b.mtime_ms || 0) - (a.mtime_ms || 0) || byName(a, b);
+        if (mode === 'words') return (a, b) => (b.words || 0) - (a.words || 0) || byName(a, b);
+        if (mode === 'recent') {
+            const order = new Map(Q.recentPaths(store, state.root).map((p, i) => [p, i]));
+            const rank = (path) => (pinned.has(path) ? -1 : order.has(path) ? order.get(path) : 1000);
+            return (a, b) => rank(a.path) - rank(b.path) || byName(a, b);
+        }
+        return byName;
+    }
 
     function applyChrome() {
         document.documentElement.classList.toggle('light', prefs.theme === 'light');
@@ -469,6 +476,8 @@
         state.metaFolder = '';
         state.metaFilter = '';
         state.tagFilter = null;
+        state.tasksShown = LIST_PAGE;
+        state.boardShown = {};
         graphTag = null;
         keptDrafts = [];
         assetUrls.clear();
@@ -550,12 +559,15 @@
 
     // One row factory for notes and canvases, so the sort, the pin dot and the
     // word count stay identical in both halves of the tree.
-    function treeRow(f, canvas) {
+    // path → its row in the tree, so moving the highlight does not redraw the tree.
+    let treeRows = new Map();
+    function treeRow(f, canvas, pinned) {
         const row = el('div', 'tree-item' + (canvas ? ' canvas' : '') + (f.path === state.file ? ' active' : ''));
+        treeRows.set(f.path, row);
         row.appendChild(icon(canvas ? 'i-canvas' : 'i-pencil'));
         row.appendChild(el('span', 'tree-name', baseName(f.name)));
         if (!canvas) row.appendChild(el('span', 'tree-count', `${f.words}w`));
-        if (Q.pins(store, state.root).has(f.path)) row.appendChild(el('span', 'tree-count pin', '●'));
+        if (pinned.has(f.path)) row.appendChild(el('span', 'tree-count pin', '●'));
         row.title = canvas
             ? f.path
             : `${f.path}\n${f.words} words · ${f.tags.length ? f.tags.join(' ') : 'no tags'}`;
@@ -571,8 +583,10 @@
 
     function renderTree() {
         tree.textContent = '';
+        treeRows = new Map();
         if (!state.index) return;
-        const sort = TREE_SORTS[prefs.treeSort] || TREE_SORTS.name;
+        const pinned = Q.pins(store, state.root);
+        const sort = treeSorter(prefs.treeSort, pinned);
         const collapsed = new Set(prefs.collapsed);
         // The same colour the graph will use, so a folder is recognisable in both places.
         const chosen = Q.folderColors(store, state.root);
@@ -605,14 +619,23 @@
                 tree.appendChild(head);
             }
             if (collapsed.has(dir)) continue;
-            for (const f of items) tree.appendChild(treeRow(f, false));
+            for (const f of items) tree.appendChild(treeRow(f, false, pinned));
         }
         if (state.canvases.length) {
             tree.appendChild(el('div', 'tree-dir', 'Canvas'));
-            for (const c of [...state.canvases].sort(sort)) tree.appendChild(treeRow(c, true));
+            for (const c of [...state.canvases].sort(sort)) tree.appendChild(treeRow(c, true, pinned));
         }
         const anyCollapsed = [...folders.keys()].some(d => d && collapsed.has(d));
         $('tree-collapse').classList.toggle('active', anyCollapsed);
+    }
+
+    // Opening a note only moves the highlight, unless the tree is ordered by what
+    // was opened last: then the order itself changed.
+    function markTreeActive() {
+        if (prefs.treeSort === 'recent') { renderTree(); return; }
+        for (const row of tree.querySelectorAll('.tree-item.active')) row.classList.remove('active');
+        const row = treeRows.get(state.file);
+        if (row) row.classList.add('active');
     }
 
     // ---------- navigation ----------
@@ -686,7 +709,7 @@
         refreshSaveBadge();
         Q.pushRecent(store, state.root, path);
         applyView();
-        renderTree();
+        markTreeActive();
         renderLinks();
         renderTasks();
         renderTags();
@@ -2427,6 +2450,7 @@
     }
 
     function renderTags() {
+        if (state.tab !== 'tags') return;
         const panel = $('panel-tags');
         panel.textContent = '';
         if (!state.index) { panel.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
@@ -2687,7 +2711,12 @@
         return false;
     }
 
+    // The Tasks and Tags panels are drawn only while their tab is showing:
+    // switchTab draws them on the way in, so a hidden one is never out of date
+    // when it is seen. A vault refresh used to rebuild every task row on every
+    // autosave, behind the Links tab.
     function renderTasks() {
+        if (state.tab !== 'tasks') return;
         const panel = $('panel-tasks');
         panel.textContent = '';
         if (!state.index) { panel.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
@@ -2717,10 +2746,14 @@
         // Grouped by file, and the note you are reading leads the list.
         const groups = Q.groupTasks(tasks).sort((a, b) =>
             (a[0] === state.file ? -1 : 0) - (b[0] === state.file ? -1 : 0) || a[0].localeCompare(b[0]));
+        // A long list is drawn a page at a time; the rest is one click away.
+        let budget = state.tasksShown;
         for (const [path, list] of groups) {
+            if (budget <= 0) break;
             const group = el('div', 'task-group');
             group.appendChild(el('div', 'section-label', baseName(path)));
             for (const t of list) {
+                if (budget-- <= 0) break;
                 const row = el('div', 'task-row' + (t.done ? ' done' : ''));
                 const box = el('span', 'task-box' + (t.done ? ' done' : ''));
                 box.textContent = t.done ? '✓' : '';
@@ -2741,13 +2774,26 @@
             }
             panel.appendChild(group);
         }
+        if (tasks.length > state.tasksShown) {
+            const more = chipButton(`Show ${Math.min(LIST_PAGE, tasks.length - state.tasksShown)} more`
+                + ` (${tasks.length - state.tasksShown} not shown)`, false, () => {
+                state.tasksShown += LIST_PAGE;
+                renderTasks();
+            }, 'Draw the next page of tasks');
+            more.classList.add('list-more');
+            panel.appendChild(more);
+        }
     }
 
     // ---------- database view ----------
     // Frontmatter keys become columns. The rows come from Rust (get_folder_metadata),
     // cached against the index scan, so this is a view over data, not a second parser.
 
-    const assetUrls = new Map();
+    // Images read for the preview, as data URLs, keyed by the file they came from.
+    // Bounded: once the cached text passes ASSET_CACHE_CHARS the least recently
+    // used images are dropped (and read again if they are shown again).
+    const ASSET_CACHE_CHARS = 32 * 1024 * 1024;
+    const assetUrls = Q.sizedCache(ASSET_CACHE_CHARS);
 
     // The table's rows go through four states: idle (nothing asked yet), loading,
     // ready and failed. A failure stays a failure until the user retries, chooses
@@ -3011,6 +3057,7 @@
     const todayIso = () => Q.localDate();
 
     function renderBoard() {
+        const scroll = boardView.scrollLeft;
         boardView.textContent = '';
         if (!state.index) { boardView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
         const tasks = state.index.tasks || [];
@@ -3035,8 +3082,20 @@
             head.appendChild(el('span', 'board-count', String(cols[col.id].length)));
             cellEl.appendChild(head);
             const body = el('div', 'board-body');
-            if (!cols[col.id].length) body.appendChild(el('div', 'empty-note', 'Nothing here'));
-            for (const t of cols[col.id]) body.appendChild(boardCard(t));
+            const list = cols[col.id];
+            if (!list.length) body.appendChild(el('div', 'empty-note', 'Nothing here'));
+            // A column of thousands is drawn a page at a time; the count above is
+            // the real one.
+            const shown = state.boardShown[col.id] || LIST_PAGE;
+            for (const t of list.slice(0, shown)) body.appendChild(boardCard(t));
+            if (list.length > shown) {
+                const more = chipButton(`Show ${Math.min(LIST_PAGE, list.length - shown)} more`, false, () => {
+                    state.boardShown[col.id] = shown + LIST_PAGE;
+                    renderBoard();
+                }, `${list.length - shown} more cards in this column`);
+                more.classList.add('list-more');
+                body.appendChild(more);
+            }
             cellEl.appendChild(body);
             cellEl.addEventListener('dragover', (ev) => { ev.preventDefault(); cellEl.classList.add('drop-on'); });
             cellEl.addEventListener('dragleave', () => cellEl.classList.remove('drop-on'));
@@ -3051,6 +3110,7 @@
             grid.appendChild(cellEl);
         }
         boardView.appendChild(grid);
+        boardView.scrollLeft = scroll;
         // Columns that do not fit are said to exist, not silently cut off.
         requestAnimationFrame(() => hint.classList.toggle('hidden', grid.scrollWidth <= boardView.clientWidth + 1));
     }
@@ -3224,10 +3284,15 @@
     // A Markdown image path is relative to the note that holds it, and lib.rs only
     // takes absolute vault paths, so the two are joined here. Anything climbing out
     // of the vault returns null and is reported as unreadable instead of tried.
-    function assetPath(src) {
-        const base = String(state.file).split(/[ /\\]/).filter(Boolean);
+    // An image's path, resolved against the note that embeds it. Splits on path
+    // separators only (a folder may have a space in its name) and keeps the root:
+    // "/home/me/vault/a.md" stays absolute, "C:\\vault\\a.md" keeps its drive.
+    function assetPath(src, notePath) {
+        const file = String(notePath);
+        const lead = /^[\\/]/.test(file) ? '/' : '';
+        const base = file.split(/[/\\]/).filter(Boolean);
         base.pop();
-        for (const part of String(src).split('/')) {
+        for (const part of String(src).split(/[/\\]/)) {
             if (!part || part === '.') continue;
             if (part === '..') {
                 if (!base.length) return null;
@@ -3236,29 +3301,40 @@
             }
             base.push(part);
         }
-        return base.length ? base.join('/') : null;
+        return base.length ? lead + base.join('/') : null;
     }
 
+    // Images are read a few at a time rather than one after another, cached by
+    // the file they resolve to (two notes can both say "pic.png" and mean
+    // different files), and resolved against the note that rendered them even if
+    // the user has moved on by the time a read comes back.
+    const ASSET_READS = 6;
     async function loadAssets(root) {
         if (!TAURI || !state.file) return;
+        const note = state.file;
         const imgs = [...root.querySelectorAll('img')].filter((i) => {
             const src = i.getAttribute('src') || '';
-            return src && !/^(https?:|data:)/i.test(src);
+            return src && !/^(https?:|data:|blob:)/i.test(src);
         });
-        for (const img of imgs) {
+        const load = async (img) => {
             const src = img.getAttribute('src');
-            const cached = assetUrls.get(src);
-            if (cached) { img.src = cached; continue; }
+            const path = assetPath(src, note);
+            const cached = path && assetUrls.get(path);
+            if (cached) { img.src = cached; return; }
             try {
-                const asset = await invoke('read_asset', { path: assetPath(src) });
+                if (!path) throw new Error('the path leaves the vault');
+                const asset = await invoke('read_asset', { path });
                 const url = `data:${asset.mime};base64,${asset.data}`;
-                assetUrls.set(src, url);
+                assetUrls.set(path, url);
                 img.src = url;
             } catch (e) {
                 img.classList.add('missing');
                 img.title = `Cannot read ${src}: ${e}`;
             }
-        }
+        };
+        let next = 0;
+        const worker = async () => { while (next < imgs.length) await load(imgs[next++]); };
+        await Promise.all(Array.from({ length: Math.min(ASSET_READS, imgs.length) }, worker));
     }
 
     // ---------- create / rename / delete ----------
@@ -3427,14 +3503,22 @@
 
     // ---------- search ----------
 
+    // Searches overlap when the typing pauses past the debounce: each reply is
+    // drawn only if it is for the latest search, in the vault still open, and the
+    // box still says what it was asked for. A slow "zep" arriving after a fast
+    // "zephyr" used to replace the newer results.
+    let searchSeq = 0;
     async function runSearch(term) {
+        const seq = ++searchSeq;
         if (!state.root || !term.trim()) {
             results.classList.add('hidden');
             tree.classList.remove('hidden');
             return;
         }
+        const root = state.root;
         try {
-            const hits = await invoke('search_files', { root: state.root, query: term });
+            const hits = await invoke('search_files', { root, query: term });
+            if (seq !== searchSeq || root !== state.root || searchInput.value !== term) return;
             results.textContent = '';
             tree.classList.add('hidden');
             results.classList.remove('hidden');
@@ -3472,7 +3556,7 @@
                 item.onclick = () => navigate(hit.file);
                 results.appendChild(item);
             }
-        } catch (e) { fail(e); }
+        } catch (e) { if (seq === searchSeq) fail(e); }
     }
 
     // ---------- quick switcher ----------

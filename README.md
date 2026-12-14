@@ -210,6 +210,19 @@ Measured on one dev box (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.5
 - **Startup**: about **0.37 s** from launch until the window has loaded its UI (median of 5, no vault open). `dev/measure-startup.sh` repeats the measurement.
 - **Memory** with no vault open: about **223 MB PSS** (440 MB RSS) across the three processes: the app, WebKit's page process and WebKit's network process. Most of it is WebKitGTK itself and the shared GTK libraries; PSS splits shared libraries fairly between processes, while RSS counts them in full for each one (it's the number `top` shows). On Linux, `WEBKIT_DISABLE_DMABUF_RENDERER=1` saved about 40 MB PSS (90 MB RSS) here, at the cost of more CPU spent drawing. It isn't the default.
 - **Vault index and search**: on a synthetic 1,200-note vault, median of 3 runs: **cold rebuild 5 ms, cached refresh under 1 ms, search 1 ms** on this box (tag parsing included). The earlier Windows dev box measured 31 ms / 10 ms / 17 ms with the same test. Run it with `cargo test --lib --release -- --nocapture` (test `index_and_search_throughput_on_a_large_vault`).
+- **Mixed vaults at scale** (`dev/bench/make_vault.py`: folders, frontmatter, links, tasks, tags, canvases), release build, median of 3, on an AMD Ryzen 7 5700X3D (16 threads):
+
+  | | 1,200 notes | 10,000 notes |
+  |---|---|---|
+  | Index, cold | 13 ms | 118 ms |
+  | Index, after one save | 12 ms | 115 ms |
+  | Index, cached | 1.3 ms | 7.4 ms |
+  | Table metadata | 4 ms | 36 ms |
+  | Search | 2 ms | 18 ms |
+  | Peak memory of the indexing process | 23 MB | 139 MB |
+
+  These run on a worker thread, not the window's. `ZEPHYR_BENCH_VAULT=<vault> cargo test --release --lib -- --ignored --nocapture bench_vault_at_scale` measures a vault of your own making.
+- **Workflows**: `dev/bench/run.py` drives the real frontend in Chromium against the dev IPC harness: opening a vault, a minute of typing, searching while typing, an image-heavy note, an outside edit with the board open, and idling. It records request counts, stale renders, input delay and heap use, with the machine and browser beside the numbers, and `--compare before.json after.json` prints the difference. Its backend is the Python mirror, so its times include Python's; the counts do not depend on it. It is not a packaged build in WebKitGTK or WebView2.
 
 ## Not built yet
 

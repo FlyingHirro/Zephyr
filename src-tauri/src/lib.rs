@@ -1475,7 +1475,7 @@ fn open_external(url: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| format!("Could not open {url}: {e}"))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_dir(dir: String, state: tauri::State<'_, AppState>) -> Result<Vec<FileEntry>, String> {
     let root = vault_path(&state, &dir)?;
     let root = root.as_path();
@@ -1509,7 +1509,7 @@ fn list_dir(dir: String, state: tauri::State<'_, AppState>) -> Result<Vec<FileEn
 }
 
 /// Read a note, plus the version it was read at and the newline shape it uses.
-#[tauri::command]
+#[tauri::command(async)]
 fn read_file(path: String, state: tauri::State<'_, AppState>) -> Result<FileContent, String> {
     let path = vault_path(&state, &path)?;
     read_content_at(&path)
@@ -1665,7 +1665,7 @@ fn close_window(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Res
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn search_files(root: String, query: String, state: tauri::State<'_, AppState>) -> Result<Vec<SearchResult>, String> {
     search_in(&vault_path(&state, &root)?, &query)
 }
@@ -1736,7 +1736,7 @@ fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> {
     Ok(results)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn vault_index(
     root: String,
     force: Option<bool>,
@@ -1750,7 +1750,7 @@ fn vault_index(
     index_for(path, &state, force.unwrap_or(false))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_backlinks(
     root: String,
     filename: String,
@@ -2218,7 +2218,7 @@ fn read_canvas_at(path: String) -> Result<CanvasRead, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_canvas(path: String, state: tauri::State<'_, AppState>) -> Result<CanvasRead, String> {
     vault_path(&state, &path)?;
     read_canvas_at(path)
@@ -2268,7 +2268,7 @@ fn save_canvas(
     save_canvas_doc(&vault, &state, &path, doc, expected_revision.as_deref())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_canvas(root: String, state: tauri::State<'_, AppState>) -> Result<Vec<CanvasEntry>, String> {
     list_canvas_in(&vault_path(&state, &root)?)
 }
@@ -2432,7 +2432,7 @@ fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<MetaCa
     Ok(cache)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_folder_metadata(
     root: String,
     folder: Option<String>,
@@ -2673,7 +2673,7 @@ fn save_attachment(
     save_attachment_at(&note, name.as_deref().unwrap_or("paste"), &bytes)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn read_asset(path: String, state: tauri::State<'_, AppState>) -> Result<Asset, String> {
     let path = vault_path(&state, &path)?;
     read_asset_at(&path)
@@ -2774,7 +2774,7 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
 
 /// Start the layout. `edges` arrive as flat index pairs into `nodes`, in the
 /// same order the frontend renders, so a tick needs no id lookup.
-#[tauri::command]
+#[tauri::command(async)]
 fn graph_seed(
     nodes: Vec<String>,
     edges: Vec<usize>,
@@ -2834,7 +2834,7 @@ fn rows_in_folder(rows: &[MetadataRow], folder: &str) -> Vec<MetadataRow> {
 }
 
 /// Advance one frame. `hold` is `[index, x, y]` for a node being dragged.
-#[tauri::command]
+#[tauri::command(async)]
 fn graph_tick(
     hold: Option<[f64; 3]>,
     state: tauri::State<'_, AppState>,
@@ -3622,6 +3622,114 @@ mod tests {
         assert!(index_ms < 1500, "index took {index_ms}ms");
         assert!(search_ms < 1500, "search took {search_ms}ms");
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// A command without `async` runs on the main thread in Tauri 2 (the macro
+    /// calls it inline from the IPC handler), so while it works the window cannot
+    /// paint or take input. Measured at 10,000 notes: 112 ms for the index rebuild
+    /// every autosave asks for, 30 ms for table metadata, 16 ms per search. These
+    /// read or compute and never write, so they run on the thread pool instead;
+    /// writes and the close handshake stay in order on the main thread.
+    #[test]
+    fn heavy_commands_stay_off_the_main_thread() {
+        let source = include_str!("lib.rs");
+        for name in [
+            "list_dir", "read_file", "search_files", "vault_index", "get_backlinks", "read_canvas",
+            "list_canvas", "get_folder_metadata", "read_asset", "graph_seed", "graph_tick",
+        ] {
+            let wanted = format!("#[tauri::command(async)]\nfn {name}(");
+            assert!(source.contains(&wanted), "{name} must be #[tauri::command(async)]");
+        }
+    }
+
+    /// Native backend numbers for a generated vault (dev/bench/make_vault.py), not
+    /// part of the normal run:
+    ///
+    ///   ZEPHYR_BENCH_VAULT=/path/to/vault cargo test --release --lib -- --ignored --nocapture bench_vault_at_scale
+    ///
+    /// Prints one `zephyr-bench:` JSON line (dev/bench/run.py collects it). It writes
+    /// and then removes one note, `Bench scratch.md`, to time what a save costs.
+    #[test]
+    #[ignore]
+    fn bench_vault_at_scale() {
+        let Ok(dir) = std::env::var("ZEPHYR_BENCH_VAULT") else {
+            println!("set ZEPHYR_BENCH_VAULT to a vault made by dev/bench/make_vault.py");
+            return;
+        };
+        let root = PathBuf::from(dir);
+        let runs: usize = std::env::var("ZEPHYR_BENCH_RUNS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let summary = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            serde_json::json!({ "median": v[v.len() / 2], "min": v[0], "max": v[v.len() - 1], "runs": v.len() })
+        };
+        let state = AppState::default();
+
+        let mut cold = Vec::new();
+        let mut notes = 0;
+        for _ in 0..runs {
+            let t = Instant::now();
+            let index = index_for(&root, &state, true).unwrap();
+            cold.push(ms(t));
+            notes = index.stats.notes;
+        }
+        let mut cached = Vec::new();
+        for _ in 0..runs {
+            let t = Instant::now();
+            index_for(&root, &state, false).unwrap();
+            cached.push(ms(t));
+        }
+        // What one save costs the index: the write marks a change, and the next
+        // request rebuilds.
+        let scratch = root.join("Bench scratch.md");
+        let mut after_save = Vec::new();
+        for k in 0..runs {
+            fs::write(&scratch, format!("# Scratch\n\nedit {k} links [[Note 1]]\n")).unwrap();
+            mark_changed(&state.changes);
+            let t = Instant::now();
+            index_for(&root, &state, false).unwrap();
+            after_save.push(ms(t));
+        }
+        let index = index_for(&root, &state, false).unwrap();
+        let mut metadata = Vec::new();
+        for _ in 0..runs {
+            let t = Instant::now();
+            let rows = build_metadata(&root, &index);
+            metadata.push(ms(t));
+            assert!(!rows.is_empty() || notes == 0);
+        }
+        let mut search_common = Vec::new();
+        let mut search_rare = Vec::new();
+        for _ in 0..runs {
+            let t = Instant::now();
+            search_in(&root, "zephyr").unwrap();
+            search_common.push(ms(t));
+            let t = Instant::now();
+            search_in(&root, "no such phrase anywhere").unwrap();
+            search_rare.push(ms(t));
+        }
+        fs::remove_file(&scratch).ok();
+        // Peak resident memory of this process (Linux), the closest native number
+        // to "what does indexing this vault cost".
+        let peak_kb = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<u64>().ok()))
+        });
+        let report = serde_json::json!({
+            "vault": root.display().to_string(),
+            "notes": notes,
+            "build": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "threads": rayon::current_num_threads(),
+            "index_cold_ms": summary(cold),
+            "index_cached_ms": summary(cached),
+            "index_after_one_save_ms": summary(after_save),
+            "metadata_build_ms": summary(metadata),
+            "search_common_ms": summary(search_common),
+            "search_rare_ms": summary(search_rare),
+            "peak_rss_kb": peak_kb,
+        });
+        println!("zephyr-bench: {report}");
     }
 
     #[test]

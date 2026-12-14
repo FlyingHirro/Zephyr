@@ -935,7 +935,39 @@
         return cols;
     }
 
+    // A cache of strings bounded by their total length, least recently used out
+    // first. The preview keeps images in one (as data URLs), so a vault full of
+    // pictures cannot grow the page without limit. The entry just added is never
+    // the one dropped, even if it alone is over the limit.
+    function sizedCache(limit) {
+        const map = new Map();
+        let size = 0;
+        return {
+            get(key) {
+                const value = map.get(key);
+                if (value !== undefined) { map.delete(key); map.set(key, value); }
+                return value;
+            },
+            set(key, value) {
+                if (map.has(key)) size -= map.get(key).length;
+                map.delete(key);
+                map.set(key, value);
+                size += value.length;
+                for (const [old, kept] of map) {
+                    if (size <= limit || old === key) break;
+                    map.delete(old);
+                    size -= kept.length;
+                }
+            },
+            has: (key) => map.has(key),
+            clear() { map.clear(); size = 0; },
+            get size() { return size; },
+            get count() { return map.size; },
+        };
+    }
+
     window.ZephyrQol = {
+        sizedCache,
         slug, uniqueSlug, outline, fuzzy,
         findMatches, matchAround, replaceOne, replaceAll,
         lineBounds, caretPosition, lineOffset, selectionWords, scrollTopForLine,

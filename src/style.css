@@ -206,6 +206,9 @@ body.no-panel #right-panel { display: none; }
 #file-tree { flex: 1; padding: 2px var(--gutter) 14px; min-height: 0; }
 
 .tree-item {
+    /* No content-visibility here: measured at 10,000 notes it saved 190 ms once,
+       at open, and cost 6 ms on every keystroke (the browser re-checks every
+       row each frame). Typing wins. */
     display: flex;
     align-items: center;
     gap: 8px;
@@ -1332,3 +1335,6 @@ body.wide-view #app { grid-template-columns: 0 minmax(0, 1fr) 0; }
 body.wide-view #sidebar, body.wide-view #right-panel, body.wide-view .pane-resizer { display: none; }
 #board-view { scrollbar-width: auto; }
 .board-scroll-hint { color: var(--dim); font-size: 11.5px; }
+
+/* "Show 300 more" under a long list: a full-width, quiet button. */
+.list-more { display: block; width: 100%; margin-top: 8px; text-align: center; }
