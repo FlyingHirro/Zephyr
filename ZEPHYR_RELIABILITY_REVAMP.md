@@ -9,7 +9,7 @@
 
 This is a proposed work plan. Links point to the reviewed revision so the evidence stays readable after the code moves.
 
-**Status, 13 December 2026.** P0 is merged into `master` (through `78383fa`, which closed the fourth review's findings). P1 is on the `p1-workflows` branch, one commit per work item (P1.1–P1.5); see [what P1 changed](#what-p1-changed-and-the-check-that-catches-it). Every P0 box below is ticked except two, which no local suite can close: the native window-close and keyboard-quit check (the app defers `CloseRequested` and keeps the window open until the page has authorised a close, but that has to be watched in a packaged build), and the native Windows/Linux replacement review with its validation-to-replacement race.
+**Status, 13 December 2026.** P0 is merged into `master` (through `78383fa`, which closed the fourth review's findings). P1 is merged too (through `a33f938`); see [what P1 changed](#what-p1-changed-and-the-check-that-catches-it). P2 is on the `p2-polish` branch: P2.1 and P2.2 are done, P2.3 is under way (see [P2 progress](#p2-progress)). Every P0 box below is ticked except two, which no local suite can close: the native window-close and keyboard-quit check (the app defers `CloseRequested` and keeps the window open until the page has authorised a close, but that has to be watched in a packaged build), and the native Windows/Linux replacement review with its validation-to-replacement race.
 
 Evidence behind the ticked boxes, measured on the current code: `node --test tests/*.test.mjs` (462 checks), `cargo test --locked --lib` (56 tests), `python -m unittest discover -s tests` (66 tests: the harness mirror, the reliability checks in `tests/test_reliability_ipc.py`, the Chromium layout checks, the Chromium regression checks in `tests/test_note_switch.py`, `tests/test_node_suites.py` which runs the Node suites, and `tests/test_tauri_manifests.py` which reads the capability, the config and the command list the page invokes). Three manifest checks skip on a clean checkout with a reason, because `src-tauri/gen/schemas` is generated and gitignored.
 
@@ -496,13 +496,13 @@ At the configured [1100 × 720 window size](https://github.com/FlyingHirro/Zephy
 **Start here.** [Graph setup](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L832-L871) · [Data updates](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/graph.js#L64-L99) · [Frame loop](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/graph.js#L337-L372) · [Rust graph limits](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1853-L1882)
 
 
-- [ ] While the graph is hidden, record that its data changed. Seed a simulation only when opening it. Stop the animation frame and backend simulation on exit.
+- [x] While the graph is hidden, record that its data changed. Seed a simulation only when opening it. Stop the animation frame and backend simulation on exit.
 
-- [ ] Tag simulation requests with a generation. Ignore responses from an older layout or a closed view. A late response must not restart the loop.
+- [x] Tag simulation requests with a generation. Ignore responses from an older layout or a closed view. A late response must not restart the loop. *(On both sides: the page drops stale answers, and the backend refuses a seed for a closed layout and a tick for a replaced one.)*
 
-- [ ] On backend failure, enforce a conservative node limit before the quadratic JavaScript fallback. Handle the edge ceiling as well as the node ceiling.
+- [x] On backend failure, enforce a conservative node limit before the quadratic JavaScript fallback. Handle the edge ceiling as well as the node ceiling. *(380 nodes, 1500 edges.)*
 
-- [ ] Count requests in a browser test. Opening a vault, editing, saving and switching notes without visiting Graph should produce zero seeds and zero ticks. Opening Graph must still settle, pan, zoom and support dragging.
+- [x] Count requests in a browser test. Opening a vault, editing, saving and switching notes without visiting Graph should produce zero seeds and zero ticks. Opening Graph must still settle, pan, zoom and support dragging.
 
 
 ### P2.2 — Benchmark the full editing experience
@@ -533,6 +533,33 @@ Record OS, hardware, WebView version, build mode, fixture size and run count. Co
 
 The first places to measure are [forced refresh after save](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L551-L563), [metadata rereads](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1382-L1415) and [full-file search](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1006-L1069). If scans dominate, update changed paths incrementally. If native UI stalls dominate, move expensive work off the UI thread and discard superseded results.
 
+
+### P2 progress
+
+**P2.1.** Measured with a request counter in the harness: an editor-only session that never opened the graph sent 5 `graph_seed` and 141 `graph_tick` requests, and leaving the graph never sent `graph_stop`. Both counts are now zero (`tests/test_p2_performance.py`, `GraphWorkTest`).
+
+**P2.2.** `dev/bench/make_vault.py` writes a deterministic mixed vault; `dev/bench/run.py` runs the six scenarios above in Chromium against the harness and, with `--native`, times the Rust backend on the same vaults (`bench_vault_at_scale`). Before and after on one machine (AMD Ryzen 7 5700X3D, 16 threads, Chromium 159, median of 3; page times include the Python harness, whose index rebuild is about 1.5 s at 10,000 notes):
+
+| 10,000 notes | Before | After |
+|---|---|---|
+| First editable note | 3.59 s | 2.39 s |
+| Search: renders of an older query than the one in the box | 3 | 0 |
+| Images in a preview that loaded | 0 of 40 | 40 of 40 |
+| Image note preview / second visit | 1042 / 143 ms | 674 / 6 ms |
+| Board: outside edit visible | 4.31 s | 2.67 s |
+| Typing: input delay median / p95 | 14.9 / 23.0 ms | 14.1 / 22.6 ms |
+| Graph requests while typing | 0 | 0 |
+| Native index after one save (release) | 115 ms, on the main thread | 115 ms, on a worker thread |
+
+What the benchmark found: every backend command but one ran on the main thread (Tauri 2 calls a synchronous command inline), so each autosave froze the window for the rebuild; overlapping searches drew stale results; **no preview image ever loaded on Linux or macOS** (the path lost its leading slash); the board drew all ~30,000 cards and the hidden Tasks panel rebuilt every row on every autosave; opening a note rebuilt the whole tree. All fixed, with a browser test each. Tried and dropped: `content-visibility` on tree rows (saved 190 ms at open, cost 6 ms per keystroke). Still a full rebuild per save: 115 ms of worker CPU at 10,000 notes; incremental updates are the next step if that matters. Not measured: a packaged build in WebKitGTK or WebView2, and the native watcher's delay.
+
+**P2.3, so far.** In this order, each extraction separate from behavior changes:
+- `tests/fixtures/text-rules.json`: revisions, line endings, task-line edits, line lookup and splicing, run by lib.rs (the reference), the harness and the page; plus every `MAX_*` limit compared between lib.rs, the harness and graph.js. It found three harness bugs (an empty "line" after the final newline, and U+001C–U+001F treated as whitespace), now fixed. The harness's other `strip()`/`isspace()` calls (tags, frontmatter) are not covered yet.
+- `src-tauri/src/vault/storage.rs` and `vault/index.rs`, moved out of lib.rs unchanged (checked line by line).
+- `src/core/ipc.js`: results as sent, failures as `IpcError` with the backend's words, JSDoc types for the main outcomes.
+- `src/views/kanban.js`: the board's drawing; app.js keeps what a drop or click does.
+
+Still to do: `src/core/navigation.js`, `src/views/database.js`, and the shared Rust crate for the CLI.
 
 ### P2.3 — Separate responsibilities without a rewrite
 
