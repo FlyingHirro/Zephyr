@@ -156,7 +156,9 @@
                 ctx.lineWidth = 1.4;
                 ctx.setLineDash([7, 5]);
                 ctx.beginPath();
-                ctx.roundRect(sx, sy, g.w, g.h, Math.min(12 * view.scale, g.w / 4, g.h / 4));
+                // Width and height are world units too: scaled like every other node.
+                const sw = g.w * view.scale, sh = g.h * view.scale;
+                ctx.roundRect(sx, sy, sw, sh, Math.min(12 * view.scale, sw / 4, sh / 4));
                 ctx.stroke();
                 ctx.setLineDash([]);
                 ctx.fillStyle = theme.label;

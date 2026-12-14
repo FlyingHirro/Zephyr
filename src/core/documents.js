@@ -326,7 +326,12 @@
     // A deliberate overwrite still carries a version: the one the user was shown.
     // Without it, an outside edit that landed after the dialog would be replaced
     // without anyone seeing it.
-    const expected = force ? session.conflictRevision : session.diskRevision;
+    // A forced write from any other state (a failed write, say) has no shown version,
+    // so it carries the last one Zephyr knew: null would drop the check altogether.
+    // (conflictRevision is only ever set by a conflict, and cleared once one is settled.)
+    const expected = force && session.conflictRevision != null
+      ? session.conflictRevision
+      : session.diskRevision;
     const send = transport.write(payload(session, expected));
     session.writePromise = send;
     let outcome;

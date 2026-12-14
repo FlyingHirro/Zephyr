@@ -300,6 +300,9 @@
     }
 
     function modal(title, bodyNode, okLabel, danger) {
+        // One dialog at a time: a new one (a window close, say) cancels the one on
+        // screen, so its caller gets null and unwinds instead of waiting forever.
+        if (closeDialog) closeDialog();
         return new Promise((resolve) => {
             const box = $('modal');
             $('modal-title').textContent = title;
@@ -344,6 +347,7 @@
     // A dialog with real choices: each button answers with its action, Cancel answers
     // null. The first action is the primary button so the dialog still reads normally.
     function modalChoice(title, bodyNode, actions) {
+        if (closeDialog) closeDialog();
         return new Promise((resolve) => {
             const box = $('modal');
             $('modal-title').textContent = title;
@@ -700,11 +704,20 @@
 
     // Locking is a transition tool, not a save tool: an ordinary autosave must not
     // swallow keystrokes. The engine already keeps bytes typed during a write dirty.
+    // A write already in flight is not a failure: wait for it to answer, then save
+    // whatever is still unsaved. Reporting `busy` to a caller that only knows saved,
+    // clean or conflict sent it to the "Outside change" dialog with nothing outside.
     async function writeDocument(session, options) {
         const lock = !!(options && options.lock);
         if (lock) lockEditor(true);
         try {
-            const result = await docs.save(session, transport);
+            let result = await docs.save(session, transport);
+            for (let tries = 0; result.status === 'busy' && tries < 20; tries++) {
+                if (session.writePromise) await session.writePromise.catch(() => {});
+                // Let the in-flight save() settle its session before looking again.
+                await Promise.resolve();
+                result = await docs.save(session, transport);
+            }
             if (result.status === 'saved') afterSave(session);
             return result;
         } finally {
@@ -894,12 +907,17 @@
         body.appendChild(el('div', 'sub', kept
             ? 'Your draft is also kept in .zephyr-journal/ until this is resolved.'
             : 'Nothing was written. Your draft is still in the editor.'));
+        // A write that failed (a locked file, a permission error) is not an outside
+        // change: say so, and offer a retry that still checks the disk version.
         for (;;) {
-            const action = await modalChoice('Outside change', body, [
+            // Looked at each round: a retry that meets an outside edit is a conflict.
+            const failed = session.state === 'blocked';
+            const action = await modalChoice(failed ? 'Save failed' : 'Outside change', body, [
                 { kind: 'compare', label: 'Compare' },
                 { kind: 'copy', label: 'Save a copy' },
                 { kind: 'disk', label: 'Reload the disk version', danger: true },
-                { kind: 'mine', label: 'Overwrite the disk', danger: true },
+                failed ? { kind: 'mine', label: 'Try saving again' }
+                    : { kind: 'mine', label: 'Overwrite the disk', danger: true },
             ]);
             if (!action) return false;
             if (action.kind === 'compare') { await showCompare(session, kept); continue; }
@@ -929,7 +947,8 @@
             lockEditor(true);
             try {
                 const result = await docs.overwrite(session, transport);
-                if (result.status === 'saved') { afterSave(session); notice('Overwritten deliberately'); return !session.dirty; }
+                if (result.status === 'saved') { afterSave(session); notice(failed ? 'Saved' : 'Overwritten deliberately'); return !session.dirty; }
+                if (result.status === 'conflict') body.firstChild.textContent = session.lastError;
                 notice(result.message || 'That write did not land.');
             } finally {
                 lockEditor(false);
@@ -983,23 +1002,56 @@
                 { kind: 'discard', label: 'Throw them away', danger: true },
             ]);
             if (!action) return false;
-            if (action.kind === 'discard') { docs.closeAll(); refreshSaveBadge(); return true; }
+            if (action.kind === 'discard') { discardAll(pending); return true; }
         }
-        lockEditor(true);
-        let result;
-        try {
-            result = await docs.flush(transport);
-        } finally {
-            // A write that rejects must not leave the editor locked forever.
-            lockEditor(false);
+        // Every unresolved document gets its own decision, and the flush runs again
+        // after them: resolving the first one is not permission to drop the rest.
+        for (let round = 0; round < 5; round++) {
+            lockEditor(true);
+            let result;
+            try {
+                result = await docs.flush(transport);
+            } finally {
+                // A write that rejects must not leave the editor locked forever.
+                lockEditor(false);
+            }
+            if (result.ok && !docs.dirty().length) { refreshSaveBadge(); return true; }
+            // The documents that did not land are blocked, so the badge says "save failed"
+            // instead of the "Unsaved" the last keystroke left there.
+            refreshSaveBadge();
+            notice('Nothing moved until the conflict is resolved');
+            for (const path of result.unresolved) {
+                const stuck = docs.current(path);
+                if (stuck && !(await resolveConflict(stuck))) return false;
+            }
+            if (!docs.dirty().length) { refreshSaveBadge(); return true; }
         }
-        if (result.ok) { refreshSaveBadge(); return true; }
-        // The documents that did not land are blocked, so the badge says "save failed"
-        // instead of the "Unsaved" the last keystroke left there.
+        notice('Some documents are still unresolved');
+        return false;
+    }
+
+    // "Throw them away" drops each draft but keeps its session, like settlePath's
+    // discard: the caller may still back out (a cancelled folder picker), and the note
+    // on screen must stay a real, savable document rather than an editor with nothing
+    // behind it. A file that is gone has no saved version to go back to, so it closes.
+    function discardAll(sessions) {
+        for (const session of sessions) {
+            if (session.state === 'missing') {
+                docs.close(session.path);
+                if (session.path === state.file) {
+                    state.file = null;
+                    state.canvas = null;
+                    editor.value = '';
+                    fileTitle.textContent = '—';
+                    applyView();
+                    renderLinks();
+                }
+                continue;
+            }
+            docs.discard(session);
+            if (session.path === state.file) adopt(session);
+        }
         refreshSaveBadge();
-        notice('Nothing moved until the conflict is resolved');
-        const stuck = docs.current(result.unresolved[0]);
-        return stuck ? await resolveConflict(stuck) : false;
     }
 
     async function requestClose() {
@@ -1098,7 +1150,9 @@
                 const line = Number(li.dataset.line);
                 const t = (state.index && state.index.tasks || []).find(x => x.file === state.file && x.line === line);
                 if (!t) { notice(`line ${line} is not a task in the index`); await refresh(true); return; }
-                await editTask(t, { done: !t.done });
+                // A toggle, decided from the buffer: the index row only changes after a
+                // save, so its `done` is stale once the box was ticked in the editor.
+                await editTask(t, { toggle: true });
             };
         });
         // #tags (inline or frontmatter chips) open the Tags panel on that tag.
@@ -1278,7 +1332,7 @@
             const row = el('div', 'link-item' + (hit ? '' : ' unresolved'));
             row.appendChild(icon(hit ? 'i-link' : 'i-plus'));
             row.appendChild(el('span', undefined, name));
-            row.onclick = () => { hit ? openFile(hit.path) : createNote(name); };
+            row.onclick = () => { hit ? navigate(hit.path) : createNote(name); };
             out.appendChild(row);
         }
         const backlinks = state.index.backlinks[state.file] || [];
@@ -1287,7 +1341,7 @@
             const row = el('div', 'link-item');
             row.appendChild(icon('i-link'));
             row.appendChild(el('span', undefined, baseName(src)));
-            row.onclick = () => openFile(src);
+            row.onclick = () => navigate(src);
             back.appendChild(row);
         }
     }
@@ -2420,8 +2474,10 @@
         // The checkbox state comes from the line in the buffer, not from the index row:
         // with autosave off, the panel still describes the note as it was on disk, so a
         // second click would tick a task that is already ticked in the editor.
+        // `toggle` flips the box; otherwise an absent `done` leaves it alone, so a
+        // date-only edit (a Kanban move) never ticks or unticks the task.
         const hit = taskMarkerOf(line);
-        const wanted = opts.done === undefined ? !hit.done : opts.done;
+        const wanted = opts.toggle ? !hit.done : opts.done;
         const updated = applyTaskText(line, { ...opts, done: wanted });
         if (updated === null) { notice(`line ${t.line} is not a task`); return null; }
         if (updated === line) return 'unchanged';
@@ -2474,6 +2530,24 @@
             await refresh(true);
             return false;
         }
+        // A toggle is resolved here, against the line as it is on disk: the backend
+        // only sets an explicit state, and a null `done` means "leave the box alone".
+        // The revision of that same read is the one the edit must match.
+        let done = opts.done === undefined ? null : opts.done;
+        if (opts.toggle) {
+            let read;
+            try { read = await invoke('read_file', { path: t.file }); } catch (e) { fail(e); return false; }
+            const off = Q.lineOffset(read.content, t.line);
+            const { start, end } = Q.lineBounds(read.content, off);
+            const hit = taskMarkerOf(read.content.slice(start, end).replace(/\r$/, ''));
+            if (hit === null) {
+                notice(`line ${t.line} is not a task anymore`);
+                await refresh(true);
+                return false;
+            }
+            done = !hit.done;
+            disk = { exists: true, revision: read.revision };
+        }
         let outcome;
         try {
             outcome = await invoke('apply_task_edit', {
@@ -2481,7 +2555,7 @@
                 line: t.line,
                 expectedText: t.text === undefined ? null : t.text,
                 expectedRevision: disk.revision,
-                done: opts.done === undefined ? null : opts.done,
+                done,
                 due: opts.due === undefined ? null : opts.due
             });
         } catch (e) { fail(e); return false; }
@@ -2496,8 +2570,8 @@
                 }
             }
             notice(outcome.status === 'unchanged' ? 'Already as it should be'
-                : opts.done !== undefined && opts.done !== null
-                    ? (opts.done ? 'Task ticked' : 'Task reopened')
+                : done !== null
+                    ? (done ? 'Task ticked' : 'Task reopened')
                     : opts.due === '' ? 'Due date cleared' : 'Due date set');
             await refresh(true);
             return true;
@@ -2572,7 +2646,7 @@
                     navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); });
                 };
                 row.appendChild(jump);
-                row.onclick = () => editTask(t, { done: undefined });
+                row.onclick = () => editTask(t, { toggle: true });
                 group.appendChild(row);
             }
             panel.appendChild(group);
@@ -2991,7 +3065,7 @@
         try {
             await invoke('create_file', { path, content: content || '' });
             await refresh(true);
-            await openFile(path);
+            await navigate(path);
         } catch (e) { fail(e); }
     }
 
