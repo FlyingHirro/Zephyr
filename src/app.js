@@ -3,9 +3,9 @@
     'use strict';
 
     const TAURI = window.__TAURI__;
-    const invoke = TAURI && TAURI.core && TAURI.core.invoke
-        ? TAURI.core.invoke
-        : (() => { throw new Error('Tauri IPC unavailable: Zephyr must run inside the app window'); });
+    // Every backend call goes through core/ipc.js: results as sent, failures as
+    // IpcError with the backend's own words.
+    const invoke = window.ZephyrIpc.create(TAURI);
 
     const $ = (id) => document.getElementById(id);
     const editor = $('editor');
@@ -412,7 +412,7 @@
     }
 
     function fail(err) {
-      const msg = typeof err === 'string' ? err : (err && err.message) || String(err);
+      const msg = window.ZephyrIpc.errorText(err);
       modal('Zephyr', el('div', undefined, msg), 'Dismiss');
     }
 
@@ -2833,7 +2833,7 @@
             if (ticket !== metaTicket || state.root !== root) return state.meta;
             state.meta = null;
             state.metaStatus = 'failed';
-            state.metaError = typeof e === 'string' ? e : (e && e.message) || String(e);
+            state.metaError = window.ZephyrIpc.errorText(e);
         }
         return state.meta;
     }
