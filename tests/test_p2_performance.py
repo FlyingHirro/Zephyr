@@ -26,7 +26,7 @@ LINKED = {
 }
 
 
-class GraphWorkTest(BrowserHarness):
+class GraphCalls:
     def calls(self, page, reset=False):
         return page.evaluate(
             "(reset) => window.__TAURI__.core.invoke('harness_calls', {reset})", reset)
@@ -46,6 +46,9 @@ class GraphWorkTest(BrowserHarness):
                 return now
             last = now
         self.fail(f"graph_tick never stopped: {last} after {within_ms}ms")
+
+
+class GraphWorkTest(GraphCalls, BrowserHarness):
 
     def test_an_editor_only_session_asks_for_no_layout(self):
         def body(page, root, expect):
@@ -150,6 +153,31 @@ def png(width, height):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "dev" / "bench"))
     import make_vault
     return make_vault.png(width, height, width * 1000 + height)
+
+
+class GraphGenerationTest(GraphCalls, BrowserHarness):
+    def test_closing_the_graph_while_its_seed_is_on_its_way_leaves_no_layout_behind(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Hub")).to_have_count(1)
+            self.jump(page, "Hub")
+            page.evaluate("() => window.__TAURI__.core.invoke('harness_delay',"
+                          " {ms: 900, commands: ['graph_seed'], times: 1})")
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            page.wait_for_timeout(150)                   # the seed is in flight
+            page.keyboard.press("Escape")                # close before it lands
+            expect(page.locator("#graph-canvas")).to_be_hidden()
+            page.wait_for_timeout(1500)                  # the seed lands after the stop
+            self.assertIsNone(self.server.state["graph"], "the backend kept a layout nobody can see")
+            expect(page.locator("#modal")).to_be_hidden()   # a refused late seed is not an error
+            self.assertEqual(self.graph_calls(page)["graph_tick"], 0)
+            # Opening it again works normally.
+            page.keyboard.press("Control+g")
+            self.ticks_settle(page)
+            self.assertIsNotNone(self.server.state["graph"])
+            self.assertEqual(page.evaluate("document.getElementById('graph-canvas').graph.backend()"), "rust")
+
+        self.run_page(LINKED, body)
 
 
 class PreviewImageTest(BrowserHarness):

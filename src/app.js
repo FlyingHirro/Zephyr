@@ -96,27 +96,34 @@
     // budget anymore. Without IPC the canvas keeps its own local layout.
     const graphSim = {
         live: false,
-        async seed(ids, edges, positions) {
+        closed: 0,          // the newest layout generation the page has closed
+        async seed(ids, edges, positions, alpha, generation) {
             try {
                 // Rust owns the cooling schedule; the canvas only supplies positions.
-                const tick = await invoke('graph_seed', { nodes: ids, edges, positions });
+                const tick = await invoke('graph_seed', { nodes: ids, edges, positions, generation });
                 graphSim.live = true;
                 return tick;
-            } catch (e) { graphSim.live = false; fail(e); return null; }
-        },
-        async tick(hold) {
-            try { return await invoke('graph_tick', { hold }); }
-            catch (e) {
-                // A tick that lost the race with graph_stop is no failure: the graph
-                // was closed and has already stopped listening.
-                if (graphSim.live) { graphSim.live = false; fail(e); }
+            } catch (e) {
+                // A layout closed before its seed landed is refused by design.
+                if (generation > graphSim.closed) { graphSim.live = false; fail(e); }
                 return null;
             }
         },
-        stop() {
-            if (!graphSim.live) return;
+        async tick(hold, generation) {
+            try { return await invoke('graph_tick', { hold, generation }); }
+            catch (e) {
+                // A tick that lost the race with graph_stop is no failure: the graph
+                // was closed and has already stopped listening.
+                if (graphSim.live && generation > graphSim.closed) { graphSim.live = false; fail(e); }
+                return null;
+            }
+        },
+        // Sent even while the seed is still on its way: the generation lets the
+        // backend refuse that seed when it lands after the stop.
+        stop(generation) {
             graphSim.live = false;
-            invoke('graph_stop').catch(() => {});
+            graphSim.closed = Math.max(graphSim.closed, generation || 0);
+            invoke('graph_stop', { generation }).catch(() => {});
         }
     };
 
