@@ -46,6 +46,12 @@ const rafFlush = () => {
     for (const fn of frame) fn(16);
 };
 globalThis.requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+// A cancelled frame stays in the queue as a no-op, so a check can see it never runs.
+const cancelled = new Set();
+globalThis.cancelAnimationFrame = (id) => {
+    const at = id - 1;
+    if (rafQueue[at]) { cancelled.add(rafQueue[at]); rafQueue[at] = () => {}; }
+};
 
 new Function(src)();
 
@@ -346,6 +352,88 @@ check('the local layout still moves',
     JSON.stringify(fallback.positions()));
 // Once the seed fails the canvas steps on its own and never asks again.
 check('the dead backend is asked exactly once', broken.calls === 1, `${broken.calls} calls`);
+
+// ---------- hidden means idle ----------
+// A graph that is not on screen asks for no frames and no backend work; one
+// that is closed mid-settle tells the backend to stop, and an answer already on
+// its way is dropped instead of starting the loop again.
+function deferredSim() {
+    const calls = { seeds: 0, ticks: 0, stops: 0 };
+    const waiting = [];
+    const answer = (alpha) => new Promise((resolve) => waiting.push(() => resolve({ positions: [5, 5, 9, 9], alpha })));
+    return {
+        calls, waiting,
+        release: async () => { for (const go of waiting.splice(0)) go(); await settle(); },
+        sim: {
+            async seed() { calls.seeds++; return answer(0.8); },
+            async tick() { calls.ticks++; return answer(0.7); },
+            stop() { calls.stops++; }
+        }
+    };
+}
+rafQueue.length = 0;
+const lazy = deferredSim();
+const paused = globalThis.window.ZephyrGraph.create(canvas, () => {}, lazy.sim);
+paused.pause();
+paused.setData(nodes(2), [{ from: 'n0', to: 'n1' }]);
+check('a hidden graph queues no frame when its data changes', pending() === 0, `queued ${pending()}`);
+check('a hidden graph seeds nothing', lazy.calls.seeds === 0 && lazy.calls.ticks === 0, JSON.stringify(lazy.calls));
+paused.resume();
+check('showing it starts the layout', pending() === 1, `queued ${pending()}`);
+rafFlush();
+check('and seeds once', lazy.calls.seeds === 1, JSON.stringify(lazy.calls));
+await lazy.release();
+rafFlush();                           // one tick goes out and is left hanging
+check('a tick is in flight', lazy.calls.ticks === 1 && lazy.waiting.length === 1, JSON.stringify(lazy.calls));
+paused.pause();
+check('closing it mid-settle stops the backend', lazy.calls.stops === 1, JSON.stringify(lazy.calls));
+const closedAt = JSON.stringify(paused.positions());
+await lazy.release();                 // the late answer lands after the close
+check('a late answer for a closed graph is dropped', JSON.stringify(paused.positions()) === closedAt,
+    `${closedAt} -> ${JSON.stringify(paused.positions())}`);
+check('and does not start the loop again', pending() === 0 && lazy.calls.ticks === 1,
+    `queued ${pending()}, ${JSON.stringify(lazy.calls)}`);
+paused.resume();
+rafFlush();
+check('showing it again reseeds from the kept positions', lazy.calls.seeds === 2, JSON.stringify(lazy.calls));
+await lazy.release();
+
+// An answer about data that has since been replaced is dropped the same way.
+rafFlush();                           // a tick for the two-node data
+paused.setData(nodes(2), [{ from: 'n0', to: 'n1' }]);
+const replacedAt = JSON.stringify(paused.positions());
+await lazy.release();
+check('an answer for replaced data is not applied', JSON.stringify(paused.positions()) === replacedAt,
+    `${replacedAt} -> ${JSON.stringify(paused.positions())}`);
+paused.pause();
+
+// A backend that fails with a big graph on screen hands step() no more than it
+// can lay out: the local node and edge ceilings, keeping the busiest notes.
+rafQueue.length = 0;
+const dying = {
+    alive: true,
+    async seed(ids) { return { positions: ids.flatMap((_, i) => [i * 3, i * 2]), alpha: 0.5 }; },
+    async tick() { throw new Error('backend went away'); },
+    stop() {}
+};
+const big = globalThis.window.ZephyrGraph.create(canvas, () => {}, dying);
+const many = nodes(2000);
+const dense = [];
+for (let i = 0; i < 400 && dense.length < 6000; i++) {
+    for (let j = i + 1; j < 400 && dense.length < 6000; j++) dense.push({ from: `n${i}`, to: `n${j}` });
+}
+big.setData(many, dense);
+check('on the backend a 2000-node graph is drawn whole', big.shown().nodes === 2000, JSON.stringify(big.shown()));
+rafFlush();                           // the seed lands
+await settle();
+rafFlush();                           // the next tick fails
+await settle();
+check('a failed backend leaves the local layout in charge', big.backend() === 'local', big.backend());
+check('with at most 380 nodes', big.shown().nodes === 380, JSON.stringify(big.shown()));
+check('and at most 1500 edges', big.shown().edges <= 1500, JSON.stringify(big.shown()));
+check('the totals still say how much there is', big.shown().ofNodes === 2000 && big.shown().ofEdges === 6000,
+    JSON.stringify(big.shown()));
+big.pause();
 rafQueue.length = 0;   // leave no frame pending when the file finishes
 
 

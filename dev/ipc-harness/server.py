@@ -73,7 +73,10 @@ state = {"index": None, "changes": 0, "meta": None, "graph": None, "watched": No
          # failing while something is already in flight.
          "slow_ms": 0,
          "slow_commands": ["read_file", "read_canvas", "file_state"],
-         "fail_times": {}}
+         "fail_times": {},
+         # How many times each command was called, so a browser test can count the
+         # work a session does (graph ticks while the graph is hidden, scans, reads).
+         "calls": {}}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
@@ -1201,6 +1204,16 @@ def cmd_harness_fail(args):
     return dict(state["fail_times"])
 
 
+def cmd_harness_calls(args):
+    """Harness-only: how many times each command has been called since the last
+    reset. `reset: true` starts the count again; the harness_* commands themselves
+    are never counted."""
+    counts = dict(state["calls"])
+    if args.get("reset"):
+        state["calls"] = {}
+    return counts
+
+
 def cmd_journal_save(args):
     """Mirror of lib.rs journal_save: keep a draft somewhere recoverable, deliberately,
     and report a failure instead of swallowing it."""
@@ -1706,6 +1719,7 @@ COMMANDS = {
     # fail like the filesystem would. Never part of the app.
     "harness_delay": cmd_harness_delay,
     "harness_fail": cmd_harness_fail,
+    "harness_calls": cmd_harness_calls,
     "save_attachment": cmd_save_attachment,
     "read_asset": cmd_read_asset,
     "graph_seed": cmd_graph_seed,
@@ -1809,6 +1823,9 @@ class Handler(BaseHTTPRequestHandler):
             fn = COMMANDS.get(cmd)
             if fn is None:
                 raise ValueError(f"Unknown command: {cmd}")
+            if not cmd.startswith("harness_"):
+                with lock:
+                    state["calls"][cmd] = state["calls"].get(cmd, 0) + 1
             # Dev-only fault injection, slept before the lock so a slow call does not
             # block every other command. Browser tests use it to watch what happens
             # while a read is still loading or a save is still in flight.
