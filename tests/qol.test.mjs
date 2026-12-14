@@ -616,7 +616,8 @@ test('one navigation path opens a note or a canvas and refreshes every panel', (
     assert.ok(nav.includes('docs.open('), 'navigate must hand the read to the save engine');
     assert.ok(nav.includes('applyDocument('), 'navigate must render what it read');
     const body = fnBody(appSrc, 'applyDocument');
-    for (const render of ['renderTree()', 'renderLinks()', 'renderTasks()', 'renderTags()', 'renderOutline()', 'renderGraph()']) {
+    // The tree's highlight moves (markTreeActive redraws it when the order depends on it).
+    for (const render of ['markTreeActive()', 'renderLinks()', 'renderTasks()', 'renderTags()', 'renderOutline()', 'renderGraph()']) {
         assert.ok(body.includes(render), `applyDocument leaves ${render} showing the previous file`);
     }
     assert.ok(body.includes('view.setReadOnly(session.readOnly)'), 'a board nobody can write must be shown read-only');
@@ -960,5 +961,39 @@ const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/li
   });
   test('vaultFolders has no blank entry for the root', () => {
     assert.deepEqual(Q.vaultFolders(['Alpha.md', 'Beta.md']), []);
+  });
+}
+
+// The preview's image cache: bounded by total length, least recently used out first.
+{
+  test('a sized cache keeps what fits', () => {
+    const c = Q.sizedCache(10);
+    c.set('a', 'xxxx'); c.set('b', 'yyyy');
+    assert.equal(c.get('a'), 'xxxx');
+    assert.equal(c.size, 8);
+  });
+  test('past its limit it drops the least recently used entry first', () => {
+    const c = Q.sizedCache(10);
+    c.set('a', 'xxxx'); c.set('b', 'yyyy');
+    c.get('a');                       // a is now the most recent
+    c.set('c', 'zzzz');               // 12 > 10: b goes, not a
+    assert.equal(c.has('b'), false);
+    assert.equal(c.get('a'), 'xxxx');
+    assert.equal(c.get('c'), 'zzzz');
+    assert.equal(c.size, 8);
+  });
+  test('replacing an entry counts its new length, not both', () => {
+    const c = Q.sizedCache(10);
+    c.set('a', 'xxxxxx'); c.set('a', 'xx');
+    assert.equal(c.size, 2);
+    assert.equal(c.count, 1);
+  });
+  test('one entry larger than the limit is still kept, alone', () => {
+    const c = Q.sizedCache(10);
+    c.set('a', 'xx'); c.set('big', 'y'.repeat(50));
+    assert.equal(c.has('a'), false);
+    assert.equal(c.get('big').length, 50);
+    c.clear();
+    assert.equal(c.size, 0);
   });
 }

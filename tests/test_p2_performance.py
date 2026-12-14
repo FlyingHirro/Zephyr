@@ -146,5 +146,152 @@ class GraphWorkTest(BrowserHarness):
         self.run_page(LINKED, body)
 
 
+def png(width, height):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "dev" / "bench"))
+    import make_vault
+    return make_vault.png(width, height, width * 1000 + height)
+
+
+class PreviewImageTest(BrowserHarness):
+    """Found by the P2.2 benchmark: on Linux and macOS no image in a preview ever
+    loaded (the absolute path lost its leading slash), a folder with a space in
+    its name split in two, and two notes using the same relative name could show
+    each other's picture."""
+
+    def shown_sizes(self, page, expect, count):
+        expect(page.locator("#preview img")).to_have_count(count)
+        page.wait_for_function(
+            "(n) => [...document.querySelectorAll('#preview img')].every(i => i.complete && i.naturalWidth > 0"
+            " || i.classList.contains('missing'))", arg=count)
+        return page.eval_on_selector_all(
+            "#preview img", "imgs => imgs.map(i => i.classList.contains('missing') ? i.title : i.naturalWidth)")
+
+    def test_images_load_relative_to_their_own_note(self):
+        files = {
+            "Root note.md": b"# Root\n\n![a](.attachments/pic.png)\n![b](.attachments/wide.png)\n",
+            ".attachments/pic.png": png(30, 20),
+            ".attachments/wide.png": png(90, 20),
+            "My Notes/Inner note.md": b"# Inner\n\n![c](.attachments/pic.png)\n![d](../.attachments/wide.png)\n",
+            "My Notes/.attachments/pic.png": png(50, 20),
+        }
+
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Root note")).to_have_count(1)
+            self.jump(page, "Root note")
+            page.keyboard.press("Control+p")
+            self.assertEqual(self.shown_sizes(page, expect, 2), [30, 90])
+            page.keyboard.press("Control+p")
+            self.jump(page, "Inner note")
+            expect(page.locator("#current-file")).to_have_text("Inner note")
+            page.keyboard.press("Control+p")
+            # Its own pic.png (50 wide), not the root note's, and a path out of its folder.
+            self.assertEqual(self.shown_sizes(page, expect, 2), [50, 90])
+
+        self.run_page(files, body)
+
+
+class StaleSearchTest(BrowserHarness):
+    """Found by the P2.2 benchmark at 10,000 notes: three renders out of four
+    showed results for an older query than the one in the box."""
+
+    def test_a_slow_early_search_never_replaces_the_latest_results(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Zephyr notes")).to_have_count(1)
+            # The first search (for "zep") answers 1.5 s late; the second is quick.
+            page.evaluate("() => window.__TAURI__.core.invoke('harness_delay',"
+                          " {ms: 1500, commands: ['search_files'], times: 1})")
+            page.click("#search-input")
+            page.keyboard.type("zep", delay=30)
+            page.wait_for_timeout(400)                  # past the debounce: "zep" is asked
+            page.keyboard.type("hyr", delay=30)
+            lit = page.locator("#search-results b").first
+            expect(lit).to_have_text("zephyr", ignore_case=True)
+            page.wait_for_timeout(1800)                 # the late "zep" answer lands now
+            words = page.eval_on_selector_all("#search-results b", "bs => bs.map(b => b.textContent.toLowerCase())")
+            self.assertTrue(words and all(w == "zephyr" for w in words), words)
+            self.assertEqual(page.input_value("#search-input"), "zephyr")
+
+        self.run_page({"Zephyr notes.md": b"# Zephyr notes\n\nzephyr wind\nzeppelin\n",
+                       "Other.md": b"zeppelin only\n"}, body)
+
+
+class LongListTest(BrowserHarness):
+    """Found by the P2.2 benchmark at 10,000 notes: the board drew all ~30,000
+    cards (an outside edit took 6 s to show), and the Tasks panel rebuilt every
+    row on every autosave while hidden behind the Links tab."""
+
+    TASKS = "".join(f"- [ ] chore {i}\n" for i in range(700)).encode()
+
+    def test_the_board_draws_a_page_per_column_and_counts_them_all(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Chores")).to_have_count(1)
+            page.keyboard.press("Control+Shift+g")
+            column = page.locator(".board-col[data-col='backlog']")
+            expect(column.locator(".board-count")).to_have_text("700")
+            expect(column.locator(".board-card")).to_have_count(300)
+            column.locator(".list-more").click()
+            expect(column.locator(".board-card")).to_have_count(600)
+            column.locator(".list-more").click()
+            expect(column.locator(".board-card")).to_have_count(700)
+            expect(column.locator(".list-more")).to_have_count(0)
+
+        self.run_page({"Chores.md": self.TASKS}, body)
+
+    def test_the_tasks_panel_is_drawn_only_when_shown_and_a_page_at_a_time(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Chores")).to_have_count(1)
+            self.jump(page, "Notes")
+            page.fill("#editor", "edited, so the vault refreshes\n")
+            expect(self.badge(page)).to_contain_text("Saved")
+            page.wait_for_timeout(1200)                 # the post-save refresh has run
+            self.assertEqual(page.locator("#panel-tasks .task-row").count(), 0)
+            page.locator(".tab[data-tab='tasks']").click()
+            expect(page.locator("#panel-tasks .task-row")).to_have_count(300)
+            page.locator("#panel-tasks .list-more").click()
+            expect(page.locator("#panel-tasks .task-row")).to_have_count(600)
+            # Ticking a task from the panel still works and the panel stays current.
+            page.locator("#panel-tasks .task-row").first.click()
+            expect(page.locator("#panel-tasks .task-row.done")).to_have_count(1)
+
+        self.run_page({"Chores.md": self.TASKS, "Notes.md": b"x\n"}, body)
+
+
+class TreeTest(BrowserHarness):
+    """Opening a note moves the tree's highlight instead of redrawing the tree,
+    except when the tree is ordered by what was opened last."""
+
+    def active(self, page):
+        return page.eval_on_selector_all(".tree-item.active .tree-name", "els => els.map(e => e.textContent)")
+
+    def names(self, page):
+        return page.eval_on_selector_all(".tree-item .tree-name", "els => els.map(e => e.textContent)")
+
+    def test_the_highlight_follows_the_open_note_and_the_recent_order_follows_too(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Charlie")).to_have_count(1)
+            self.jump(page, "Bravo")
+            expect(page.locator("#current-file")).to_have_text("Bravo")
+            self.assertEqual(self.active(page), ["Bravo"])
+            first_row = page.locator(".tree-item").first.element_handle()
+            self.jump(page, "Charlie")
+            expect(page.locator("#current-file")).to_have_text("Charlie")
+            self.assertEqual(self.active(page), ["Charlie"])
+            # Same row nodes: the tree was not rebuilt to move the highlight.
+            self.assertTrue(page.evaluate("(row) => row.isConnected", first_row))
+            self.assertEqual(self.names(page), ["Alpha", "Bravo", "Charlie"])
+            # Ordered by recent use, opening a note reorders the tree.
+            page.evaluate("() => { const p = JSON.parse(localStorage.getItem('zephyr:prefs') || '{}');"
+                          " p.treeSort = 'recent'; localStorage.setItem('zephyr:prefs', JSON.stringify(p)); }")
+            page.reload()
+            page.click("#open-folder")
+            expect(page.locator(".tree-name", has_text="Charlie")).to_have_count(1)
+            self.jump(page, "Alpha")
+            expect(page.locator("#current-file")).to_have_text("Alpha")
+            self.assertEqual(self.names(page), ["Alpha", "Charlie", "Bravo"])
+            self.assertEqual(self.active(page), ["Alpha"])
+
+        self.run_page({"Alpha.md": b"a\n", "Bravo.md": b"b\n", "Charlie.md": b"c\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()

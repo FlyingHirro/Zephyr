@@ -76,7 +76,7 @@ state = {"index": None, "changes": 0, "meta": None, "graph": None, "watched": No
          "fail_times": {},
          # How many times each command was called, so a browser test can count the
          # work a session does (graph ticks while the graph is hidden, scans, reads).
-         "calls": {}}
+         "calls": {}, "call_ms": {}, "builds": 0}
 # RLock, not Lock: do_POST holds this while dispatching, and index_for() takes
 # it again on the same thread (vault_index / get_backlinks) — a plain Lock
 # would deadlock there.
@@ -985,6 +985,7 @@ def stamp_files(paths) -> list:
 
 
 def build_index(root: Path, generation: int = 0) -> dict:
+    state["builds"] += 1          # counted for benchmarks: a full scan, not a cache hit
     started = time.perf_counter()
     scan_started_ms = now_ms()
     paths = collect_md_files(root)
@@ -1191,7 +1192,11 @@ def cmd_harness_delay(args):
     # Optional: only calls about these vault roots are slowed, so a test can make
     # the old vault's answer arrive after the new vault's.
     state["slow_roots"] = list(args.get("roots") or [])
-    return {"ms": state["slow_ms"], "commands": state["slow_commands"], "roots": state["slow_roots"]}
+    # Optional: only the next `times` matching calls are slowed, so a test can make
+    # an early request answer after a later one.
+    state["slow_times"] = int(args["times"]) if args.get("times") is not None else None
+    return {"ms": state["slow_ms"], "commands": state["slow_commands"], "roots": state["slow_roots"],
+            "times": state["slow_times"]}
 
 
 def cmd_harness_fail(args):
@@ -1209,8 +1214,11 @@ def cmd_harness_calls(args):
     reset. `reset: true` starts the count again; the harness_* commands themselves
     are never counted."""
     counts = dict(state["calls"])
+    if args.get("detail"):
+        counts = {"calls": counts, "ms": {k: round(v, 2) for k, v in state["call_ms"].items()},
+                  "builds": state["builds"]}
     if args.get("reset"):
-        state["calls"] = {}
+        state["calls"], state["call_ms"], state["builds"] = {}, {}, 0
     return counts
 
 
@@ -1832,13 +1840,23 @@ class Handler(BaseHTTPRequestHandler):
             delay = state["slow_ms"] if cmd in state["slow_commands"] else 0
             if delay and state.get("slow_roots") and args.get("root") not in state["slow_roots"]:
                 delay = 0
+            if delay and state.get("slow_times") is not None:
+                with lock:
+                    if state["slow_times"] <= 0:
+                        delay = 0
+                    else:
+                        state["slow_times"] -= 1
             if delay:
                 time.sleep(delay / 1000.0)
             if state["fail_times"].get(cmd, 0) > 0:
                 state["fail_times"][cmd] -= 1
                 raise ValueError(f"Simulated filesystem failure for {cmd}")
+            started = time.perf_counter()
             with lock:
                 result = fn(args)
+            if not cmd.startswith("harness_"):
+                spent = (time.perf_counter() - started) * 1000.0
+                state["call_ms"][cmd] = state["call_ms"].get(cmd, 0.0) + spent
             payload = {"ok": True, "result": result}
         except Exception as exc:  # surfaced to the frontend as an invoke rejection
             payload = {"ok": False, "error": str(exc)}
