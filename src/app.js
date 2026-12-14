@@ -1838,7 +1838,7 @@
         updateCaret();
     }
 
-    function insertToday() { insertAtCaret(new Date().toISOString().slice(0, 10)); }
+    function insertToday() { insertAtCaret(Q.localDate()); }
 
     function toggleTaskLine() {
         const r = Q.toggleTaskAt(editor.value, editor.selectionStart);
@@ -2977,21 +2977,9 @@
     // single task operation: marker, date token, or both, against a row the index
     // reported and a revision just read from disk.
 
-    function dayOffset(days) {
-        const d = new Date();
-        d.setDate(d.getDate() + days);
-        return d.toISOString().slice(0, 10);
-    }
-    const todayIso = () => dayOffset(0);
-
-    // What landing in a column means: the date the task gets, or nothing.
-    const BOARD_RULES = {
-        overdue: () => dayOffset(-1),
-        today: () => dayOffset(0),
-        upcoming: () => dayOffset(3),
-        backlog: () => null,
-        done: null
-    };
+    // The local calendar day (Q.localDate), never toISOString(): that is UTC, and
+    // a day off for anyone east or west of Greenwich near midnight.
+    const todayIso = () => Q.localDate();
 
     function renderBoard() {
         boardView.textContent = '';
@@ -3056,20 +3044,14 @@
 
     // Dragging a card is the same single operation: marker, date token, or both.
     // The card stays where it was when the edit does not land.
+    // The rules live in Q.boardMove, once: each column sets the box and the date
+    // together, and a card dropped back into its own column changes nothing.
     async function moveTask(path, line, colId) {
         const t = (state.index && state.index.tasks || []).find(x => x.file === path && x.line === line);
         if (!t) { notice('That card no longer matches the file'); await refresh(true); return; }
-        if (colId === 'done') {
-            if (t.done) { notice('Already ticked'); return; }
-            await editTask(t, { done: true });
-            return;
-        }
-        if (t.done) {
-            // Backlog → Today: a finished task reopens and gets the column's date.
-            await editTask(t, { done: false, due: BOARD_RULES[colId] ? BOARD_RULES[colId]() : '' });
-            return;
-        }
-        await editTask(t, { due: BOARD_RULES[colId] ? BOARD_RULES[colId]() : '' });
+        const move = Q.boardMove(t, colId, todayIso());
+        if (!move) { notice('Already in that column — nothing changed'); return; }
+        await editTask(t, { done: move.done, due: move.due });
     }
 
     // ---------- visual table-cell editor ----------
@@ -3540,16 +3522,16 @@
     const TEMPLATES = [
         {
             id: 'daily', label: 'Daily note',
-            name: () => new Date().toISOString().slice(0, 10),
+            name: () => Q.localDate(),
             body: () => {
-                const day = new Date().toISOString().slice(0, 10);
+                const day = Q.localDate();
                 const pretty = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
                 return `---\ndate: ${day}\ntags: daily\n---\n\n# ${pretty}\n\n## Focus\n\n- [ ] \n\n## Notes\n\n## Log\n\n`;
             }
         },
         {
             id: 'meeting', label: 'Meeting',
-            name: () => `Meeting ${new Date().toISOString().slice(0, 10)}`,
+            name: () => `Meeting ${Q.localDate()}`,
             body: () => `# Meeting — ${new Date().toLocaleDateString()}\n\n**Attendees:**\n\n**Decisions:**\n\n- \n\n**Action items:**\n\n- [ ] Owner: — Due: —\n`
         },
         {
@@ -3560,7 +3542,7 @@
         {
             id: 'reading', label: 'Reading notes',
             name: () => 'Reading — Untitled',
-            body: () => `---\ntype: reading\nstatus: in progress\n---\n\n# Reading: Untitled\n\n**Author:**\n**Started:** ${new Date().toISOString().slice(0, 10)}\n\n## Highlights\n\n> \n\n## Takeaways\n\n- \n`
+            body: () => `---\ntype: reading\nstatus: in progress\n---\n\n# Reading: Untitled\n\n**Author:**\n**Started:** ${Q.localDate()}\n\n## Highlights\n\n> \n\n## Takeaways\n\n- \n`
         },
         {
             id: 'diagram', label: 'Diagram note',

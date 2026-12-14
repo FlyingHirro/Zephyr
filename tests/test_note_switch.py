@@ -42,7 +42,7 @@ class BrowserHarness(unittest.TestCase):
     """A throwaway vault, an ephemeral port, a fresh Chromium session. Never the
     example vault: anything that touches the editor writes."""
 
-    def run_page(self, files, body, watch=("write_file", "save_canvas"), before=None):
+    def run_page(self, files, body, watch=("write_file", "save_canvas"), before=None, page_options=None):
         pw = playwright_module()
         server = load_harness()
         self.server = server          # a test body may point the harness elsewhere
@@ -62,7 +62,8 @@ class BrowserHarness(unittest.TestCase):
                 try:
                     with pw.sync_playwright() as driver:
                         browser = driver.chromium.launch()
-                        page = browser.new_page(viewport={"width": 1400, "height": 800})
+                        page = browser.new_page(**{"viewport": {"width": 1400, "height": 800},
+                                                   **(page_options or {})})
 
                         def record(req):
                             for cmd in watch:

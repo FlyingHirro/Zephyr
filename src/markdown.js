@@ -419,7 +419,8 @@
             .filter((t) => t.text)
             .map((t) => ({ file: '', line: 0, text: t.text, done: t.done, due: Q.dueDate(t.text) }));
         if (!tasks.length) return `<pre><code>${highlight(code)}</code></pre>`;
-        const today = new Date().toISOString().slice(0, 10);
+        // The local calendar day: toISOString() is UTC, a day off near midnight.
+        const today = Q.localDate ? Q.localDate() : new Date().toISOString().slice(0, 10);
         if (lang === 'calendar') return calendar(tasks, today, code);
         const cols = Q.kanbanColumns(tasks, today);
         const grid = [`<div class="embed-board" data-lang="${lang}">`];

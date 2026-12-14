@@ -867,24 +867,68 @@
         return m ? m[1] : '';
     }
 
+    // ---------- calendar dates ----------
+    // A task's date is a calendar day, not an instant. "Today" is read from the
+    // local clock's year, month and day; arithmetic happens on the calendar, never
+    // on milliseconds, so near midnight in UTC-08 or UTC+10, or across a daylight-
+    // saving change, the date is the one on the user's wall calendar.
+
+    const pad2 = (n) => String(n).padStart(2, '0');
+
+    function localDate(when) {
+        const d = when instanceof Date ? when : new Date(when === undefined ? Date.now() : when);
+        return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+    }
+
+    // `iso` plus `days` calendar days. Computed in UTC on purpose: a calendar date
+    // has no time zone, and UTC has no daylight-saving days of 23 or 25 hours.
+    function addDays(iso, days) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+        if (!m) return '';
+        const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + Number(days || 0)));
+        return `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}`;
+    }
+
     function daySlice(iso, from, days) {
-        const start = from;
-        const end = new Date(Date.parse(from) + days * 86400000).toISOString().slice(0, 10);
-        return iso >= start && iso <= end;
+        return iso >= from && iso <= addDays(from, days);
+    }
+
+    // Which column a task sits in today.
+    function kanbanColumnOf(t, today) {
+        const day = String(today || '').slice(0, 10);
+        if (t.done) return 'done';
+        const due = t.due || dueDate(t.text);
+        if (!due) return 'backlog';
+        if (due < day) return 'overdue';
+        if (due === day) return 'today';
+        if (daySlice(due, day, 7)) return 'upcoming';
+        return 'backlog';
+    }
+
+    // What dropping a card on a column means, defined once. `null` means nothing
+    // changes: a card dropped back into its own column keeps its date (a task due
+    // tomorrow stays due tomorrow in Upcoming). Otherwise `done` is the box and
+    // `due` the date: a date sets it, '' removes it, undefined leaves it alone.
+    //   Overdue  -> open, due yesterday
+    //   Today    -> open, due today
+    //   Upcoming -> open, due in three days
+    //   Backlog  -> open, no date
+    //   Done     -> ticked, date kept
+    function boardMove(t, column, today) {
+        if (kanbanColumnOf(t, today) === column) return null;
+        switch (column) {
+            case 'overdue': return { done: false, due: addDays(today, -1) };
+            case 'today': return { done: false, due: addDays(today, 0) };
+            case 'upcoming': return { done: false, due: addDays(today, 3) };
+            case 'backlog': return { done: false, due: '' };
+            case 'done': return { done: true, due: undefined };
+            default: return null;
+        }
     }
 
     function kanbanColumns(tasks, today) {
-        const day = String(today || '').slice(0, 10);
         const cols = { overdue: [], today: [], upcoming: [], backlog: [], done: [] };
-        for (const t of tasks || []) {
-            if (t.done) { cols.done.push(t); continue; }
-            const due = t.due || dueDate(t.text);
-            if (!due) { cols.backlog.push(t); continue; }
-            if (due < day) cols.overdue.push(t);
-            else if (due === day) cols.today.push(t);
-            else if (daySlice(due, day, 7)) cols.upcoming.push(t);
-            else cols.backlog.push(t);
-        }
+        for (const t of tasks || []) cols[kanbanColumnOf(t, today)].push(t);
         for (const col of Object.values(cols)) {
             col.sort((a, b) => (a.due || '') < (b.due || '') ? -1 : (a.due || '') > (b.due || '') ? 1 : 0);
         }
@@ -907,6 +951,6 @@
         folderColors, setFolderColor, clearFolderColor, resetFolderColors,
         tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR,
         META_NAME_KEY, metaValue, metaSort, metaFilter, metaColumns, vaultFolders,
-        KANBAN_COLUMNS, dueDate, daySlice, kanbanColumns
+        KANBAN_COLUMNS, dueDate, daySlice, kanbanColumns, kanbanColumnOf, boardMove, localDate, addDays
     };
 })();

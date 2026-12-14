@@ -21,6 +21,7 @@ NODE_FILES = [
     "tests/graph.test.mjs",
     "tests/markdown.test.mjs",
     "tests/qol.test.mjs",
+    "tests/dates.test.mjs",
 ]
 
 # Claims that must exist in the suites, so a deleted check cannot pass silently.
@@ -44,6 +45,13 @@ REQUIRED = {
         "a write that lands while newer keystrokes exist re-arms autosave",
         "throwing a draft away keeps the document open and savable",
         "a flush reports a rejected write instead of throwing",
+    ],
+    "tests/dates.test.mjs": [
+        # P1.4: local calendar days, one table of board rules.
+        "UTC-08: half past eleven at night is still today, not tomorrow",
+        "UTC+10: half past midnight is already today, not yesterday",
+        "a daylight-saving change does not skip or repeat a day",
+        "a card dropped back into its own column changes nothing",
     ],
     "tests/canvas.test.mjs": [
         "a field the editor does not draw survives the round trip",
