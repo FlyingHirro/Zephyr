@@ -22,6 +22,7 @@ NODE_FILES = [
     "tests/markdown.test.mjs",
     "tests/qol.test.mjs",
     "tests/dates.test.mjs",
+    "tests/ipc.test.mjs",
 ]
 
 # Claims that must exist in the suites, so a deleted check cannot pass silently.
@@ -45,6 +46,11 @@ REQUIRED = {
         "a write that lands while newer keystrokes exist re-arms autosave",
         "throwing a draft away keeps the document open and savable",
         "a flush reports a rejected write instead of throwing",
+    ],
+    "tests/ipc.test.mjs": [
+        # P2.3: the page's one door to the backend.
+        "a conflict reaches the UI intact",
+        "a string rejection (Tauri) becomes an IpcError with the backend text",
     ],
     "tests/dates.test.mjs": [
         # P1.4: local calendar days, one table of board rules.
