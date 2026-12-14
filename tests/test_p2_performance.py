@@ -321,5 +321,35 @@ class TreeTest(BrowserHarness):
         self.run_page({"Alpha.md": b"a\n", "Bravo.md": b"b\n", "Charlie.md": b"c\n"}, body)
 
 
+class BoardMoveTest(BrowserHarness):
+    """P2.3, before the board moved to src/views/kanban.js: one move is one task
+    edit, of the task that was dragged, and nothing else in the file changes.
+    The board's own checks (BoardDateTest, LongListTest, WideBoardTest) cover
+    its dates, paging and width."""
+
+    NOTE = b"# Chores\r\n\r\n- [ ] first\r\n- [ ] second\r\n  - [ ] nested third\r\ntrailing text"
+
+    def test_one_drag_is_one_edit_of_one_line(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Chores")).to_have_count(1)
+            page.keyboard.press("Control+Shift+g")
+            card = page.locator(".board-card", has_text="second")
+            expect(card).to_have_count(1)
+            card.drag_to(page.locator(".board-col[data-col='done']"))
+            expect(page.locator(".board-col[data-col='done'] .board-card", has_text="second")).to_have_count(1)
+            page.wait_for_timeout(400)
+            edits = [args for cmd, args in self.requests if cmd == "apply_task_edit"]
+            self.assertEqual(len(edits), 1, edits)
+            self.assertEqual(edits[0]["line"], 4)
+            self.assertEqual(edits[0]["expectedText"], "second")
+            self.assertEqual((root / "Chores.md").read_bytes(), self.NOTE.replace(b"- [ ] second", b"- [x] second"))
+            # The other cards are where they were.
+            expect(page.locator(".board-col[data-col='backlog'] .board-card")).to_have_count(2)
+            # Clicking a card still opens its note at the task's line.
+            page.locator(".board-card", has_text="first").click()
+            expect(page.locator("#current-file")).to_have_text("Chores")
+
+        self.run_page({"Chores.md": self.NOTE}, body, watch=("apply_task_edit",))
+
 if __name__ == "__main__":
     unittest.main()

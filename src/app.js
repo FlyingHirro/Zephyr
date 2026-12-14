@@ -42,7 +42,6 @@
         canvases: [],      // canvas files in the vault, from list_canvas
         tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
         tasksShown: 300,   // rows the Tasks panel draws before "Show more"
-        boardShown: {},    // cards drawn per board column, past the first page
         panelPeek: false,  // right panel shown in full preview after a #tag click
         meta: null,        // database rows from get_folder_metadata
         metaFolder: '',    // folder the database view is narrowed to ('' = whole vault)
@@ -484,7 +483,7 @@
         state.metaFilter = '';
         state.tagFilter = null;
         state.tasksShown = LIST_PAGE;
-        state.boardShown = {};
+        board.reset();
         graphTag = null;
         keptDrafts = [];
         assetUrls.clear();
@@ -3063,94 +3062,16 @@
     // a day off for anyone east or west of Greenwich near midnight.
     const todayIso = () => Q.localDate();
 
-    function renderBoard() {
-        const scroll = boardView.scrollLeft;
-        boardView.textContent = '';
-        if (!state.index) { boardView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
-        const tasks = state.index.tasks || [];
-        const today = todayIso();
-        const cols = Q.kanbanColumns(tasks, today);
-
-        const bar = el('div', 'board-bar');
-        bar.appendChild(el('span', 'board-title', 'Kanban'));
-        bar.appendChild(el('span', 'sub', `${tasks.length} tasks · ${today}`));
-        bar.appendChild(el('span', 'sub', 'drag a card between columns'));
-        bar.appendChild(wideChip());
-        const hint = el('span', 'board-scroll-hint hidden', 'more columns → scroll sideways, or drag a card to the edge');
-        bar.appendChild(hint);
-        boardView.appendChild(bar);
-
-        const grid = el('div', 'board-grid');
-        for (const col of Q.KANBAN_COLUMNS) {
-            const cellEl = el('div', 'board-col tone-' + col.tone);
-            cellEl.dataset.col = col.id;
-            const head = el('div', 'board-head');
-            head.appendChild(el('span', undefined, col.label));
-            head.appendChild(el('span', 'board-count', String(cols[col.id].length)));
-            cellEl.appendChild(head);
-            const body = el('div', 'board-body');
-            const list = cols[col.id];
-            if (!list.length) body.appendChild(el('div', 'empty-note', 'Nothing here'));
-            // A column of thousands is drawn a page at a time; the count above is
-            // the real one.
-            const shown = state.boardShown[col.id] || LIST_PAGE;
-            for (const t of list.slice(0, shown)) body.appendChild(boardCard(t));
-            if (list.length > shown) {
-                const more = chipButton(`Show ${Math.min(LIST_PAGE, list.length - shown)} more`, false, () => {
-                    state.boardShown[col.id] = shown + LIST_PAGE;
-                    renderBoard();
-                }, `${list.length - shown} more cards in this column`);
-                more.classList.add('list-more');
-                body.appendChild(more);
-            }
-            cellEl.appendChild(body);
-            cellEl.addEventListener('dragover', (ev) => { ev.preventDefault(); cellEl.classList.add('drop-on'); });
-            cellEl.addEventListener('dragleave', () => cellEl.classList.remove('drop-on'));
-            cellEl.addEventListener('drop', async (ev) => {
-                ev.preventDefault();
-                cellEl.classList.remove('drop-on');
-                const path = ev.dataTransfer.getData('text/plain');
-                const line = Number(ev.dataTransfer.getData('text/zephyr-line') || 0);
-                if (!path || !line) return;
-                await moveTask(path, line, col.id);
-            });
-            grid.appendChild(cellEl);
-        }
-        boardView.appendChild(grid);
-        boardView.scrollLeft = scroll;
-        // Columns that do not fit are said to exist, not silently cut off.
-        requestAnimationFrame(() => hint.classList.toggle('hidden', grid.scrollWidth <= boardView.clientWidth + 1));
-    }
-
-    // While a card is dragged, holding it near the left or right edge scrolls the
-    // board, so every column can be reached in one drag.
-    boardView.addEventListener('dragover', (ev) => {
-        const box = boardView.getBoundingClientRect();
-        const edge = 56;
-        if (ev.clientX < box.left + edge) boardView.scrollLeft -= 18;
-        else if (ev.clientX > box.right - edge) boardView.scrollLeft += 18;
+    // The board itself is src/views/kanban.js; this side owns what a click or a
+    // drop does.
+    const board = window.ZephyrKanban.create(boardView, {
+        el, chipButton, baseName,
+        barExtras: () => [wideChip()],
+        onOpen: (t) => navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); }),
+        onMove: (path, line, column) => moveTask(path, line, column),
+        page: LIST_PAGE,
     });
-
-    function boardCard(t) {
-        const due = t.due || Q.dueDate(t.text);
-        const card = el('div', 'board-card' + (t.done ? ' done' : ''));
-        card.draggable = true;
-        card.appendChild(el('div', 'board-card-text', t.text || '(empty task)'));
-        const foot = el('div', 'board-card-foot');
-        if (due) foot.appendChild(el('span', 'board-due', `📅 ${due}`));
-        foot.appendChild(el('span', 'sub', baseName(t.file)));
-        card.appendChild(foot);
-        card.title = `${t.file}:${t.line}`;
-        card.onclick = () => navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); });
-        card.addEventListener('dragstart', (ev) => {
-            ev.dataTransfer.setData('text/plain', t.file);
-            ev.dataTransfer.setData('text/zephyr-line', String(t.line));
-            ev.dataTransfer.effectAllowed = 'move';
-            card.classList.add('picked');
-        });
-        card.addEventListener('dragend', () => card.classList.remove('picked'));
-        return card;
-    }
+    function renderBoard() { board.render(state.index, todayIso()); }
 
     // Dragging a card is the same single operation: marker, date token, or both.
     // The card stays where it was when the edit does not land.

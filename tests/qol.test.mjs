@@ -2,7 +2,7 @@
 // No browser, no build step: run `node --test tests/`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
@@ -452,7 +452,13 @@ check('list rows quote the scale instead of inventing numbers',
 const mdSrc = readFileSync(fileURLToPath(new URL('../src/markdown.js', import.meta.url)), 'utf8');
 const classesOnScreen = new Set();
 for (const m of html.matchAll(/class="([^"]+)"/g)) for (const c of m[1].split(/\s+/)) classesOnScreen.add(c);
-for (const m of appSrc.matchAll(/el\('[a-z]+',\s*'([^']+)'/g)) for (const c of m[1].split(/\s+/)) classesOnScreen.add(c);
+// The views split out of app.js (src/views/*.js) build nodes the same way.
+const viewSrcs = readdirSync(fileURLToPath(new URL('../src/views/', import.meta.url)))
+    .filter((f) => f.endsWith('.js'))
+    .map((f) => readFileSync(fileURLToPath(new URL(`../src/views/${f}`, import.meta.url)), 'utf8'));
+for (const src of [appSrc, ...viewSrcs])
+    for (const m of src.matchAll(/el\('[a-z]+',\s*'([^']+)'/g)) for (const c of m[1].split(/\s+/)) classesOnScreen.add(c);
+check('the board view is among the scanned sources', viewSrcs.some((v) => v.includes("'board-card")));
 // markdown.js builds its classes in template strings; ${...} parts are dynamic.
 for (const m of mdSrc.matchAll(/class="([^"]+)"/g))
     for (const c of m[1].replace(/\$\{[^}]*\}/g, '').split(/\s+/)) classesOnScreen.add(c);

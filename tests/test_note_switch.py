@@ -56,6 +56,7 @@ class BrowserHarness(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(data)
             requests = []
+            self.requests = requests      # live: a test body can read what was sent so far
             with ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as http:
                 worker = Thread(target=http.serve_forever, daemon=True)
                 worker.start()
