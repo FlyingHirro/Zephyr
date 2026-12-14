@@ -237,6 +237,92 @@
         return scored.slice(0, cap);
     }
 
+    // ---------- note identity and link resolution ----------
+    // One rule, written three times on purpose: here, in lib.rs (LinkTable) and in
+    // the Python harness. tests/fixtures/link-resolution.json holds the cases all
+    // three must agree on, so the preview, the Links panel, the graph, backlinks
+    // and the CLI never disagree about where a link goes.
+
+    const NOTE_EXT = /\.md$/i;
+
+    // A note's identity: its vault-relative path with `/` separators, the one
+    // recognised extension dropped, case folded. A dot anywhere else is part of the
+    // title ("Release 1.2").
+    function noteKey(rel) {
+        return String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(NOTE_EXT, '').toLowerCase();
+    }
+
+    // What a link asks for, in the same shape. Anchors and aliases are already gone
+    // (wikiLinks strips them); this only tidies the path.
+    function linkKey(ident) {
+        let s = String(ident == null ? '' : ident).trim();
+        s = s.replace(/\\+$/, '');          // [[A\|B]] in a table leaves the escape behind
+        s = s.replace(/\\/g, '/');
+        while (s.startsWith('./')) s = s.slice(2);
+        s = s.replace(/^\/+/, '').trim();
+        return s.replace(NOTE_EXT, '').toLowerCase();
+    }
+
+    // The link targets in a note, as written: [[Note]], [[Note#Heading]],
+    // [[Note|alias]] and [[Note#Heading|alias]] all name "Note".
+    function wikiLinks(text) {
+        const out = [];
+        const src = String(text || '');
+        let cursor = 0;
+        for (;;) {
+            const open = src.indexOf('[[', cursor);
+            if (open < 0) break;
+            const close = src.indexOf(']]', open + 2);
+            if (close < 0) break;
+            const name = src.slice(open + 2, close).split(/[|#]/)[0].trim();
+            if (name) out.push(name);
+            cursor = close + 2;
+        }
+        return out;
+    }
+
+    // Candidates are ordered the same way everywhere: shallower first, then by key,
+    // then by path, compared as plain strings (no locale).
+    const byPlace = (a, b) => a.depth - b.depth || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+        || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+
+    // `relOf(path)` gives a file's vault-relative path. resolve(link) answers
+    // { path, candidates }: path is the note the link opens (null if none), and
+    // more than one candidate means the bare name was ambiguous - the page asks,
+    // the index and the CLI take the first.
+    function linkTable(files, relOf) {
+        const byKey = new Map(), byStem = new Map(), byPath = new Map(), all = [];
+        for (const f of files || []) {
+            const path = typeof f === 'string' ? f : f.path;
+            const key = noteKey(relOf(path));
+            const entry = { path, key, depth: key.split('/').length };
+            all.push(entry);
+            byPath.set(String(path).toLowerCase(), entry);
+            const held = byKey.get(key);
+            if (!held || byPlace(entry, held) < 0) byKey.set(key, entry);
+            const stem = key.slice(key.lastIndexOf('/') + 1);
+            if (!byStem.has(stem)) byStem.set(stem, []);
+            byStem.get(stem).push(entry);
+        }
+        for (const list of byStem.values()) list.sort(byPlace);
+        all.sort(byPlace);
+        const answer = (list) => ({ path: list.length ? list[0].path : null, candidates: list.map(e => e.path) });
+        function resolve(ident) {
+            const raw = String(ident == null ? '' : ident).trim();
+            const whole = byPath.get(raw.toLowerCase());
+            if (whole) return answer([whole]);
+            const key = linkKey(raw);
+            if (!key) return answer([]);
+            const exact = byKey.get(key);
+            if (exact) return answer([exact]);
+            // A bare name matches any note with that name; a partial path matches
+            // the end of a note path at a folder boundary.
+            if (!key.includes('/')) return answer(byStem.get(key) || []);
+            return answer(all.filter(e => e.key.endsWith('/' + key)));
+        }
+        return { resolve };
+    }
+
     // ---------- vault index queries ----------
 
     // Tags nest: #project matches #project/alpha. Same rule as the backend index.
@@ -546,6 +632,22 @@
         return now;
     }
 
+    // A renamed file keeps its place: in the recents, the pins and the remembered
+    // session, the old path becomes the new one. Returns what changed, for tests.
+    function renamePath(store, vault, from, to) {
+        if (!vault || !from || !to || from === to) return { recent: false, pinned: false, session: false };
+        const recent = recentPaths(store, vault);
+        const hadRecent = recent.includes(from);
+        if (hadRecent) store.set(vaultKey(vault, 'recent'), recent.map(p => (p === from ? to : p)).filter((p, i, a) => a.indexOf(p) === i));
+        const pinned = pins(store, vault);
+        const hadPin = pinned.has(from);
+        if (hadPin) { pinned.delete(from); pinned.add(to); store.set(vaultKey(vault, 'pins'), [...pinned]); }
+        const session = loadSession(store, vault);
+        const hadSession = !!(session && session.file === from);
+        if (hadSession) saveSession(store, vault, { ...session, file: to });
+        return { recent: hadRecent, pinned: hadPin, session: hadSession };
+    }
+
     function saveSession(store, vault, obj) {
         if (!vault) return;
         store.set(vaultKey(vault, 'session'), obj || {});
@@ -761,13 +863,13 @@
         findMatches, matchAround, replaceOne, replaceAll,
         lineBounds, caretPosition, lineOffset, selectionWords, scrollTopForLine,
         wrap, indentLines, outdentLines, toggleTaskAt,
-        linkRequest, completeLinks,
+        linkRequest, completeLinks, noteKey, linkKey, wikiLinks, linkTable,
         tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes, graphSubset,
         taskFilter, groupTasks, matchLines,
         hslHex, luminance, folderHash, normalizeColor, folderColorFor, folderList,
         THEMES, isTheme, nextTheme, graphPalette, canvasPalette, GRAPH_PALETTES, CANVAS_PALETTES,
         PANEL_LIMITS, clampPanelWidth, panelWidth,
-        createStore, loadPrefs, savePrefs, pushRecent, recentPaths, pins, togglePin,
+        createStore, loadPrefs, savePrefs, pushRecent, recentPaths, pins, togglePin, renamePath,
         saveSession, loadSession, readingTime,
         folderColors, setFolderColor, clearFolderColor, resetFolderColors,
         tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR,

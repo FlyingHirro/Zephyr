@@ -418,7 +418,7 @@
     // Wiki-links may name a subfolder ([[Projects/Alpha]]): keep the folder
     // parts, sanitize each segment, and let the backend create the directory.
     const joinVault = (name) => {
-        const parts = String(name).split(/[\\/]/)
+        const parts = String(name).replace(/\.md$/i, '').split(/[\\/]/)
             .map(s => s.trim().replace(/[:*?"<>|]/g, '').trim())
             .filter(Boolean);
         if (!parts.length) return null;
@@ -1134,11 +1134,7 @@
         inner.innerHTML = window.ZephyrMarkdown.parse(editor.value);
         preview.appendChild(inner);
         preview.querySelectorAll('.wikilink').forEach((a) => {
-            a.onclick = () => {
-                const hit = findNote(a.dataset.note);
-                if (!hit) { createNote(a.dataset.note); return; }
-                navigate(hit.path).then(() => jumpToAnchor(a.dataset.anchor));
-            };
+            a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
         });
         // A task box in the preview ticks the same operation the panel uses, against
         // the task text the index actually reported — not a line number alone.
@@ -1194,16 +1190,43 @@
             if (seg === '..') parts.pop();
             else if (seg && seg !== '.') parts.push(seg);
         }
-        const hit = findNote(parts.join('/')) || findNote(rel);
-        if (hit) navigate(hit.path);
-        else fail('No note matches the link: ' + href);
+        const near = resolveLink(parts.join('/'));
+        const hit = near.path ? near : resolveLink(rel);
+        if (!hit.path) { fail('No note matches the link: ' + href); return; }
+        pickNote(rel, hit.candidates).then((path) => { if (path) navigate(path); });
     }
 
-    function findNote(name) {
-        if (!state.index) return null;
-        const wanted = String(name).toLowerCase().replace(/\.md$/, '');
-        return state.index.files.find(f =>
-            baseName(f.name).toLowerCase() === wanted || relPath(f.path).toLowerCase() === wanted) || null;
+    // Every link click resolves through Q.linkTable, the rule lib.rs and the
+    // harness also follow (tests/fixtures/link-resolution.json), so the preview,
+    // the Links panel, the graph, backlinks and the CLI agree on where a link goes.
+    let linkTableFor = null, linkTableCache = null;
+    function resolveLink(name) {
+        if (!state.index) return { path: null, candidates: [] };
+        if (linkTableFor !== state.index) {
+            linkTableFor = state.index;
+            linkTableCache = Q.linkTable(state.index.files, relPath);
+        }
+        return linkTableCache.resolve(name);
+    }
+
+    // A bare name that several notes share is the user's call, not a guess.
+    async function pickNote(name, candidates) {
+        if (candidates.length < 2) return candidates[0] || null;
+        const body = el('div', undefined, `${candidates.length} notes are called “${name}”. Which one did you mean?`);
+        const action = await modalChoice('Which note?', body,
+            candidates.map((path) => ({ kind: 'open', path, label: relPath(path) })));
+        return action ? action.path : null;
+    }
+
+    // Open what a link names: the note, a choice between notes, or a new note when
+    // nothing matches.
+    async function openLink(name, anchor) {
+        const hit = resolveLink(name);
+        if (!hit.path) { await createNote(String(name).trim()); return; }
+        const path = await pickNote(String(name).trim(), hit.candidates);
+        if (!path) return;
+        const ok = await navigate(path);
+        if (ok && anchor) jumpToAnchor(anchor);
     }
 
     // One place decides what the middle panel shows: editor, preview, split,
@@ -1299,14 +1322,7 @@
     // ---------- links panel ----------
 
     function outgoingLinks(text) {
-        const names = [];
-        const re = /\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g;
-        let m;
-        while ((m = re.exec(text))) {
-            const name = m[1].trim();
-            if (name) names.push(name);
-        }
-        return names;
+        return Q.wikiLinks(text);
     }
 
     function renderLinks() {
@@ -1328,11 +1344,17 @@
         const names = outgoingLinks(editor.value);
         if (!names.length) out.appendChild(el('div', 'empty-note', 'This note links nowhere'));
         for (const name of names) {
-            const hit = findNote(name);
-            const row = el('div', 'link-item' + (hit ? '' : ' unresolved'));
-            row.appendChild(icon(hit ? 'i-link' : 'i-plus'));
+            const hit = resolveLink(name);
+            const row = el('div', 'link-item' + (hit.path ? '' : ' unresolved'));
+            row.appendChild(icon(hit.path ? 'i-link' : 'i-plus'));
             row.appendChild(el('span', undefined, name));
-            row.onclick = () => { hit ? navigate(hit.path) : createNote(name); };
+            if (hit.candidates.length > 1) {
+                row.appendChild(el('span', 'sub', `${hit.candidates.length} notes`));
+                row.title = 'Several notes have this name: ' + hit.candidates.map(relPath).join(', ');
+            } else if (hit.path) {
+                row.title = relPath(hit.path);
+            }
+            row.onclick = () => { openLink(name); };
             out.appendChild(row);
         }
         const backlinks = state.index.backlinks[state.file] || [];
@@ -1421,9 +1443,9 @@
                 onOpen: (target) => {
                     const text = String(target);
                     if (/^(https?:|mailto:)/i.test(text)) { invoke('open_external', { url: text }).catch(fail); return; }
-                    const hit = findNote(text.replace(/\.md$/, ''));
-                    if (hit) navigate(hit.path);
-                    else fail(`No note named ${text} in this vault.`);
+                    const hit = resolveLink(text);
+                    if (!hit.path) { fail(`No note named ${text} in this vault.`); return; }
+                    pickNote(text, hit.candidates).then((path) => { if (path) navigate(path); });
                 },
                 onLabel: (edge) => ask('Edge label', edge.label || '', 'Save').then((text) => {
                     if (text === null) return;
@@ -3100,7 +3122,10 @@
         if (!name || !state.file || name === baseName(state.file)) return;
         const session = docs.current(state.file);
         if (!session) return;
-        const withExt = name.includes('.') ? name : name + (state.canvas ? '.canvas' : '.md');
+        // The backend keeps the document's own extension: "Release 1.2" stays a note,
+        // and typing ".canvas" on a note is refused instead of converting it.
+        const oldPath = state.file;
+        const inbound = (state.index && state.index.backlinks[oldPath]) || [];
         lockEditor(true);
         try {
             docs.clearFlush(session);
@@ -3118,13 +3143,20 @@
                 refreshSaveBadge();
                 return;
             }
-            const path = await invoke('rename_note', { path: state.file, newName: withExt });
+            const path = await invoke('rename_note', { path: state.file, newName: name });
             docs.close(session.path);
             state.file = null;
             state.canvas = null;
-            Q.pushRecent(store, state.root, path);
-            await navigate(path);
+            // Recents, pins and the remembered session follow the file; the asset
+            // cache is keyed by the note's folder, which a rename keeps.
+            Q.renamePath(store, state.root, oldPath, path);
             await refresh(true);
+            await navigate(path);
+            // Inbound links are left as written: rewriting other notes is a separate,
+            // previewed operation, not a side effect of renaming this one.
+            const now = (state.index && state.index.backlinks[path]) || [];
+            const still = inbound.filter((p) => p !== oldPath && !now.includes(p));
+            if (still.length) notice(`${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`);
         } catch (e) { fail(e); }
         finally { lockEditor(false); }
     }
