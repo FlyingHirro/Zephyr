@@ -9,7 +9,7 @@
 
 This is a proposed work plan. Links point to the reviewed revision so the evidence stays readable after the code moves.
 
-**Local status after the second review round.** The branch carries the fixes the second review asked for; `master` is still untouched at `b31aae4`. Every P0 box below is ticked except two, which no local suite can close: the native window-close and keyboard-quit check (the app defers `CloseRequested` and keeps the window open until the page has authorised a close, but that has to be watched in a packaged build), and the native Windows/Linux replacement review with its validation-to-replacement race.
+**Status, 13 December 2026.** P0 is merged into `master` (through `78383fa`, which closed the fourth review's findings). P1 is on the `p1-workflows` branch, one commit per work item (P1.1–P1.5); see [what P1 changed](#what-p1-changed-and-the-check-that-catches-it). Every P0 box below is ticked except two, which no local suite can close: the native window-close and keyboard-quit check (the app defers `CloseRequested` and keeps the window open until the page has authorised a close, but that has to be watched in a packaged build), and the native Windows/Linux replacement review with its validation-to-replacement race.
 
 Evidence behind the ticked boxes, measured on the current code: `node --test tests/*.test.mjs` (462 checks), `cargo test --locked --lib` (56 tests), `python -m unittest discover -s tests` (66 tests: the harness mirror, the reliability checks in `tests/test_reliability_ipc.py`, the Chromium layout checks, the Chromium regression checks in `tests/test_note_switch.py`, `tests/test_node_suites.py` which runs the Node suites, and `tests/test_tauri_manifests.py` which reads the capability, the config and the command list the page invokes). Three manifest checks skip on a clean checkout with a reason, because `src-tauri/gen/schemas` is generated and gitignored.
 
@@ -30,6 +30,25 @@ Evidence behind the ticked boxes, measured on the current code: `node --test tes
 | `node --test tests/` failed on a clean checkout, and three manifest tests needed generated files | The runner names the five suites; the schema checks skip with a reason until the backend is built | `tests/test_node_suites.py`, `tests/test_tauri_manifests.py` |
 
 **Not claimed as done.** Native behaviour on Windows and Linux — the replacement race, a packaged window close and keyboard quit — is unverified on this machine: there is no packaged build to watch. The close guard and the canvas-creation guard are covered by Rust unit tests and by the harness, not by a real window.
+
+
+## What P1 changed, and the check that catches it
+
+Measured on the `p1-workflows` branch: `cargo test --lib` (62 tests), `node --test tests/*.test.mjs` (514 checks, including the new `tests/dates.test.mjs`), and `python -m unittest discover -s tests` (99 tests, the Chromium checks included; run with Playwright 1.65.2 against its cached Chromium). Each browser check below was also run against the code before its fix, and failed there.
+
+| Item | Now | Caught by |
+|---|---|---|
+| P1.1 `[[Projects/Gamma]]` tried to create an existing note; `[[Gamma]]` could pick the wrong one | One resolver written three times (`qol.js` `linkTable`, `lib.rs` `LinkTable`, the harness), pinned to one fixture: exact vault path, then bare name, then a partial path at a folder boundary. The page asks when a bare name is ambiguous; the CLI lists the candidates and refuses | `tests/fixtures/link-resolution.json` (run by all three), `LinkResolutionTest` (Chromium) |
+| P1.1 Renaming to `Release 1.2` made an extension-less file that left the tree | The extension comes from the document; typing the other type's extension is refused; a collision changes nothing; recents, pins and the session follow the file | `a_rename_keeps_the_documents_type_and_the_dots_in_its_title`, `RenameTest` (Chromium) |
+| P1.2 An outside rename with the same mtime left the index stale | The freshness probe compares the whole path set with mtime and size; a change counter replaces the dirty flag, so a change during a scan is never cleared by it | `an_outside_rename_that_keeps_the_mtime_is_seen`, `a_change_during_a_scan_is_not_cleared_by_that_scan`, `ExternalChangeTest` (Chromium) |
+| P1.2 A late reply from vault A could land in vault B | Refreshes are single-flight with one follow-up pass; replies for a vault that is no longer open are dropped; a sync asked for under a dialog runs when it closes | `test_a_late_answer_from_the_old_vault_never_fills_the_new_one`, `test_a_change_seen_while_a_dialog_is_open_lands_when_it_closes` |
+| P1.3 The filter lost focus after one letter; folders were blank; rows did not open the editor | The table is a shell built once; folders come from note paths; numeric columns sort as numbers, empties last; loading has idle/loading/ready/failed states with Retry | `DatabaseViewTest` (Chromium), `a numeric column sorts 2, 10, then the empties` |
+| P1.4 Dates were UTC; moving a done card to Today kept it ticked | `Q.localDate` and calendar arithmetic; board moves defined once in `Q.boardMove`; dropping a card into its own column changes nothing | `tests/dates.test.mjs` (UTC−08, UTC+10, a New York DST change), `BoardDateTest` (Chromium in Los Angeles and Brisbane) |
+| P1.5 The title got 0 px at 1100 × 720; buttons sat under the right panel | Container queries on the pane; an overflow menu lists exactly the hidden actions; rows are keyboard reachable; a Full width option for the board and table | `HeaderLayoutTest` (four sizes × unsaved, failed save, widest bars, 125 % zoom, keyboard), `WideBoardTest` |
+
+Two bugs turned up while testing P1.5 and are fixed with it: Esc never left the table or the board, and dismissing a failed Ctrl+S left the badge at "Unsaved".
+
+**Not claimed as done.** Every P1 browser check ran in Chromium against the Python harness, not in a packaged build: the native WebViews (WebKitGTK, WebView2), the real `notify` watcher and real IME input are unverified. Inbound links are deliberately **not** rewritten on rename (see P1.1).
 
 
 ## Where to start
@@ -358,13 +377,13 @@ Compare parsed JSON for untouched fields after an intentional edit. When opening
 **Trace.** The [frontend resolver](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L694-L699) removes the extension from the requested identifier while [relPath](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L335-L349) retains it on file paths. The [Rust index](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L723-L756) uses a different key. [Frontend rename](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2362-L2374) and [Rust rename](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1110-L1141) both treat any dot as an extension.
 
 
-- [ ] Define one canonical relative key. Normalize separators and the recognized trailing extension consistently. Prefer exact vault-relative paths, then unambiguous bare names. Offer a picker for ambiguous bare names.
+- [x] Define one canonical relative key. Normalize separators and the recognized trailing extension consistently. Prefer exact vault-relative paths, then unambiguous bare names. Offer a picker for ambiguous bare names.
 
-- [ ] Reuse the same resolution result for preview clicks, the Links panel, graph, backlinks and CLI. Keep heading anchors and aliases separate from file lookup.
+- [x] Reuse the same resolution result for preview clicks, the Links panel, graph, backlinks and CLI. Keep heading anchors and aliases separate from file lookup. *(The same rule in three languages, held to one fixture file, rather than one shared result.)*
 
-- [ ] Derive the destination extension from the original document type. Preserve dots in the title. Reject collisions without changing the old name. Prevent accidental conversion between Markdown and canvas.
+- [x] Derive the destination extension from the original document type. Preserve dots in the title. Reject collisions without changing the old name. Prevent accidental conversion between Markdown and canvas.
 
-- [ ] Update the selected path, remembered session, pins, recents and cache after a successful rename. Decide separately whether inbound links should be rewritten. Preview any multi-file rewrite before applying it.
+- [x] Update the selected path, remembered session, pins, recents and cache after a successful rename. Decide separately whether inbound links should be rewritten. Preview any multi-file rewrite before applying it. *(Decided: inbound links are not rewritten; the page says how many notes still link to the old name. A previewed rewrite is left for its own change.)*
 
 
 **Done when** `[[Projects/Gamma]]`, `[[Projects/Gamma.md]]` and `[[Projects/Gamma#Plan|Work]]` find the existing note. With both `Gamma.md` and `Projects/Gamma.md`, the root-relative match wins for `[[Gamma]]`. Renaming to `Release 1.2` produces `Release 1.2.md`, survives reopening and leaves no file at the old path.
@@ -376,13 +395,13 @@ Compare parsed JSON for untouched fields after an intentional edit. When opening
 **Observed.** After renaming Alpha outside the harness without changing content or modification time, the cached index still returned Alpha. The [freshness check](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L836-L874) checks file count and timestamps relative to scan start. An unchanged count and older timestamps do not prove the path set is unchanged.
 
 
-- [ ] Compare canonical relative paths and per-file metadata against the previous snapshot. Invalidate old and new paths on rename. A full refresh is an acceptable first implementation when an event is ambiguous.
+- [x] Compare canonical relative paths and per-file metadata against the previous snapshot. Invalidate old and new paths on rename. A full refresh is an acceptable first implementation when an event is ambiguous. *(Full refresh.)*
 
-- [ ] Give each vault a change counter. If a filesystem change arrives during a scan, retain the invalidation and schedule another pass. Avoid clearing a newer change flag when an older build finishes.
+- [x] Give each vault a change counter. If a filesystem change arrives during a scan, retain the invalidation and schedule another pass. Avoid clearing a newer change flag when an older build finishes.
 
-- [ ] Coordinate [watch events](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1915-L1959), [frontend refresh](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L375-L395) and [fallback polling](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2821-L2841). Coalesce duplicate requests and retry deferred work after a modal closes.
+- [x] Coordinate [watch events](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L1915-L1959), [frontend refresh](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L375-L395) and [fallback polling](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2821-L2841). Coalesce duplicate requests and retry deferred work after a modal closes.
 
-- [ ] Invalidate metadata rows when the vault or index revision changes. An open board or database needs updates even when no note is selected.
+- [x] Invalidate metadata rows when the vault or index revision changes. An open board or database needs updates even when no note is selected.
 
 
 **Done when** a rename with preserved mtime, a delete-plus-create with unchanged file count and an edit during a scan all converge on the real file set without restarting. A delayed response from vault A must never populate vault B.
@@ -397,15 +416,15 @@ Compare parsed JSON for untouched fields after an intentional edit. When opening
 **Start here.** [Table rendering](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L1944-L2007) · [Row clicks](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2009-L2045) · [Folder helper](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/qol.js#L395-L404) · [Sort helper](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/qol.js#L680-L691) · [Rust note fields](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src-tauri/src/lib.rs#L60-L71)
 
 
-- [ ] Create the filter once. Update the results and count without replacing the focused input. Preserve selection and IME composition.
+- [x] Create the filter once. Update the results and count without replacing the focused input. Preserve selection and IME composition. *(The input is never replaced; focus is tested, a real IME is not.)*
 
-- [ ] Navigate through the shared document transition. Show the editor on success and retain enough table state to return to the same filter and sort.
+- [x] Navigate through the shared document transition. Show the editor on success and retain enough table state to return to the same filter and sort.
 
-- [ ] Build folder choices from a complete set of paths or metadata rows with a populated `folder` field. The current index entries lack that field. Give the root an explicit label and avoid duplicate blank buttons.
+- [x] Build folder choices from a complete set of paths or metadata rows with a populated `folder` field. The current index entries lack that field. Give the root an explicit label and avoid duplicate blank buttons.
 
-- [ ] Sort recognized numeric properties numerically. Keep empty values last in both directions and use a deterministic path tie-breaker. Document the column limit or add a column chooser.
+- [x] Sort recognized numeric properties numerically. Keep empty values last in both directions and use a deterministic path tie-breaker. Document the column limit or add a column chooser. *(Eight columns; the rest are named in a "+N more fields" note and still filter.)*
 
-- [ ] Replace the [failed load → null → render → load](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L1916-L1948) cycle with explicit loading, empty, failed and ready states. Offer a retry button.
+- [x] Replace the [failed load → null → render → load](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L1916-L1948) cycle with explicit loading, empty, failed and ready states. Offer a retry button.
 
 
 **Done when** typing Beta without refocusing works, Projects lists its descendants, opening a result shows its editor, and a numeric column sorts `2, 10, empty` ascending and `10, 2, empty` descending. A failed metadata call stops after one request until retry.
@@ -417,9 +436,9 @@ Compare parsed JSON for untouched fields after an intentional edit. When opening
 **Observed.** Dragging a completed task to Today wrote a due date but kept the checked marker. The card stayed in Done. Source inspection also shows [local date math followed by UTC conversion](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2053-L2067), which can shift the date near midnight.
 
 
-- [ ] Use local calendar components for Today, template dates, daily filenames and Insert Today. Keep timestamps for machine events separate from date-only task values.
+- [x] Use local calendar components for Today, template dates, daily filenames and Insert Today. Keep timestamps for machine events separate from date-only task values.
 
-- [ ] Define each board action once. Suggested rules follow the existing [board UI](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2130-L2150) and [column classification](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/qol.js#L741-L752).
+- [x] Define each board action once. Suggested rules follow the existing [board UI](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/app.js#L2130-L2150) and [column classification](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/qol.js#L741-L752).
 
 
 | Destination | Completed | Due date |
@@ -437,9 +456,9 @@ Compare parsed JSON for untouched fields after an intentional edit. When opening
 | Done | Yes | Preserve existing date |
 
 
-- [ ] Do nothing when a card is dropped back into its current column. A task due tomorrow should keep that date if it remains in Upcoming.
+- [x] Do nothing when a card is dropped back into its current column. A task due tomorrow should keep that date if it remains in Upcoming.
 
-- [ ] Test local midnight in UTC−08 and UTC+10 and a daylight-saving transition. Verify board labels, saved tokens and daily filenames agree after reopening.
+- [x] Test local midnight in UTC−08 and UTC+10 and a daylight-saving transition. Verify board labels, saved tokens and daily filenames agree after reopening. *(Board labels and saved tokens in Chromium; daily filenames through the same `Q.localDate`, unit-tested.)*
 
 
 ### P1.5 — Give the filename and save status room
@@ -451,15 +470,15 @@ At the configured [1100 × 720 window size](https://github.com/FlyingHirro/Zephy
 **Start here.** [Header markup](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/index.html#L67-L92) · [Header CSS](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/style.css#L299-L332) · [Board grid](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/src/style.css#L1139-L1147) · [Layout tests](https://github.com/FlyingHirro/Zephyr/blob/b31aae48147a75b063e3dc7818fc69843731427c/dev/layout-check.py#L40-L78)
 
 
-- [ ] Reserve space for a recognizable filename and save or conflict status. Keep only frequent actions visible at narrow pane widths. Move secondary and destructive actions to a keyboard-accessible overflow menu.
+- [x] Reserve space for a recognizable filename and save or conflict status. Keep only frequent actions visible at narrow pane widths. Move secondary and destructive actions to a keyboard-accessible overflow menu.
 
-- [ ] Base layout changes on the actual editor pane width. Resizing a sidebar can break the header without changing the window width.
+- [x] Base layout changes on the actual editor pane width. Resizing a sidebar can break the header without changing the window width.
 
-- [ ] Give the board and database a full-width option. If horizontal scrolling is intentional, make the affordance visible and every column reachable while dragging.
+- [x] Give the board and database a full-width option. If horizontal scrolling is intentional, make the affordance visible and every column reachable while dragging.
 
-- [ ] Use native buttons or equivalent keyboard behavior for actionable rows. Give icon-only controls accessible names and visible focus states.
+- [x] Use native buttons or equivalent keyboard behavior for actionable rows. Give icon-only controls accessible names and visible focus states.
 
-- [ ] Test 760 × 480, 1100 × 720, 1280 × 720 and 1440 × 900 with a loaded document, a long filename, a dirty state, a conflict and resized sidebars. Include keyboard-only navigation and increased text size.
+- [x] Test 760 × 480, 1100 × 720, 1280 × 720 and 1440 × 900 with a loaded document, a long filename, a dirty state, a conflict and resized sidebars. Include keyboard-only navigation and increased text size. *(In Chromium; the native WebViews are still to be measured.)*
 
 
 **Done when** each visible button’s center hits the intended control, the title has usable width, status text does not overlap actions, and every hidden action is available in the overflow menu. Extend the current layout suite with a real open document. A check that an element exists cannot catch a zero-width title.
