@@ -1,7 +1,7 @@
 """The P1 workflow checks, in a real browser against the dev IPC harness.
 
-Each class is one "Done when" line of ZEPHYR_RELIABILITY_REVAMP.md, P1. Shares the
-throwaway-vault harness of tests/test_note_switch.py. Needs playwright plus Chromium.
+Each class is one "Done when" line of the P1 roadmap (the reliability roadmap,
+removed in 70f5ffb; see git history). Shares the throwaway-vault harness of tests/test_note_switch.py. Needs playwright plus Chromium.
 
 Run: python tests/test_p1_workflows.py   (or: python -m unittest discover -s tests)
 """
