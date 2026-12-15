@@ -1,7 +1,8 @@
 // Zephyr Graph — tiny force-directed canvas renderer, no dependencies.
 // The layout lives in world coordinates and the camera is separate from it:
-// drag empty space to pan, wheel to zoom, double-click (or 0) to frame the
-// whole graph, drag a node to move it, click a node to open its note.
+// drag empty space to pan, wheel to zoom, double-click empty space (or 0) to
+// frame the whole graph, drag a node to move it, click a node to focus it and
+// double-click a node to open its note.
 (function () {
     'use strict';
 
@@ -50,6 +51,9 @@
         edge: 'rgba(139, 154, 171, 0.22)', edgeLit: 'rgba(86, 203, 184, 0.75)',
         node: 'rgba(139, 154, 171, 0.55)', nodeLit: '#9ad6cf', active: '#56cbb8',
         unresolved: 'rgba(240, 181, 100, 0.45)', unresolvedEdge: 'rgba(240, 181, 100, 0.6)',
+        // A focused note pushes the rest of the vault into the background; these
+        // are the faded colours, so the focus reads as depth rather than a repaint.
+        nodeDim: 'rgba(139, 154, 171, 0.16)', edgeDim: 'rgba(139, 154, 171, 0.07)',
         text: 'rgba(219, 227, 234, 0.75)', textLit: '#56cbb8',
         tip: 'rgba(20, 26, 33, 0.9)', tipText: '#dbe3ea', tipMuted: 'rgba(219, 227, 234, 0.6)'
     };
@@ -59,6 +63,12 @@
     function create(canvas, onSelect, sim) {
         const ctx = canvas.getContext('2d');
         let nodes = [], edges = [], byId = new Map(), active = null, hover = null;
+        // The clicked note. While it is held every other note fades and its own
+        // name is drawn in full; the selection ends on a click on empty space,
+        // on Escape, or when the node itself leaves the graph.
+        let selected = null;
+        // How many notes the last draw() faded, for probes and tests.
+        let dimmedDrawn = 0;
         let order = [], simEdges = [], indexById = new Map(), needsSeed = false;
         // Each backend request carries a ticket; `inflight` is the ticket being
         // waited for, 0 when none is. pause() and a fresh seed move on to a new
@@ -154,6 +164,8 @@
             // Rebuilt once per data change, not once per frame: step() and draw()
             // both look nodes up by id, and 380 allocations per frame is a stutter.
             byId = new Map(nodes.map(x => [x.id, x]));
+            // A focus on a note that is no longer drawn is no focus at all.
+            if (selected && !byId.has(selected.id)) selected = null;
             // The Rust layout runs in the order we draw: ids, flat index pairs, and
             // the positions it already has, so a refresh nudges instead of scattering.
             order = nodes.map(n => n.id);
@@ -360,8 +372,12 @@
             ctx.clearRect(0, 0, W, H);
             ctx.fillStyle = theme.bg;
             ctx.fillRect(0, 0, W, H);
-            const focusId = hover ? hover.id : active;
+            const focusId = hover ? hover.id : (selected ? selected.id : active);
             const focusSet = focusId ? neighborsOf(focusId) : null;
+            // Fading belongs to the click, not to a cursor passing through: hover
+            // lights a neighbourhood, a selection dimms everything else.
+            const dim = !!selected;
+            dimmedDrawn = 0;
 
             ctx.lineWidth = 1;
             for (const e of edges) {
@@ -369,7 +385,7 @@
                 if (!a || !b) continue;
                 const p1 = toScreen(a.x, a.y), p2 = toScreen(b.x, b.y);
                 const lit = focusId && (e.from === focusId || e.to === focusId);
-                ctx.strokeStyle = lit ? theme.edgeLit : theme.edge;
+                ctx.strokeStyle = lit ? theme.edgeLit : (dim ? theme.edgeDim : theme.edge);
                 ctx.beginPath();
                 ctx.moveTo(p1.x, p1.y);
                 ctx.lineTo(p2.x, p2.y);
@@ -390,9 +406,12 @@
                 // A folder colour keeps its identity when hovered; the lit ring says
                 // "this one is under the cursor" instead of repainting it teal.
                 ctx.fillStyle = isActive ? theme.active
+                    : lit ? theme.nodeLit
+                    : dim ? theme.nodeDim
                     : p.unresolved ? theme.unresolved
                     : (opts.folderColors && p.color) ? p.color
-                    : lit ? theme.nodeLit : theme.node;
+                    : theme.node;
+                if (dim && !lit && !isActive) dimmedDrawn++;
                 ctx.fill();
                 if (lit && !isActive) {
                     ctx.strokeStyle = theme.edgeLit;
@@ -431,15 +450,23 @@
                 }
                 return true;
             };
-            const paintLabel = (p, sx, sy, colour, needsRoom) => {
+            // A name is shortened to fit the crowd; the note you selected is shown
+            // whole, because you asked for it.
+            const paintLabel = (p, sx, sy, colour, needsRoom, full) => {
                 if (needsRoom && !roomFree(sx, sy)) return;
                 const group = rooms.get(bucket(sx, sy));
                 if (group) group.push({ x: sx, y: sy }); else rooms.set(bucket(sx, sy), [{ x: sx, y: sy }]);
                 named.add(p.id);
                 ctx.fillStyle = colour;
-                ctx.fillText(p.name.length > 18 ? p.name.slice(0, 17) + '…' : p.name, sx, sy);
+                ctx.fillText(full || p.name.length <= 18 ? p.name : p.name.slice(0, 17) + '…', sx, sy);
                 labelsDrawn++;
             };
+            // The selected note is named in full first, so it claims its room before
+            // the crowd takes it, and only while it is selected.
+            if (selected) {
+                const s = toScreen(selected.x, selected.y);
+                paintLabel(selected, s.x, s.y + selected.r * cam.scale + fontPx, theme.textLit, false, true);
+            }
             for (const p of nodes) {
                 const s = toScreen(p.x, p.y);
                 if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
@@ -654,7 +681,7 @@
         function onUp(ev) {
             const p = local(ev);
             const hit = nodeAt(p.x / cam.scale + cam.x, p.y / cam.scale + cam.y);
-            const wasDrag = drag;
+            const wasDrag = drag, wasPan = pan;
             // Land the final position now, even if no frame ran since the last move.
             if (drag) applyDrag();
             if (pan) applyPan();
@@ -664,8 +691,11 @@
                 document.removeEventListener('mouseup', onUp);
             }
             canvas.style.cursor = hit ? 'pointer' : 'default';
-            // A click (no movement) on a node opens its note; a drag just moves it.
-            if (hit && wasDrag && wasDrag.node === hit && !wasDrag.moved && onSelect) onSelect(hit);
+            // A click (no movement) focuses the node: the rest fades, its name is
+            // drawn in full. Double-clicking it opens the note (see dblclick). A
+            // drag just moves the node; a click on empty space clears the focus.
+            if (hit && wasDrag && wasDrag.node === hit && !wasDrag.moved) selected = hit;
+            else if (!hit && wasPan && !wasPan.moved) selected = null;
             draw();
         }
 
@@ -685,12 +715,23 @@
             zoomBy(ev.deltaY < 0 ? 1.12 : 0.89, local(ev));
         }, { passive: false });
 
-        canvas.addEventListener('dblclick', () => fit());
+        // On a node that is a request to open it; on empty space it frames the graph.
+        canvas.addEventListener('dblclick', (ev) => {
+            const p = local(ev);
+            const hit = nodeAt(p.x / cam.scale + cam.x, p.y / cam.scale + cam.y);
+            if (hit) { if (onSelect) onSelect(hit); }
+            else fit();
+        });
 
         canvas.addEventListener('keydown', (ev) => {
             if (ev.key === '+' || ev.key === '=') { zoomBy(1.15); ev.preventDefault(); }
             else if (ev.key === '-' || ev.key === '_') { zoomBy(0.87); ev.preventDefault(); }
             else if (ev.key === '0') { fit(); ev.preventDefault(); }
+            else if (ev.key === 'Escape' && selected) {
+                // Clear the focus; the app's own Escape still leaves graph view.
+                selected = null;
+                draw();
+            }
         });
 
         window.addEventListener('resize', resize);
@@ -702,6 +743,10 @@
             // How much of the graph is drawn, against how much there is.
             shown: () => ({ nodes: nodes.length, edges: edges.length, ofNodes: total.nodes, ofEdges: total.edges }),
             setActive: (p) => { active = p; draw(); },
+            // The focused note, if any, and how many notes the last frame faded.
+            selected: () => (selected ? { id: selected.id, name: selected.name, degree: selected.degree } : null),
+            select: (id) => { selected = id === null ? null : (byId.get(id) || null); draw(); },
+            dimmed: () => dimmedDrawn,
             camera: () => ({ ...cam }),
             positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y, r: n.r })),
             // Dev probe: how crowded the pane is right now, in screen pixels.

@@ -1418,7 +1418,8 @@
         if (state.view !== 'graph') { graphStale = true; return; }
         graphStale = false;
         if (!graph) graph = window.ZephyrGraph.create(graphCanvas, (node) => {
-            // Clicking a node leaves graph view and opens the note behind it.
+            // Double-clicking a node leaves graph view and opens the note behind it;
+            // a single click only focuses it, so a browse does not leave the graph.
             if (state.view === 'graph') state.view = state.canvas ? 'edit' : (state.prevView || 'edit');
             applyView();
             if (node.path) navigate(node.path);
