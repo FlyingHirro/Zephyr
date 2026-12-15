@@ -50,6 +50,9 @@
         // to this canvas instead of waiting on a frame that never lands.
         let backendLive = !!sim;
         let alpha = 0, raf = 0, drag = null, pan = null, mouse = { x: -1e4, y: -1e4 };
+        // The camera has a frame of its own: a pan repaints on the display's
+        // rhythm whether or not the layout is moving, and never waits on Rust.
+        let panRaf = 0;
         let W = 0, H = 0, dpr = 1;
         // cam.x/y is the world point sitting at the screen origin.
         let cam = { x: 0, y: 0, scale: 1 };
@@ -361,6 +364,17 @@
             cam.y = pan.cy - (pan.py - pan.sy) / cam.scale;
         }
 
+        // The layout loop used to carry the pan, and the Rust branch of it never
+        // applied it: the view sat still for the whole drag and jumped on release.
+        function schedulePan() {
+            if (!visible || panRaf) return;
+            panRaf = requestAnimationFrame(() => {
+                panRaf = 0;
+                applyPan();
+                draw();
+            });
+        }
+
         // false means the backend has nothing to say, which is how the canvas
         // learns it is on its own again.
         function applyTick(tick) {
@@ -392,7 +406,7 @@
                 inflight = 0;
                 if (!applyTick(tick)) { fallBack(); return; }
                 draw();
-                if (alpha > 0.02 || drag || pan) kick();
+                if (alpha > 0.02 || drag) kick();
             }).catch(() => {
                 if (stale()) return;
                 inflight = 0;
@@ -421,7 +435,8 @@
             if (!visible) return;
             visible = false;
             if (raf) cancelAnimationFrame(raf);
-            raf = 0;
+            if (panRaf) cancelAnimationFrame(panRaf);
+            raf = 0; panRaf = 0;
             ticket++;
             inflight = 0;
             // The backend forgets this layout; showing it again seeds from the
@@ -445,16 +460,16 @@
             if (!visible || raf || inflight) return;
             const loop = () => {
                 raf = 0;
+                applyPan();                    // a layout frame draws the camera as it is now
                 if (sim && backendLive) {      // physics in Rust, one call per frame
                     tickBackend(needsSeed);
                     needsSeed = false;
                     return;                   // tickBackend schedules the next kick
                 }
-                if (drag) { applyDrag(); step(); }      // neighbours follow the held node
-                else if (pan) { applyPan(); }           // panning moves the camera only
-                else step();
+                if (drag) applyDrag();                  // neighbours follow the held node
+                step();
                 draw();
-                if (alpha > 0.02 || drag || pan) { raf = requestAnimationFrame(loop); } else { raf = 0; }
+                if (alpha > 0.02 || drag) { raf = requestAnimationFrame(loop); } else { raf = 0; }
             };
             raf = requestAnimationFrame(loop);
         }
@@ -483,7 +498,7 @@
             if (pan) {
                 pan.px = p.x; pan.py = p.y;
                 if (Math.abs(p.x - pan.sx) + Math.abs(p.y - pan.sy) > 2) pan.moved = true;
-                kick();
+                schedulePan();
                 return;
             }
             const hit = nodeAt(w.x, w.y);
