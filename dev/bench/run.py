@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The P2.2 workflow benchmark: the six scenarios of ZEPHYR_RELIABILITY_REVAMP.md,
-run in Chromium against the dev IPC harness, plus the native Rust numbers.
+"""The P2.2 workflow benchmark: the six scenarios of the reliability roadmap
+(removed in 70f5ffb; see git history), run in Chromium against the dev IPC harness, plus the native Rust numbers.
 
     uv run --no-project --with playwright==1.65.2 python dev/bench/run.py
     uv run ... python dev/bench/run.py --sizes 1200 --runs 1 --edit-seconds 10   # quick look
