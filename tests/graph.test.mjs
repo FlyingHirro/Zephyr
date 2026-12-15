@@ -158,17 +158,42 @@ check('node drag leaves the camera alone',
     Math.abs(cam().x - before.x) < 0.5 && Math.abs(cam().y - before.y) < 0.5,
     JSON.stringify({ before, now: cam() }));
 
-// A click with no movement opens the note; a click on empty space opens nothing.
+// A click with no movement focuses the node; opening its note is a double-click.
 opened = null;
 api.fit();
 const onNode = screen(pos('n1').x, pos('n1').y);
 fire('mousedown', { clientX: onNode.x, clientY: onNode.y });
 fire('mouseup', { clientX: onNode.x, clientY: onNode.y });
-check('click on a node opens its note', opened && opened.id === 'n1', JSON.stringify(opened));
+check('click on a node focuses it and opens nothing',
+    opened === null && api.selected()?.id === 'n1', JSON.stringify({ opened, focus: api.selected() }));
+// Everything that is not the focused note or a neighbour of it fades.
+check('a focused note dims the rest', api.dimmed() === 3, `dimmed ${api.dimmed()} of 6`);
+fire('keydown', { key: 'Escape' });
+check('Escape clears the focus', api.selected() === null && api.dimmed() === 0, JSON.stringify(api.selected()));
+
+// The focus comes back on a click, and a click on empty space ends it.
+fire('mousedown', { clientX: onNode.x, clientY: onNode.y });
+fire('mouseup', { clientX: onNode.x, clientY: onNode.y });
+check('a click focuses it again', api.selected()?.id === 'n1' && api.dimmed() === 3,
+    JSON.stringify({ focus: api.selected(), dimmed: api.dimmed() }));
 opened = null;
 fire('mousedown', { clientX: W - 5, clientY: H - 5 });
 fire('mouseup', { clientX: W - 5, clientY: H - 5 });
-check('click on empty space opens nothing', opened === null, JSON.stringify(opened));
+check('click on empty space opens nothing and clears the focus',
+    opened === null && api.selected() === null && api.dimmed() === 0, JSON.stringify(opened));
+
+// Double-clicking a node opens its note; double-clicking space still frames the graph.
+opened = null;
+const camBeforeDbl = cam();
+fire('dblclick', { clientX: onNode.x, clientY: onNode.y });
+check('double-click on a node opens its note', opened && opened.id === 'n1', JSON.stringify(opened));
+check('double-click on a node does not move the camera',
+    Math.abs(cam().x - camBeforeDbl.x) < 0.5 && Math.abs(cam().scale - camBeforeDbl.scale) < 0.01,
+    JSON.stringify({ camBeforeDbl, now: cam() }));
+opened = null;
+api.fit();
+fire('dblclick', { clientX: W - 6, clientY: H - 6 });
+check('double-click on empty space opens nothing', opened === null, JSON.stringify(opened));
 
 // A refresh keeps existing positions instead of scattering the layout.
 const beforeRefresh = api.positions();
@@ -619,3 +644,28 @@ for (const case_ of PHYSICS.cases) {
         names.length <= at.length, `${names.length} of ${at.length}`);
 }
 rafQueue.length = 0;
+
+// ---------- Focus: the clicked note named in full, the rest faded ----------
+
+const LONG = 'A note with a spectacularly long title';
+api.setData([{ id: 'long', name: LONG, path: 'long.md', degree: 0 }], [], null);
+api.fit();
+api.select('long');
+labels.length = 0;
+api.redraw();
+check('a focused note is named in full, even where there is no room',
+    labels.some(l => l.text === LONG), JSON.stringify(labels));
+api.select(null);
+labels.length = 0;
+api.redraw();
+check('the full name goes away when the focus does',
+    labels.every(l => l.text !== LONG), JSON.stringify(labels));
+
+// A refresh that keeps the note keeps the focus; a note that leaves ends it.
+api.setData(nodes(6), [{ from: 'n0', to: 'n1' }], null);
+api.fit();
+api.select('n1');
+api.setData(nodes(6), [{ from: 'n0', to: 'n1' }], null);
+check('a refresh with the same notes keeps the focus', api.selected()?.id === 'n1', JSON.stringify(api.selected()));
+api.setData(nodes(1), []);            // only n0 is drawn now; n1 is gone
+check('a note that leaves the graph ends the focus', api.selected() === null, JSON.stringify(api.selected()));

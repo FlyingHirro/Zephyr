@@ -501,6 +501,7 @@
         void: {
             bg: '#04060a', edge: 'rgba(127, 146, 164, 0.26)', edgeLit: 'rgba(79, 214, 189, 0.82)',
             node: 'rgba(127, 146, 164, 0.58)', nodeLit: '#8fe3d4', active: '#4fd6bd',
+            nodeDim: 'rgba(127, 146, 164, 0.17)', edgeDim: 'rgba(127, 146, 164, 0.08)',
             unresolved: 'rgba(242, 183, 107, 0.46)', unresolvedEdge: 'rgba(242, 183, 107, 0.62)',
             text: 'rgba(200, 213, 224, 0.74)', textLit: '#4fd6bd',
             tip: 'rgba(4, 6, 10, 0.92)', tipText: '#c8d5e0', tipMuted: 'rgba(200, 213, 224, 0.62)'
@@ -508,6 +509,7 @@
         light: {
             bg: '#f7f8fa', edge: 'rgba(90, 110, 124, 0.28)', edgeLit: 'rgba(31, 143, 124, 0.8)',
             node: 'rgba(90, 110, 124, 0.5)', nodeLit: '#2f9d8b', active: '#1f8f7c',
+            nodeDim: 'rgba(90, 110, 124, 0.16)', edgeDim: 'rgba(90, 110, 124, 0.08)',
             unresolved: 'rgba(168, 114, 44, 0.45)', unresolvedEdge: 'rgba(168, 114, 44, 0.65)',
             text: 'rgba(29, 36, 44, 0.75)', textLit: '#1f8f7c',
             tip: 'rgba(236, 238, 242, 0.92)', tipText: '#1d242c', tipMuted: 'rgba(29, 36, 44, 0.6)'

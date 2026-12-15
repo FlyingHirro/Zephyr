@@ -149,6 +149,65 @@ class GraphWorkTest(GraphCalls, BrowserHarness):
         self.run_page(LINKED, body)
 
 
+class GraphFocusTest(GraphCalls, BrowserHarness):
+    """A click focuses a note: the rest of the vault fades and its own name is drawn
+    in full. Opening a note is a double-click. A probe that never clicks a node
+    cannot prove any of it, so this one does."""
+
+    G = "document.getElementById('graph-canvas').graph"
+
+    def node_point(self, page, box):
+        """The screen position of the first written note (never a ghost link).
+        Returns id, name, x and y in page coordinates."""
+        cam = page.evaluate(f"{self.G}.camera()")
+        picked = page.evaluate(
+            f"() => document.getElementById('graph-canvas').graph.positions().find(p => !p.id.startsWith('u:'))")
+        self.assertIsNotNone(picked, "no written note was drawn")
+        return picked["id"], box["x"] + (picked["x"] - cam["x"]) * cam["scale"], \
+            box["y"] + (picked["y"] - cam["y"]) * cam["scale"]
+
+    def test_a_click_focuses_a_note_and_a_double_click_opens_it(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Hub")).to_have_count(1)
+            self.jump(page, "Hub")
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            self.ticks_settle(page)
+            box = page.locator("#graph-canvas").bounding_box()
+            self.assertEqual(page.evaluate(f"{self.G}.selected()"), None)
+            self.assertEqual(page.evaluate(f"{self.G}.dimmed()"), 0)
+
+            # A click with no movement: focus, not navigation.
+            node_id, sx, sy = self.node_point(page, box)
+            page.mouse.move(sx, sy)
+            page.mouse.down()
+            page.mouse.up()
+            focus = page.evaluate(f"{self.G}.selected()")
+            self.assertIsNotNone(focus, "the click selected nothing")
+            self.assertEqual(focus["id"], node_id, focus)
+            self.assertGreater(page.evaluate(f"{self.G}.dimmed()"), 0,
+                               "a focused note should leave the rest of the vault faded")
+            # The graph is still the graph: the note did not open.
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            name = focus["name"]
+
+            # A click on empty space clears the focus.
+            page.mouse.move(box["x"] + 10, box["y"] + box["height"] - 10)
+            page.mouse.down()
+            page.mouse.up()
+            self.assertEqual(page.evaluate(f"{self.G}.selected()"), None)
+            self.assertEqual(page.evaluate(f"{self.G}.dimmed()"), 0)
+
+            # A double-click on the note opens it and leaves graph view.
+            node_id, sx, sy = self.node_point(page, box)
+            self.assertEqual(node_id, focus["id"], "the note moved under the pointer mid-probe")
+            page.mouse.dblclick(sx, sy)
+            expect(page.locator("#graph-canvas")).to_be_hidden()
+            expect(page.locator("#current-file")).to_have_text(name)
+
+        self.run_page(LINKED, body)
+
+
 def png(width, height):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "dev" / "bench"))
     import make_vault
