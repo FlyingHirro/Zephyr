@@ -479,6 +479,14 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     let mut edges = Vec::new();
     let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
     let mut unresolved: HashMap<String, usize> = HashMap::new();
+    // A graph edge is a relation between two notes, not a tally of mentions. One
+    // note that says [[Beta]] three times is three links in the text but one line
+    // in the graph, one spring in the layout and one neighbour in the degree: the
+    // old per-mention count multiplied forces, which is what crushed the layout in
+    // a large vault (see tests/fixtures/graph-edges.json).
+    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen_back: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut seen_ghost: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
     for (meta, _) in &scanned {
         for link in &meta.links {
@@ -488,19 +496,30 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
                     if target == &meta.path {
                         continue;
                     }
-                    edges.push(GraphEdge {
-                        from: meta.path.clone(),
-                        to: target.clone(),
-                    });
-                    *degree.entry(meta.path.clone()).or_insert(0) += 1;
-                    *degree.entry(target.clone()).or_insert(0) += 1;
-                    backlinks
-                        .entry(target.clone())
-                        .or_default()
-                        .push(meta.path.clone());
+                    if seen_back.insert((target.clone(), meta.path.clone())) {
+                        backlinks
+                            .entry(target.clone())
+                            .or_default()
+                            .push(meta.path.clone());
+                    }
+                    let pair = if meta.path < *target {
+                        (meta.path.clone(), target.clone())
+                    } else {
+                        (target.clone(), meta.path.clone())
+                    };
+                    if seen_pairs.insert(pair) {
+                        edges.push(GraphEdge {
+                            from: meta.path.clone(),
+                            to: target.clone(),
+                        });
+                        *degree.entry(meta.path.clone()).or_insert(0) += 1;
+                        *degree.entry(target.clone()).or_insert(0) += 1;
+                    }
                 }
                 None => {
-                    *unresolved.entry(link.clone()).or_insert(0) += 1;
+                    if seen_ghost.insert((link.clone(), meta.path.clone())) {
+                        *unresolved.entry(link.clone()).or_insert(0) += 1;
+                    }
                 }
             }
         }
@@ -514,7 +533,9 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
             resolved: false,
         });
     }
-    for node in nodes.iter_mut() {
+    // Only the notes that exist get a neighbour count. A ghost's degree is how many
+    // notes ask for it, which is what makes a much-requested ghost a bigger node.
+    for node in nodes.iter_mut().filter(|node| node.resolved) {
         node.degree = degree.get(&node.id).copied().unwrap_or(0);
     }
 

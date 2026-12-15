@@ -105,7 +105,9 @@ class HarnessIPCTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         index = result["result"]
         self.assertEqual(index["stats"]["notes"], 2)
-        self.assertEqual(index["stats"]["edges"], 2)
+        # Alpha links Beta and Beta links Alpha: one relation, one edge. Counting
+        # both directions gave the layout two springs pulling the same pair.
+        self.assertEqual(index["stats"]["edges"], 1)
         self.assertEqual(index["stats"]["unresolved"], 1)
         self.assertEqual(index["stats"]["tasks"], 2)
         self.assertEqual(index["stats"]["done_tasks"], 1)

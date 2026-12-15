@@ -16,6 +16,33 @@
     const MIN_SCALE = 0.2, MAX_SCALE = 4;
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
+    // The layout's numbers, shared with src-tauri/src/lib.rs and the dev harness by
+    // tests/fixtures/graph-physics.json: repulsion takes a node's own size into
+    // account and grows with the vault, a hub's springs are weak, gravity lets go as
+    // notes are added, and no two notes may end up drawn on top of each other.
+    const GRAPH_CELL = 200;
+    const GRAPH_REPULSION_RANGE2 = 40000;
+    const GRAPH_REPULSION = 2600;
+    const GRAPH_CONTACT_GAP = 1.35;
+    const GRAPH_REPULSION_NODES = 300;
+    const GRAPH_CONTACT = 0.6;
+    const GRAPH_SPRING = 0.9;
+    const GRAPH_SPRING_REST = 78;
+    const GRAPH_REST_PER_DEGREE = 12;
+    const GRAPH_GRAVITY = 0.0012;
+    const GRAPH_GRAVITY_NODES = 400;
+    const GRAPH_VELOCITY_CLAMP = 14;
+    const GRAPH_DAMPING = 0.55;
+    const GRAPH_ALPHA_DECAY = 0.94;
+    const GRAPH_ALPHA_FLOOR = 0.02;
+    const GRAPH_DRAG_ALPHA_FLOOR = 0.12;
+    const GRAPH_RELAX_SWEEPS = 3;
+    const GRAPH_NODE_RADIUS_BASE = 3.5;
+    const GRAPH_NODE_RADIUS_PER_DEGREE = 2.4;
+    const GRAPH_NODE_RADIUS_MAX = 13;
+    // Room a name needs on screen: about 18 characters at 11px, and one line tall.
+    const LABEL_ROOM_W = 55, LABEL_ROOM_H = 12;
+
     // Colours live here so a light theme can repaint the graph without touching
     // the layout: setTheme merges overrides onto these dark defaults.
     const DARK_THEME = {
@@ -46,6 +73,9 @@
         // from the clock so it keeps increasing across a page reload.
         let layout = 0;
         let raw = { nodes: [], edges: [] }, total = { nodes: 0, edges: 0 };
+        // Busiest notes first: names are drawn where they have room, in this order.
+        let labelOrder = [];
+        let labelsDrawn = 0;
         // A backend that refuses, or answers with nothing, hands the physics back
         // to this canvas instead of waiting on a frame that never lands.
         let backendLive = !!sim;
@@ -113,8 +143,12 @@
                 y: prev.has(n.id) ? prev.get(n.id).y : anchor.y + Math.sin(i * 2.4) * 60 + (i % 5) * 8,
                 vx: prev.has(n.id) ? prev.get(n.id).vx : 0,
                 vy: prev.has(n.id) ? prev.get(n.id).vy : 0,
-                r: Math.min(13, 3.5 + Math.sqrt(n.degree) * 2.4)
+                // The radius is the node's own room: repulsion, springs and the
+                // contact rule all read it, so it must match the Rust layout.
+                r: Math.min(GRAPH_NODE_RADIUS_MAX, GRAPH_NODE_RADIUS_BASE + Math.sqrt(n.degree) * GRAPH_NODE_RADIUS_PER_DEGREE),
+                slot: i
             }));
+            labelOrder = nodes.filter(n => n.degree >= 6).sort((a, b) => b.degree - a.degree);
             edges = rawEdges.filter(e => ids.has(e.from) && ids.has(e.to)).slice(0, maxEdges);
             total = { nodes: rawNodes.length, edges: rawEdges.length };
             // Rebuilt once per data change, not once per frame: step() and draw()
@@ -178,6 +212,8 @@
             draw();
         }
 
+        // Same rule as the Rust layout: room is measured in node sizes, a hub's
+        // springs are weak, and a 1,000-note vault needs a bigger map than 20 notes.
         function step() {
             const n = nodes.length;
             if (!n) {
@@ -185,6 +221,8 @@
                 alpha = 0;
                 return;
             }
+            const rep = GRAPH_REPULSION * (1 + n / GRAPH_REPULSION_NODES);
+            const gravity = GRAPH_GRAVITY / (1 + n / GRAPH_GRAVITY_NODES);
             // Repulsion (cheap, capped range)
             for (let i = 0; i < n; i++) {
                 const a = nodes[i];
@@ -192,36 +230,83 @@
                     const b = nodes[j];
                     let dx = a.x - b.x, dy = a.y - b.y;
                     let d2 = dx * dx + dy * dy;
-                    if (d2 > 40000) continue;
+                    if (d2 > GRAPH_REPULSION_RANGE2) continue;
                     if (d2 < 1) { d2 = 1; dx = 1; dy = 0.5; }
-                    const f = (2600 / d2) * alpha;
                     const d = Math.sqrt(d2);
+                    const need = (a.r + b.r) * GRAPH_CONTACT_GAP;
+                    let f = rep * need * need / 100 / d2 * alpha;
+                    if (d < need) {
+                        // A cooled layout must never keep two notes overlapping, so
+                        // this push does not wait for alpha.
+                        f += GRAPH_CONTACT * (need - d);
+                    }
                     a.vx += (dx / d) * f; a.vy += (dy / d) * f;
                     b.vx -= (dx / d) * f; b.vy -= (dy / d) * f;
                 }
             }
-            // Springs
+            // Springs: stiffness follows the less-connected end, so a hub is not
+            // dragged by a hundred links, and the rest length grows with the busier
+            // end so its spokes have room to spread around it.
             for (const e of edges) {
                 const a = byId.get(e.from), b = byId.get(e.to);
                 if (!a || !b) continue;
                 const dx = b.x - a.x, dy = b.y - a.y;
                 const d = Math.sqrt(dx * dx + dy * dy) || 1;
-                const f = ((d - 78) / d) * 0.12 * alpha;
+                const da = a.degree, db = b.degree;
+                const rest = GRAPH_SPRING_REST + GRAPH_REST_PER_DEGREE * Math.sqrt(Math.max(da, db));
+                const stiff = GRAPH_SPRING / Math.max(1, Math.min(da, db));
+                const f = ((d - rest) / d) * stiff * alpha;
                 a.vx += dx * f; a.vy += dy * f;
                 b.vx -= dx * f; b.vy -= dy * f;
             }
             // Gravity toward the graph's own centre, so panning never drags it.
             for (const p of nodes) {
-                p.vx += (anchor.x - p.x) * 0.0016 * alpha;
-                p.vy += (anchor.y - p.y) * 0.0016 * alpha;
+                p.vx += (anchor.x - p.x) * gravity * alpha;
+                p.vy += (anchor.y - p.y) * gravity * alpha;
                 if (drag && drag.id === p.id) { p.vx = p.vy = 0; continue; }
-                p.x += Math.max(-14, Math.min(14, p.vx));
-                p.y += Math.max(-14, Math.min(14, p.vy));
-                p.vx *= 0.55; p.vy *= 0.55;
+                p.x += clamp(p.vx, -GRAPH_VELOCITY_CLAMP, GRAPH_VELOCITY_CLAMP);
+                p.y += clamp(p.vy, -GRAPH_VELOCITY_CLAMP, GRAPH_VELOCITY_CLAMP);
+                p.vx *= GRAPH_DAMPING; p.vy *= GRAPH_DAMPING;
             }
+            relax();
             // While a node is held, the layout stays awake at a gentle energy:
             // neighbours follow it smoothly instead of pulsing kick → settle → kick.
-            alpha = drag ? Math.max(alpha * 0.94, 0.12) : alpha * 0.94;
+            alpha = drag ? Math.max(alpha * GRAPH_ALPHA_DECAY, GRAPH_DRAG_ALPHA_FLOOR) : alpha * GRAPH_ALPHA_DECAY;
+        }
+
+        // Contact relaxation, straight on positions: forces alone leave a cooled
+        // layout with notes drawn over each other. Binned by cell so it stays cheap.
+        function relax() {
+            for (let sweep = 0; sweep < GRAPH_RELAX_SWEEPS; sweep++) {
+                const bins = new Map();
+                for (const p of nodes) {
+                    const key = `${Math.floor(p.x / GRAPH_CELL)},${Math.floor(p.y / GRAPH_CELL)}`;
+                    const group = bins.get(key);
+                    if (group) group.push(p); else bins.set(key, [p]);
+                }
+                for (const p of nodes) {
+                    const held = drag && drag.id === p.id;
+                    const gx = Math.floor(p.x / GRAPH_CELL), gy = Math.floor(p.y / GRAPH_CELL);
+                    for (let dx = -1; dx <= 1; dx++) {
+                        for (let dy = -1; dy <= 1; dy++) {
+                            const group = bins.get(`${gx + dx},${gy + dy}`);
+                            if (!group) continue;
+                            for (const q of group) {
+                                // One half of each pair only, or both push twice.
+                                if (q.slot <= p.slot) continue;
+                                const need = (p.r + q.r) * GRAPH_CONTACT_GAP;
+                                const ddx = q.x - p.x, ddy = q.y - p.y;
+                                const d = Math.hypot(ddx, ddy);
+                                if (d >= need || d < 1e-6) continue;
+                                const qHeld = drag && drag.id === q.id;
+                                const push = (need - d) / (held || qHeld ? 2 : 4);
+                                if (!held) { p.x -= ddx / d * push * 2; p.y -= ddy / d * push * 2; }
+                                if (!qHeld) { q.x += ddx / d * push * 2; q.y += ddy / d * push * 2; }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Folder → label, colour and node count, busiest folder first. Links to
@@ -321,12 +406,56 @@
                     ctx.stroke();
                     ctx.setLineDash([]);
                 }
-                // Labels are opt-in: every node, or just the ones you are looking at.
-                if (opts.labels ? cam.scale > 0.45 : isActive || lit || p.degree >= 6) {
-                    ctx.fillStyle = isActive ? theme.textLit : theme.text;
-                    const label = p.name.length > 18 ? p.name.slice(0, 17) + '…' : p.name;
-                    ctx.fillText(label, s.x, s.y + r + fontPx);
+            }
+
+            // Names go on where they have room. The note you are looking at is always
+            // named; the rest are named busiest-first, and a name that would land on
+            // another name is left out. In a 200-note vault that is the difference
+            // between a map and a wall of text. "Name every note" is the user's own
+            // request, so it names every note.
+            // Drawn name centres, bucketed so a name can ask whether it has room.
+            // The room is the name's own box, checked exactly: a name two rows above
+            // is fine, a name one pixel too close is not.
+            const rooms = new Map();
+            const named = new Set();
+            labelsDrawn = 0;
+            const bucket = (sx, sy) => `${Math.floor(sx / LABEL_ROOM_W)},${Math.floor(sy / LABEL_ROOM_H)}`;
+            const roomFree = (sx, sy) => {
+                const gx = Math.floor(sx / LABEL_ROOM_W), gy = Math.floor(sy / LABEL_ROOM_H);
+                for (let dx = -2; dx <= 2; dx++) {
+                    for (let dy = -1; dy <= 1; dy++) {
+                        for (const q of rooms.get(`${gx + dx},${gy + dy}`) || []) {
+                            if (Math.abs(q.x - sx) < LABEL_ROOM_W && Math.abs(q.y - sy) < LABEL_ROOM_H) return false;
+                        }
+                    }
                 }
+                return true;
+            };
+            const paintLabel = (p, sx, sy, colour, needsRoom) => {
+                if (needsRoom && !roomFree(sx, sy)) return;
+                const group = rooms.get(bucket(sx, sy));
+                if (group) group.push({ x: sx, y: sy }); else rooms.set(bucket(sx, sy), [{ x: sx, y: sy }]);
+                named.add(p.id);
+                ctx.fillStyle = colour;
+                ctx.fillText(p.name.length > 18 ? p.name.slice(0, 17) + '…' : p.name, sx, sy);
+                labelsDrawn++;
+            };
+            for (const p of nodes) {
+                const s = toScreen(p.x, p.y);
+                if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
+                const isActive = p.path === active;
+                const lit = focusId && (p.id === focusId || (focusSet && focusSet.has(p.id)));
+                if (isActive || lit) {
+                    paintLabel(p, s.x, s.y + (isActive ? p.r + 2.5 : p.r) * cam.scale + fontPx,
+                        isActive ? theme.textLit : theme.text, false);
+                }
+            }
+            const nameEverything = opts.labels && cam.scale > 0.45;
+            for (const p of nameEverything ? nodes : labelOrder) {
+                if (named.has(p.id)) continue;
+                const s = toScreen(p.x, p.y);
+                if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
+                paintLabel(p, s.x, s.y + p.r * cam.scale + fontPx, theme.text, !nameEverything);
             }
 
             drawLegend();
@@ -574,7 +703,34 @@
             shown: () => ({ nodes: nodes.length, edges: edges.length, ofNodes: total.nodes, ofEdges: total.edges }),
             setActive: (p) => { active = p; draw(); },
             camera: () => ({ ...cam }),
-            positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y })),
+            positions: () => nodes.map(n => ({ id: n.id, x: n.x, y: n.y, r: n.r })),
+            // Dev probe: how crowded the pane is right now, in screen pixels.
+            crowdingStats: () => {
+                const scale = cam.scale;
+                const bins = new Map();
+                for (const p of nodes) {
+                    const key = `${Math.floor(p.x * scale / 60)},${Math.floor(p.y * scale / 60)}`;
+                    const group = bins.get(key);
+                    if (group) group.push(p); else bins.set(key, [p]);
+                }
+                let overlapping = 0;
+                let nearest = Infinity;
+                for (const p of nodes) {
+                    const gx = Math.floor(p.x * scale / 60), gy = Math.floor(p.y * scale / 60);
+                    for (let dx = -2; dx <= 2; dx++) {
+                        for (let dy = -2; dy <= 2; dy++) {
+                            for (const q of bins.get(`${gx + dx},${gy + dy}`) || []) {
+                                if (q.slot <= p.slot) continue;
+                                const d = Math.hypot((q.x - p.x) * scale, (q.y - p.y) * scale);
+                                nearest = Math.min(nearest, d);
+                                if (d < (p.r + q.r) * scale) overlapping++;
+                            }
+                        }
+                    }
+                }
+                return { nodes: nodes.length, edges: edges.length, overlapping,
+                         nearestScreen: nodes.length ? nearest : 0, labels: labelsDrawn, scale };
+            },
             setTheme: (t) => { theme = { ...DARK_THEME, ...(t || {}) }; draw(); },
             setOptions: (o) => { opts = { ...opts, ...(o || {}) }; draw(); },
             options: () => ({ ...opts }),

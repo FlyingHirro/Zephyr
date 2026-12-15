@@ -54,8 +54,41 @@ const META_FIELD_CHARS: usize = 140;
 // old canvas cap of 380 nodes is no longer the limit.
 const MAX_GRAPH_NODES: usize = 4000;
 const MAX_GRAPH_EDGES: usize = 8000;
+// The layout's numbers, one copy of them shared with the page and the dev harness
+// through tests/fixtures/graph-physics.json: repulsion takes a node's own size into
+// account and grows with the vault, a hub's springs are weak, gravity weakens as
+// notes are added, and no two notes may end up drawn on top of each other.
 const GRAPH_CELL: f64 = 200.0;
 const GRAPH_REPULSION_RANGE2: f64 = GRAPH_CELL * GRAPH_CELL;
+const GRAPH_REPULSION: f64 = 2600.0;
+const GRAPH_CONTACT_GAP: f64 = 1.35;
+const GRAPH_REPULSION_NODES: f64 = 300.0;
+const GRAPH_CONTACT: f64 = 0.6;
+const GRAPH_SPRING: f64 = 0.9;
+const GRAPH_SPRING_REST: f64 = 78.0;
+const GRAPH_REST_PER_DEGREE: f64 = 12.0;
+const GRAPH_GRAVITY: f64 = 0.0012;
+const GRAPH_GRAVITY_NODES: f64 = 400.0;
+const GRAPH_VELOCITY_CLAMP: f64 = 14.0;
+const GRAPH_DAMPING: f64 = 0.55;
+const GRAPH_ALPHA_DECAY: f64 = 0.94;
+const GRAPH_ALPHA_FLOOR: f64 = 0.02;
+const GRAPH_DRAG_ALPHA_FLOOR: f64 = 0.12;
+const GRAPH_RELAX_SWEEPS: usize = 3;
+const GRAPH_NODE_RADIUS_BASE: f64 = 3.5;
+const GRAPH_NODE_RADIUS_PER_DEGREE: f64 = 2.4;
+const GRAPH_NODE_RADIUS_MAX: f64 = 13.0;
+
+/// The radius a node of this degree draws at. The page paints the same shape, and
+/// the fixture pins the formula.
+fn graph_radius(degree: usize) -> f64 {
+    let room = GRAPH_NODE_RADIUS_BASE + (degree as f64).sqrt() * GRAPH_NODE_RADIUS_PER_DEGREE;
+    if room > GRAPH_NODE_RADIUS_MAX {
+        GRAPH_NODE_RADIUS_MAX
+    } else {
+        room
+    }
+}
 
 #[derive(Serialize, Clone)]
 pub struct FileEntry {
@@ -241,6 +274,10 @@ struct GraphSim {
     pos: Vec<f64>,
     vel: Vec<f64>,
     edges: Vec<(usize, usize)>,
+    /// Distinct neighbours per node and the radius they draw at. Both decide how
+    /// much room a node needs: repulsion, spring stiffness and contact use them.
+    degree: Vec<usize>,
+    radius: Vec<f64>,
     alpha: f64,
     anchor: (f64, f64),
     hold: Option<(usize, f64, f64)>,
@@ -1364,7 +1401,11 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
         sim.alpha = 0.0;
         return GraphTick { positions: vec![], alpha: 0.0 };
     }
-    let alpha = sim.alpha.max(0.02);
+    let alpha = sim.alpha.max(GRAPH_ALPHA_FLOOR);
+    // A vault of 1,000 notes needs a bigger map than one of 20: repulsion grows
+    // with the graph and gravity lets go, or every vault ends up the same blob.
+    let rep = GRAPH_REPULSION * (1.0 + n as f64 / GRAPH_REPULSION_NODES);
+    let gravity = GRAPH_GRAVITY / (1.0 + n as f64 / GRAPH_GRAVITY_NODES);
     let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(n);
     for i in 0..n {
         let key = (
@@ -1374,7 +1415,7 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
         cells.entry(key).or_default().push(i);
     }
     {
-        let GraphSim { pos, vel, edges, anchor, hold, .. } = &mut *sim;
+        let GraphSim { pos, vel, edges, anchor, hold, degree, radius, .. } = &mut *sim;
         let cell_of = |x: f64, y: f64| ((x / GRAPH_CELL).floor() as i64, (y / GRAPH_CELL).floor() as i64);
         vel.par_chunks_mut(2).enumerate().for_each(|(i, v)| {
             let x = pos[2 * i];
@@ -1404,8 +1445,16 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
                             ddx = away;
                             ddy = 0.5 * away;
                         }
-                        let f = (2600.0 / d2) * alpha;
+                        // Room is measured in node sizes, not in a constant: a hub
+                        // pushes its neighbours further out than a stub does. Under
+                        // the contact distance the push does not wait for alpha,
+                        // because a cooled layout must never keep two notes overlapping.
+                        let need = (radius[i] + radius[j]) * GRAPH_CONTACT_GAP;
+                        let mut f = rep * need * need / 100.0 / d2 * alpha;
                         let d = d2.sqrt();
+                        if d < need {
+                            f += GRAPH_CONTACT * (need - d);
+                        }
                         fx += (ddx / d) * f;
                         fy += (ddy / d) * f;
                     }
@@ -1419,7 +1468,13 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
             let dx = pos[2 * b] - pos[2 * a];
             let dy = pos[2 * b + 1] - pos[2 * a + 1];
             let d = (dx * dx + dy * dy).sqrt().max(1.0);
-            let f = ((d - 78.0) / d) * 0.12 * alpha;
+            // A hub with a hundred links must not be dragged by a hundred springs:
+            // stiffness follows the less-connected end, and the rest length grows
+            // with the busier one so its spokes have room to spread around it.
+            let (da, db) = (degree[a], degree[b]);
+            let rest = GRAPH_SPRING_REST + GRAPH_REST_PER_DEGREE * (da.max(db) as f64).sqrt();
+            let stiff = GRAPH_SPRING / (da.min(db).max(1) as f64);
+            let f = ((d - rest) / d) * stiff * alpha;
             vel[2 * a] += dx * f;
             vel[2 * a + 1] += dy * f;
             vel[2 * b] -= dx * f;
@@ -1427,13 +1482,60 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
         }
         let (ax, ay) = *anchor;
         vel.par_chunks_mut(2).zip(pos.par_chunks_mut(2)).for_each(|(v, p)| {
-            v[0] += (ax - p[0]) * 0.0016 * alpha;
-            v[1] += (ay - p[1]) * 0.0016 * alpha;
-            p[0] += v[0].clamp(-14.0, 14.0);
-            p[1] += v[1].clamp(-14.0, 14.0);
-            v[0] *= 0.55;
-            v[1] *= 0.55;
+            v[0] += (ax - p[0]) * gravity * alpha;
+            v[1] += (ay - p[1]) * gravity * alpha;
+            p[0] += v[0].clamp(-GRAPH_VELOCITY_CLAMP, GRAPH_VELOCITY_CLAMP);
+            p[1] += v[1].clamp(-GRAPH_VELOCITY_CLAMP, GRAPH_VELOCITY_CLAMP);
+            v[0] *= GRAPH_DAMPING;
+            v[1] *= GRAPH_DAMPING;
         });
+        // Contact relaxation, straight on positions: forces alone leave a cooled
+        // layout with notes drawn over each other, and alpha is floor-bound forever.
+        // A pair pushed apart can land on a third note, so this sweeps: each pass
+        // clears what the last one left behind. Held to the cells the nodes just
+        // moved through, so it stays near-linear.
+        for _ in 0..GRAPH_RELAX_SWEEPS {
+            let mut bins: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(n);
+            for i in 0..n {
+                bins.entry(cell_of(pos[2 * i], pos[2 * i + 1]))
+                    .or_default()
+                    .push(i);
+            }
+            for i in 0..n {
+                let key = cell_of(pos[2 * i], pos[2 * i + 1]);
+                let held = hold.map(|(h, _, _)| h) == Some(i);
+                for dx in -1..=1 {
+                    for dy in -1..=1 {
+                        let Some(group) = bins.get(&(key.0 + dx, key.1 + dy)) else {
+                            continue;
+                        };
+                        for &j in group {
+                            if j <= i {
+                                continue;
+                            }
+                            let need = (radius[i] + radius[j]) * GRAPH_CONTACT_GAP;
+                            let ddx = pos[2 * j] - pos[2 * i];
+                            let ddy = pos[2 * j + 1] - pos[2 * i + 1];
+                            let d = (ddx * ddx + ddy * ddy).sqrt();
+                            if d >= need || d < 1e-6 {
+                                continue;
+                            }
+                            let pushed = (need - d) / 2.0;
+                            let other_held = hold.map(|(h, _, _)| h) == Some(j);
+                            let share = if held || other_held { pushed * 2.0 } else { pushed };
+                            if !held {
+                                pos[2 * i] -= ddx / d * share;
+                                pos[2 * i + 1] -= ddy / d * share;
+                            }
+                            if !other_held {
+                                pos[2 * j] += ddx / d * share;
+                                pos[2 * j + 1] += ddy / d * share;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some((i, x, y)) = *hold {
             if i < n {
                 pos[2 * i] = x;
@@ -1444,9 +1546,9 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
         }
     }
     sim.alpha = if sim.hold.is_some() {
-        (sim.alpha * 0.94).max(0.12)
+        (sim.alpha * GRAPH_ALPHA_DECAY).max(GRAPH_DRAG_ALPHA_FLOOR)
     } else {
-        sim.alpha * 0.94
+        sim.alpha * GRAPH_ALPHA_DECAY
     };
     GraphTick { positions: sim.pos.clone(), alpha: sim.alpha }
 }
@@ -1502,6 +1604,12 @@ fn make_sim(nodes: Vec<String>, edges: Vec<usize>) -> Result<GraphSim, String> {
             sim.edges.push((pair[0], pair[1]));
         }
     }
+    sim.degree = vec![0; n];
+    for &(a, b) in sim.edges.iter() {
+        sim.degree[a] += 1;
+        sim.degree[b] += 1;
+    }
+    sim.radius = sim.degree.iter().map(|d| graph_radius(*d)).collect();
     Ok(sim)
 }
 
@@ -2046,7 +2154,10 @@ mod tests {
         write(&root.join("sub").join("beta.md"), "# Beta\n[[alpha]]\n");
         let index = build_index(&root);
         assert_eq!(index.stats.notes, 2);
-        assert_eq!(index.stats.edges, 2);
+        // alpha links beta and beta links alpha: one relation, one edge. Counting
+        // both directions (and every mention) gave the layout two springs pulling
+        // the same pair, which is what crushed it in a large vault.
+        assert_eq!(index.stats.edges, 1);
         assert_eq!(index.stats.unresolved, 1);
         assert_eq!(index.stats.tasks, 2);
         assert_eq!(index.stats.done_tasks, 1);
@@ -2713,7 +2824,9 @@ mod tests {
         let index = build_index(&root);
         let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
         assert_eq!(index.backlinks.get(&at("Gamma.md")).map(Vec::len), Some(1));
-        assert_eq!(index.backlinks.get(&at("Projects/Gamma.md")).map(Vec::len), Some(2));
+        // Two ways of naming the same note from the same note is one backlink, not
+        // two: the panel is a list of sources, not a tally of mentions.
+        assert_eq!(index.backlinks.get(&at("Projects/Gamma.md")).map(Vec::len), Some(1));
         assert_eq!(index.stats.unresolved, 0);
         fs::remove_dir_all(&root).ok();
     }
@@ -3081,5 +3194,151 @@ mod tests {
         assert!(text.contains("\"title\": \"mine\""), "top-level metadata was dropped: {text}");
         assert!(create_canvas_at(&state, &board, good).is_err(), "a second create is not an overwrite");
         fs::remove_dir_all(&root).ok();
+    }
+
+    /// The layout's numbers, one copy of them in tests/fixtures/graph-physics.json,
+    /// which the page and the dev harness check against the same file.
+    #[test]
+    fn the_layout_numbers_match_the_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"),
+        )
+        .unwrap())
+        .unwrap();
+        let constants = fixture["constants"].as_object().unwrap();
+        let pinned: [(&str, f64); 15] = [
+            ("GRAPH_CELL", GRAPH_CELL),
+            ("GRAPH_REPULSION", GRAPH_REPULSION),
+            ("GRAPH_CONTACT_GAP", GRAPH_CONTACT_GAP),
+            ("GRAPH_REPULSION_NODES", GRAPH_REPULSION_NODES),
+            ("GRAPH_CONTACT", GRAPH_CONTACT),
+            ("GRAPH_SPRING", GRAPH_SPRING),
+            ("GRAPH_SPRING_REST", GRAPH_SPRING_REST),
+            ("GRAPH_REST_PER_DEGREE", GRAPH_REST_PER_DEGREE),
+            ("GRAPH_GRAVITY", GRAPH_GRAVITY),
+            ("GRAPH_GRAVITY_NODES", GRAPH_GRAVITY_NODES),
+            ("GRAPH_VELOCITY_CLAMP", GRAPH_VELOCITY_CLAMP),
+            ("GRAPH_DAMPING", GRAPH_DAMPING),
+            ("GRAPH_ALPHA_DECAY", GRAPH_ALPHA_DECAY),
+            ("GRAPH_ALPHA_FLOOR", GRAPH_ALPHA_FLOOR),
+            ("GRAPH_DRAG_ALPHA_FLOOR", GRAPH_DRAG_ALPHA_FLOOR),
+        ];
+        for (name, value) in pinned {
+            assert_eq!(constants[name].as_f64(), Some(value), "{name} drifted from the fixture");
+        }
+        assert_eq!(constants["GRAPH_RELAX_SWEEPS"].as_u64(), Some(GRAPH_RELAX_SWEEPS as u64));
+        assert_eq!(GRAPH_REPULSION_RANGE2, GRAPH_CELL * GRAPH_CELL);
+        assert_eq!(constants["GRAPH_NODE_RADIUS_BASE"].as_f64(), Some(GRAPH_NODE_RADIUS_BASE));
+        assert_eq!(constants["GRAPH_NODE_RADIUS_PER_DEGREE"].as_f64(), Some(GRAPH_NODE_RADIUS_PER_DEGREE));
+        assert_eq!(constants["GRAPH_NODE_RADIUS_MAX"].as_f64(), Some(GRAPH_NODE_RADIUS_MAX));
+        // A note with a hundred neighbours is a hub, and hubs are capped: the page
+        // draws the same shape, so the radius is one rule, not two.
+        assert_eq!(graph_radius(0), GRAPH_NODE_RADIUS_BASE);
+        assert_eq!(graph_radius(1000), GRAPH_NODE_RADIUS_MAX);
+        assert!(graph_radius(4) > graph_radius(1), "a better-linked note is a bigger node");
+    }
+
+    /// The crowding cases from the same fixture, run the way the page runs them: the
+    /// layout freezes when alpha reaches GRAPH_ALPHA_FLOOR, and that frozen map is
+    /// what the user sees. Before this fix the 300-note case laid 55 pairs of notes
+    /// on top of each other inside 385 px of map; a 1,200-note vault did it 1,389
+    /// times inside 542 px.
+    #[test]
+    fn a_large_vault_gets_a_map_not_a_knot() {
+        let fixture: serde_json::Value = serde_json::from_str(&fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"),
+        )
+        .unwrap())
+        .unwrap();
+        let gen = fixture["generator"].as_object().unwrap();
+        let hubs = gen["hubs"].as_u64().unwrap() as usize;
+        let hub_offset = gen["hub_offset"].as_u64().unwrap() as usize;
+        let hub_stride = gen["hub_stride"].as_u64().unwrap() as usize;
+        let extra_stride = gen["extra_stride"].as_u64().unwrap() as usize;
+        let extra_offset = gen["extra_offset"].as_u64().unwrap() as usize;
+        let extra_spacing = gen["extra_spacing"].as_u64().unwrap() as usize;
+        for case in fixture["cases"].as_array().unwrap() {
+            let nodes = case["nodes"].as_u64().unwrap() as usize;
+            let spokes = case["spokes"].as_u64().unwrap() as usize;
+            let extras = case["extras"].as_u64().unwrap() as usize;
+            let mut seen: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+            let mut flat: Vec<usize> = Vec::new();
+            for h in 0..hubs {
+                for i in 0..spokes {
+                    let b = (h * hub_offset + i * hub_stride) % nodes;
+                    if h != b && seen.insert((h.min(b), h.max(b))) {
+                        flat.push(h);
+                        flat.push(b);
+                    }
+                }
+            }
+            for i in 0..nodes {
+                for k in 0..extras {
+                    let b = (i * extra_stride + extra_offset + k * extra_spacing) % nodes;
+                    if i != b && seen.insert((i.min(b), i.max(b))) {
+                        flat.push(i);
+                        flat.push(b);
+                    }
+                }
+            }
+            let ids: Vec<String> = (0..nodes).map(|i| format!("n{i}")).collect();
+            let mut sim = make_sim(ids, flat).unwrap();
+            // Run to the freeze point, not past it: the page stops asking there.
+            while sim.alpha > GRAPH_ALPHA_FLOOR {
+                sim_step(&mut sim);
+            }
+            let pos = &sim.pos;
+            let cell = 60.0;
+            let mut bins: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(nodes);
+            for i in 0..nodes {
+                bins.entry(((pos[2 * i] / cell).floor() as i64, (pos[2 * i + 1] / cell).floor() as i64))
+                    .or_default()
+                    .push(i);
+            }
+            let mut overlapping = 0usize;
+            let mut nearest = f64::MAX;
+            for i in 0..nodes {
+                let key = ((pos[2 * i] / cell).floor() as i64, (pos[2 * i + 1] / cell).floor() as i64);
+                for dx in -2..=2 {
+                    for dy in -2..=2 {
+                        for &j in bins.get(&(key.0 + dx, key.1 + dy)).map(|v| v.as_slice()).unwrap_or(&[]) {
+                            if j <= i {
+                                continue;
+                            }
+                            let d = ((pos[2 * i] - pos[2 * j]).powi(2)
+                                + (pos[2 * i + 1] - pos[2 * j + 1]).powi(2))
+                                .sqrt();
+                            nearest = nearest.min(d);
+                            if d < sim.radius[i] + sim.radius[j] {
+                                overlapping += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let xs: Vec<f64> = pos.iter().step_by(2).copied().collect();
+            let ys: Vec<f64> = pos.iter().skip(1).step_by(2).copied().collect();
+            let span = |values: &[f64]| values.iter().fold((f64::MAX, f64::MIN), |acc, v| (acc.0.min(*v), acc.1.max(*v)));
+            let (x_lo, x_hi) = span(&xs);
+            let (y_lo, y_hi) = span(&ys);
+            let extent = (x_hi - x_lo).max(y_hi - y_lo);
+            let inv = &case["invariants"];
+            let was = inv["was"].as_str().unwrap();
+            assert!(
+                overlapping <= inv["overlapping_pairs_at_most"].as_u64().unwrap() as usize,
+                "{}: {overlapping} pairs of notes are drawn on top of each other; before the fix, {was}",
+                case["name"]
+            );
+            assert!(
+                nearest >= inv["nearest_neighbour_at_least"].as_f64().unwrap(),
+                "{}: nearest neighbour {nearest:.1} px; before the fix, {was}",
+                case["name"]
+            );
+            assert!(
+                extent >= inv["extent_at_least"].as_f64().unwrap(),
+                "{}: the map is only {extent:.0} px across; before the fix, {was}",
+                case["name"]
+            );
+        }
     }
 }

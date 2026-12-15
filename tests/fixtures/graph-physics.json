@@ -1,0 +1,86 @@
+{
+  "why": "One copy of the graph layout rules. lib.rs sim_step, dev/ipc-harness/server.py sim_step and src/graph.js step() all read these numbers, and every one of them must pass the same crowding cases. Today's layout failed all three: 3,533 overlapping note pairs in the 300-node case.",
+  "constants": {
+    "GRAPH_CELL": 200,
+    "GRAPH_REPULSION_RANGE2": 40000,
+    "GRAPH_REPULSION": 2600,
+    "GRAPH_CONTACT_GAP": 1.35,
+    "GRAPH_REPULSION_NODES": 300,
+    "GRAPH_CONTACT": 0.6,
+    "GRAPH_SPRING": 0.9,
+    "GRAPH_SPRING_REST": 78,
+    "GRAPH_REST_PER_DEGREE": 12,
+    "GRAPH_GRAVITY": 0.0012,
+    "GRAPH_GRAVITY_NODES": 400,
+    "GRAPH_VELOCITY_CLAMP": 14,
+    "GRAPH_DAMPING": 0.55,
+    "GRAPH_ALPHA_DECAY": 0.94,
+    "GRAPH_ALPHA_FLOOR": 0.02,
+    "GRAPH_DRAG_ALPHA_FLOOR": 0.12,
+    "GRAPH_RELAX_SWEEPS": 3,
+    "GRAPH_NODE_RADIUS_BASE": 3.5,
+    "GRAPH_NODE_RADIUS_PER_DEGREE": 2.4,
+    "GRAPH_NODE_RADIUS_MAX": 13
+  },
+  "radius": "a node of degree d draws at min(GRAPH_NODE_RADIUS_MAX, GRAPH_NODE_RADIUS_BASE + sqrt(d) * GRAPH_NODE_RADIUS_PER_DEGREE)",
+  "forces": {
+    "repulsion": "GRAPH_REPULSION * (1 + n / GRAPH_REPULSION_NODES) * need^2 / 100 / d^2 * alpha, where need = (r_i + r_j) * GRAPH_CONTACT_GAP; within GRAPH_REPULSION_RANGE2",
+    "contact": "while d < need, add GRAPH_CONTACT * (need - d); it does not wait for alpha, because a cooled layout must not keep an overlap",
+    "spring": "rest = GRAPH_SPRING_REST + GRAPH_REST_PER_DEGREE * sqrt(max(deg_i, deg_j)); stiffness = GRAPH_SPRING / max(1, min(deg_i, deg_j))",
+    "gravity": "GRAPH_GRAVITY / (1 + n / GRAPH_GRAVITY_NODES), toward the anchor",
+    "relax": "GRAPH_RELAX_SWEEPS sweeps over the spatial hash pushing any pair closer than need apart, before a dragged node is pinned"
+  },
+  "generator": {
+    "hubs": 3,
+    "hub_offset": 7,
+    "hub_stride": 11,
+    "extra_stride": 5,
+    "extra_offset": 3,
+    "extra_spacing": 17,
+    "rule": "note ids are n0..n{nodes-1}; hub h links (h*hub_offset + i*hub_stride) % nodes for i in 0..spokes; every note i links (i*extra_stride + extra_offset + k*extra_spacing) % nodes for k in 0..extras; never to itself; unordered pairs deduplicated"
+  },
+  "cases": [
+    {
+      "name": "small vault",
+      "nodes": 25,
+      "spokes": 8,
+      "extras": 4,
+      "ticks": 200,
+      "backend_only": false,
+      "invariants": {
+        "overlapping_pairs_at_most": 0,
+        "nearest_neighbour_at_least": 30,
+        "extent_at_least": 200,
+        "was": "today: extent 186, nearest neighbour 20.1 px, no overlap at this size"
+      }
+    },
+    {
+      "name": "hub vault",
+      "nodes": 300,
+      "spokes": 60,
+      "extras": 6,
+      "ticks": 240,
+      "backend_only": false,
+      "invariants": {
+        "overlapping_pairs_at_most": 5,
+        "nearest_neighbour_at_least": 22,
+        "extent_at_least": 500,
+        "was": "today: extent 385, 55 overlapping note pairs, nearest neighbour 8.0 px"
+      }
+    },
+    {
+      "name": "big vault",
+      "nodes": 1200,
+      "spokes": 90,
+      "extras": 6,
+      "ticks": 240,
+      "backend_only": true,
+      "invariants": {
+        "overlapping_pairs_at_most": 200,
+        "nearest_neighbour_at_least": 10,
+        "extent_at_least": 900,
+        "was": "today: extent 542, 1,389 overlapping note pairs, nearest neighbour 0.4 px"
+      }
+    }
+  ]
+}

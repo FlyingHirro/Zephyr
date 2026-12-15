@@ -60,8 +60,34 @@ MAX_META_FIELDS = 24
 META_FIELD_CHARS = 140
 MAX_GRAPH_NODES = 4000
 MAX_GRAPH_EDGES = 8000
+# Graph physics, the same numbers lib.rs and src/graph.js read (fixture:
+# tests/fixtures/graph-physics.json).
 GRAPH_CELL = 200.0
 GRAPH_REPULSION_RANGE2 = GRAPH_CELL * GRAPH_CELL
+GRAPH_REPULSION = 2600.0
+GRAPH_CONTACT_GAP = 1.35
+GRAPH_REPULSION_NODES = 300.0
+GRAPH_CONTACT = 0.6
+GRAPH_SPRING = 0.9
+GRAPH_SPRING_REST = 78.0
+GRAPH_REST_PER_DEGREE = 12.0
+GRAPH_GRAVITY = 0.0012
+GRAPH_GRAVITY_NODES = 400.0
+GRAPH_VELOCITY_CLAMP = 14.0
+GRAPH_DAMPING = 0.55
+GRAPH_ALPHA_DECAY = 0.94
+GRAPH_ALPHA_FLOOR = 0.02
+GRAPH_DRAG_ALPHA_FLOOR = 0.12
+GRAPH_RELAX_SWEEPS = 3
+GRAPH_NODE_RADIUS_BASE = 3.5
+GRAPH_NODE_RADIUS_PER_DEGREE = 2.4
+GRAPH_NODE_RADIUS_MAX = 13.0
+
+
+def graph_radius(degree: int) -> float:
+    """Mirror of lib.rs graph_radius: degree sizes the node, and the node sizes its room."""
+    return min(GRAPH_NODE_RADIUS_MAX,
+               GRAPH_NODE_RADIUS_BASE + math.sqrt(degree) * GRAPH_NODE_RADIUS_PER_DEGREE)
 
 # "changes" is lib.rs's change counter: every write, rename and delete moves it, and
 # an index remembers the value it was built against.
@@ -1026,6 +1052,11 @@ def build_index(root: Path, generation: int = 0) -> dict:
     edges = []
     backlinks: dict[str, list[str]] = {}
     unresolved: dict[str, int] = {}
+    # Mirror of build_index: one edge per unordered pair, one backlink row per
+    # source note, one ghost mention per source note.
+    seen_pairs: set[tuple[str, str]] = set()
+    seen_back: set[tuple[str, str]] = set()
+    seen_ghost: set[tuple[str, str]] = set()
 
     for meta, _ in scanned:
         for link in meta["links"]:
@@ -1033,17 +1064,29 @@ def build_index(root: Path, generation: int = 0) -> dict:
             if target:
                 if target == meta["path"]:
                     continue
+                if (target, meta["path"]) not in seen_back:
+                    seen_back.add((target, meta["path"]))
+                    backlinks.setdefault(target, []).append(meta["path"])
+                pair = (meta["path"], target) if meta["path"] < target else (target, meta["path"])
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
                 edges.append({"from": meta["path"], "to": target})
                 degree[meta["path"]] = degree.get(meta["path"], 0) + 1
                 degree[target] = degree.get(target, 0) + 1
-                backlinks.setdefault(target, []).append(meta["path"])
             else:
+                if (link, meta["path"]) in seen_ghost:
+                    continue
+                seen_ghost.add((link, meta["path"]))
                 unresolved[link] = unresolved.get(link, 0) + 1
 
     for name, count in unresolved.items():
         nodes.append({"id": f"u:{name}", "name": name, "degree": count, "resolved": False})
+    # Only notes that exist get a neighbour count; a ghost keeps its degree, which
+    # is how many notes ask for it (mirror of crates/vault/src/index.rs).
     for node in nodes:
-        node["degree"] = degree.get(node["id"], 0)
+        if node["resolved"]:
+            node["degree"] = degree.get(node["id"], 0)
 
     tasks = [t for _, ts in scanned for t in ts]
     tag_counts: dict[str, int] = {}
@@ -1593,6 +1636,11 @@ class GraphSim:
         self.hold = None
         pairs = zip(flat_edges[0::2], flat_edges[1::2])
         self.edges = [(a, b) for a, b in pairs if a < n and b < n and a != b]
+        self.degree = [0] * n
+        for a, b in self.edges:
+            self.degree[a] += 1
+            self.degree[b] += 1
+        self.radius = [graph_radius(d) for d in self.degree]
 
 
 def sim_step(sim: GraphSim) -> dict:
@@ -1600,7 +1648,10 @@ def sim_step(sim: GraphSim) -> dict:
     if n == 0:
         sim.alpha = 0.0
         return {"positions": [], "alpha": 0.0}
-    alpha = max(sim.alpha, 0.02)
+    alpha = max(sim.alpha, GRAPH_ALPHA_FLOOR)
+    # Same rule as lib.rs: repulsion grows with the vault, gravity lets go.
+    rep = GRAPH_REPULSION * (1.0 + n / GRAPH_REPULSION_NODES)
+    gravity = GRAPH_GRAVITY / (1.0 + n / GRAPH_GRAVITY_NODES)
     cells: dict[tuple[int, int], list[int]] = {}
     for i in range(n):
         key = (math.floor(sim.pos[2 * i] / GRAPH_CELL), math.floor(sim.pos[2 * i + 1] / GRAPH_CELL))
@@ -1629,8 +1680,12 @@ def sim_step(sim: GraphSim) -> dict:
                         away = 1.0 if i < j else -1.0
                         d2 = 1.0
                         ddx, ddy = away, 0.5 * away
-                    force = (2600.0 / d2) * alpha
+                    need = (sim.radius[i] + sim.radius[j]) * GRAPH_CONTACT_GAP
                     d = math.sqrt(d2)
+                    force = rep * need * need / 100.0 / d2 * alpha
+                    if d < need:
+                        # A cooled layout must never keep two notes overlapping.
+                        force += GRAPH_CONTACT * (need - d)
                     fx += (ddx / d) * force
                     fy += (ddy / d) * force
         sim.vel[2 * i] += fx
@@ -1639,19 +1694,52 @@ def sim_step(sim: GraphSim) -> dict:
         dx = sim.pos[2 * b] - sim.pos[2 * a]
         dy = sim.pos[2 * b + 1] - sim.pos[2 * a + 1]
         d = max(math.sqrt(dx * dx + dy * dy), 1.0)
-        force = ((d - 78.0) / d) * 0.12 * alpha
+        da, db = sim.degree[a], sim.degree[b]
+        rest = GRAPH_SPRING_REST + GRAPH_REST_PER_DEGREE * math.sqrt(max(da, db))
+        stiff = GRAPH_SPRING / max(1, min(da, db))
+        force = ((d - rest) / d) * stiff * alpha
         sim.vel[2 * a] += dx * force
         sim.vel[2 * a + 1] += dy * force
         sim.vel[2 * b] -= dx * force
         sim.vel[2 * b + 1] -= dy * force
     ax, ay = sim.anchor
     for i in range(n):
-        sim.vel[2 * i] += (ax - sim.pos[2 * i]) * 0.0016 * alpha
-        sim.vel[2 * i + 1] += (ay - sim.pos[2 * i + 1]) * 0.0016 * alpha
-        sim.pos[2 * i] += max(-14.0, min(14.0, sim.vel[2 * i]))
-        sim.pos[2 * i + 1] += max(-14.0, min(14.0, sim.vel[2 * i + 1]))
-        sim.vel[2 * i] *= 0.55
-        sim.vel[2 * i + 1] *= 0.55
+        sim.vel[2 * i] += (ax - sim.pos[2 * i]) * gravity * alpha
+        sim.vel[2 * i + 1] += (ay - sim.pos[2 * i + 1]) * gravity * alpha
+        sim.pos[2 * i] += max(-GRAPH_VELOCITY_CLAMP, min(GRAPH_VELOCITY_CLAMP, sim.vel[2 * i]))
+        sim.pos[2 * i + 1] += max(-GRAPH_VELOCITY_CLAMP, min(GRAPH_VELOCITY_CLAMP, sim.vel[2 * i + 1]))
+        sim.vel[2 * i] *= GRAPH_DAMPING
+        sim.vel[2 * i + 1] *= GRAPH_DAMPING
+    for _ in range(GRAPH_RELAX_SWEEPS):
+        # Contact relaxation, same rule as lib.rs: notes may not be drawn on top
+        # of each other, so positions are corrected instead of waiting for forces.
+        bins: dict[tuple[int, int], list[int]] = {}
+        for i in range(n):
+            key = (math.floor(sim.pos[2 * i] / GRAPH_CELL), math.floor(sim.pos[2 * i + 1] / GRAPH_CELL))
+            bins.setdefault(key, []).append(i)
+        for i in range(n):
+            key = (math.floor(sim.pos[2 * i] / GRAPH_CELL), math.floor(sim.pos[2 * i + 1] / GRAPH_CELL))
+            held = sim.hold is not None and sim.hold[0] == i
+            for dx in range(-1, 2):
+                for dy in range(-1, 2):
+                    for j in bins.get((key[0] + dx, key[1] + dy), ()):
+                        if j <= i:
+                            continue
+                        need = (sim.radius[i] + sim.radius[j]) * GRAPH_CONTACT_GAP
+                        ddx = sim.pos[2 * j] - sim.pos[2 * i]
+                        ddy = sim.pos[2 * j + 1] - sim.pos[2 * i + 1]
+                        d = math.hypot(ddx, ddy)
+                        if d >= need or d < 1e-6:
+                            continue
+                        pushed = (need - d) / 2
+                        other_held = sim.hold is not None and sim.hold[0] == j
+                        share = pushed * 2 if (held or other_held) else pushed
+                        if not held:
+                            sim.pos[2 * i] -= ddx / d * share
+                            sim.pos[2 * i + 1] -= ddy / d * share
+                        if not other_held:
+                            sim.pos[2 * j] += ddx / d * share
+                            sim.pos[2 * j + 1] += ddy / d * share
     if sim.hold is not None:
         i, x, y = sim.hold
         if i < n:
@@ -1659,7 +1747,8 @@ def sim_step(sim: GraphSim) -> dict:
             sim.pos[2 * i + 1] = y
             sim.vel[2 * i] = 0.0
             sim.vel[2 * i + 1] = 0.0
-    sim.alpha = max(sim.alpha * 0.94, 0.12) if sim.hold is not None else sim.alpha * 0.94
+    sim.alpha = max(sim.alpha * GRAPH_ALPHA_DECAY, GRAPH_DRAG_ALPHA_FLOOR) \
+        if sim.hold is not None else sim.alpha * GRAPH_ALPHA_DECAY
     return {"positions": list(sim.pos), "alpha": sim.alpha}
 
 

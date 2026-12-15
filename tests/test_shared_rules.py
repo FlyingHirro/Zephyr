@@ -12,12 +12,16 @@ Run: python -m unittest tests.test_shared_rules
 """
 import importlib.util
 import json
+import math
 import re
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = json.loads((ROOT / "tests" / "fixtures" / "text-rules.json").read_text(encoding="utf-8"))
+GRAPH = json.loads((ROOT / "tests" / "fixtures" / "graph-physics.json").read_text(encoding="utf-8"))
+EDGES = json.loads((ROOT / "tests" / "fixtures" / "graph-edges.json").read_text(encoding="utf-8"))
 
 
 def harness():
@@ -87,6 +91,136 @@ class TextRulesTest(unittest.TestCase):
         for case in FIXTURE["splice"]:
             self.assertEqual(self.h.splice_line(case["content"], case["line"], case["body"]), case["expect"],
                              f"line {case['line']} of {case['content']!r}: {case.get('why', '')}")
+
+
+class GraphPhysicsTest(unittest.TestCase):
+    """tests/fixtures/graph-physics.json: the graph layout's numbers and the crowding
+    cases. lib.rs is the reference; the page (graph.js) and this harness are mirrors,
+    so all three are checked against the same file and run the same cases."""
+    h = harness()
+
+    def test_the_layout_numbers_are_one_shared_copy(self):
+        rust = (ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        page = (ROOT / "src" / "graph.js").read_text(encoding="utf-8")
+        for name, value in GRAPH["constants"].items():
+            kind = "usize" if name == "GRAPH_RELAX_SWEEPS" else "f64"
+            found = re.search(rf"^const {name}: {kind} = ([^;]+);", rust, flags=re.M)
+            self.assertIsNotNone(found, f"lib.rs has no {name}")
+            expr = found.group(1).strip()
+            if re.fullmatch(r'[\d.]+', expr):
+                self.assertEqual(float(expr), float(value), f"lib.rs {name}")
+            else:
+                # Derived rather than written out: check the derivation itself.
+                self.assertEqual(expr, "GRAPH_CELL * GRAPH_CELL", f"lib.rs {name}")
+                self.assertEqual(value, GRAPH["constants"]["GRAPH_CELL"] ** 2, f"fixture {name}")
+            self.assertEqual(getattr(self.h, name), value, f"the harness has no {name} or a different one")
+            js = re.search(rf"const {name} = ([\d.]+);", page)
+            self.assertIsNotNone(js, f"graph.js has no {name}")
+            self.assertEqual(float(js.group(1)), float(value), f"graph.js {name}")
+        # The range is derived from the cell in lib.rs, written out in the others.
+        self.assertIn("const GRAPH_REPULSION_RANGE2: f64 = GRAPH_CELL * GRAPH_CELL;", rust)
+        self.assertEqual(float(re.search(r"const GRAPH_REPULSION_RANGE2 = ([\d.]+);", page).group(1)),
+                         GRAPH["constants"]["GRAPH_CELL"] ** 2)
+
+    def test_the_node_radius_is_one_rule(self):
+        c = GRAPH["constants"]
+        for degree in (0, 1, 4, 9, 40, 100, 1000):
+            want = min(c["GRAPH_NODE_RADIUS_MAX"],
+                       c["GRAPH_NODE_RADIUS_BASE"] + math.sqrt(degree) * c["GRAPH_NODE_RADIUS_PER_DEGREE"])
+            self.assertEqual(self.h.graph_radius(degree), want, f"radius at degree {degree}")
+        page = (ROOT / "src" / "graph.js").read_text(encoding="utf-8")
+        for name in ("GRAPH_NODE_RADIUS_MAX", "GRAPH_NODE_RADIUS_BASE", "GRAPH_NODE_RADIUS_PER_DEGREE"):
+            self.assertIn(name, page, f"graph.js does not size nodes with {name}")
+
+    def test_the_harness_layout_grows_with_the_vault(self):
+        """The same cases lib.rs and graph.js run. The layout freezes when alpha
+        reaches GRAPH_ALPHA_FLOOR, and that frozen map is what the user is shown."""
+        h = self.h
+        gen = GRAPH["generator"]
+        for case in GRAPH["cases"]:
+            n = case["nodes"]
+            ids = [f"n{i}" for i in range(n)]
+            pairs: set[tuple[int, int]] = set()
+            flat: list[int] = []
+
+            def link(a: int, b: int) -> None:
+                if a == b:
+                    return
+                key = (min(a, b), max(a, b))
+                if key in pairs:
+                    return
+                pairs.add(key)
+                flat.extend((a, b))
+
+            for hub in range(gen["hubs"]):
+                for i in range(case["spokes"]):
+                    link(hub, (hub * gen["hub_offset"] + i * gen["hub_stride"]) % n)
+            for i in range(n):
+                for k in range(case["extras"]):
+                    link(i, (i * gen["extra_stride"] + gen["extra_offset"] + k * gen["extra_spacing"]) % n)
+
+            sim = h.GraphSim(ids, flat)
+            frames = 0
+            while sim.alpha > GRAPH["constants"]["GRAPH_ALPHA_FLOOR"]:
+                h.sim_step(sim)
+                frames += 1
+            self.assertLessEqual(frames, 120, f"{case['name']} never cooled")
+
+            radius = [h.graph_radius(d) for d in sim.degree]
+            bins: dict[tuple[int, int], list[int]] = {}
+            for i in range(n):
+                bins.setdefault((int(sim.pos[2 * i] // 60), int(sim.pos[2 * i + 1] // 60)), []).append(i)
+            overlapping = 0
+            nearest = math.inf
+            for i in range(n):
+                gx, gy = int(sim.pos[2 * i] // 60), int(sim.pos[2 * i + 1] // 60)
+                for dx in range(-2, 3):
+                    for dy in range(-2, 3):
+                        for j in bins.get((gx + dx, gy + dy), ()):
+                            if j <= i:
+                                continue
+                            d = math.hypot(sim.pos[2 * i] - sim.pos[2 * j], sim.pos[2 * i + 1] - sim.pos[2 * j + 1])
+                            nearest = min(nearest, d)
+                            if d < radius[i] + radius[j]:
+                                overlapping += 1
+            xs = sim.pos[0::2]
+            ys = sim.pos[1::2]
+            extent = max(max(xs) - min(xs), max(ys) - min(ys))
+            inv = case["invariants"]
+            was = inv["was"]
+            self.assertLessEqual(overlapping, inv["overlapping_pairs_at_most"],
+                                 f"{case['name']}: {overlapping} pairs of notes are drawn on top of "
+                                 f"each other; before the fix, {was}")
+            self.assertGreaterEqual(nearest, inv["nearest_neighbour_at_least"],
+                                    f"{case['name']}: nearest neighbour {nearest:.1f} px; before the fix, {was}")
+            self.assertGreaterEqual(extent, inv["extent_at_least"],
+                                    f"{case['name']}: the map is only {extent:.0f} px across; before the fix, {was}")
+
+    def test_index_edges_are_relations_not_mention_counts(self):
+        """tests/fixtures/graph-edges.json, the same file zephyr-vault's own test runs."""
+        h = self.h
+        root = Path(tempfile.mkdtemp(prefix="zephyr-edges-"))
+        for name, text in EDGES["notes"].items():
+            (root / name).write_text(text, encoding="utf-8")
+        index = h.build_index(root)
+        # The harness speaks in absolute paths; the fixture names notes by file.
+        name = lambda path: Path(path).name
+        pairs = sorted({tuple(sorted((name(e["from"]), name(e["to"])))) for e in index["edges"]})
+        want = sorted(tuple(sorted(pair)) for pair in EDGES["expect"]["edges"])
+        self.assertEqual(pairs, want, EDGES["why"])
+        self.assertEqual(index["stats"]["edges"], EDGES["expect"]["stats_edges"])
+        for node in index["nodes"]:
+            if name(node["id"]) in EDGES["expect"]["degrees"]:
+                self.assertEqual(node["degree"], EDGES["expect"]["degrees"][name(node["id"])],
+                                 f"degree of {node['id']} counted mentions, not neighbours")
+        backlinks = {name(key): sorted(name(source) for source in rows)
+                     for key, rows in index["backlinks"].items()}
+        for target, sources in EDGES["expect"]["backlinks"].items():
+            self.assertEqual(backlinks[target], sorted(sources),
+                             f"backlinks of {target} name the same note twice")
+        ghosts = {node["name"]: node["degree"] for node in index["nodes"] if not node["resolved"]}
+        for ghost, count in EDGES["expect"]["unresolved"].items():
+            self.assertEqual(ghosts[ghost], count, f"ghost {ghost} counted per mention")
 
 
 class LimitsTest(unittest.TestCase):
