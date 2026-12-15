@@ -1396,9 +1396,13 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
                             continue;
                         }
                         if d2 < 1.0 {
+                            // Too close to have a direction: push the pair apart along
+                            // a fixed line, each its own way. The same push for both
+                            // sent two overlapping notes off together at full speed.
+                            let away = if i < j { 1.0 } else { -1.0 };
                             d2 = 1.0;
-                            ddx = 1.0;
-                            ddy = 0.5;
+                            ddx = away;
+                            ddy = 0.5 * away;
                         }
                         let f = (2600.0 / d2) * alpha;
                         let d = d2.sqrt();
@@ -2880,6 +2884,25 @@ mod tests {
         assert_eq!(tick.positions[4], 123.0);
         assert_eq!(tick.positions[5], -45.0);
         assert!(tick.alpha >= 0.12, "a drag keeps the layout warm");
+    }
+
+    #[test]
+    fn two_nodes_on_the_same_spot_push_apart_instead_of_flying_off_together() {
+        // Two unlinked notes the spiral dropped on (almost) one point: in the
+        // Roblox Research vault they ran off together at full speed for a second.
+        let mut sim = make_sim(vec!["a".into(), "b".into()], vec![]).expect("sim");
+        sim.pos = vec![62.0, 116.4, 62.3, 116.4];
+        for _ in 0..10 {
+            sim_step(&mut sim);
+        }
+        let (dx, dy) = (sim.pos[2] - sim.pos[0], sim.pos[3] - sim.pos[1]);
+        assert!((dx * dx + dy * dy).sqrt() > 20.0, "they separate: {:?}", sim.pos);
+        let mid = ((sim.pos[0] + sim.pos[2]) / 2.0, (sim.pos[1] + sim.pos[3]) / 2.0);
+        assert!(
+            (mid.0 - 62.15).abs() < 30.0 && (mid.1 - 116.4).abs() < 30.0,
+            "the pair stays where it spawned: {:?}",
+            sim.pos
+        );
     }
 
     fn small_sim() -> GraphSim {
