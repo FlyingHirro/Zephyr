@@ -481,3 +481,47 @@ tagged.pause();
 rafQueue.length = 0;   // leave no frame pending when the file finishes
 
 
+
+// Panning follows the pointer frame by frame on the Rust layout too, not only
+// when the button is let go: the backend loop used to skip the camera, so the
+// view sat still for the whole drag and jumped on release.
+rafQueue.length = 0;
+const panSeen = { ticks: 0 };
+let panAlpha = 0.5;
+const panGraph = globalThis.window.ZephyrGraph.create(canvas, () => {}, {
+    async seed(ids) { return { positions: ids.flatMap((_, i) => [i * 40, i * 30]), alpha: panAlpha }; },
+    async tick() { panSeen.ticks++; return { positions: [0, 0, 40, 30], alpha: panAlpha }; },
+    stop() {}
+});
+panGraph.setData(nodes(2), [{ from: 'n0', to: 'n1' }]);
+rafFlush(); await settle();                   // seeded, still settling
+let panFrom = panGraph.camera();
+fire('mousedown', { clientX: 700, clientY: 500 });
+fire('mousemove', { clientX: 640, clientY: 470 });
+rafFlush(); await settle();
+let panNow = panGraph.camera();
+check('a pan moves the camera on the next frame while the layout settles',
+    Math.abs(panNow.x - (panFrom.x + 60 / panFrom.scale)) < 0.5 &&
+    Math.abs(panNow.y - (panFrom.y + 30 / panFrom.scale)) < 0.5,
+    JSON.stringify({ panFrom, panNow }));
+fireDoc('mouseup', { clientX: 640, clientY: 470 });
+// Let it settle, then pan a still graph.
+panAlpha = 0;
+for (let i = 0; i < 5 && pending(); i++) { rafFlush(); await settle(); }
+const ticksBefore = panSeen.ticks;
+panFrom = panGraph.camera();
+fire('mousedown', { clientX: 700, clientY: 500 });
+fire('mousemove', { clientX: 650, clientY: 520 });
+rafFlush(); await settle();
+panNow = panGraph.camera();
+check('a pan moves the camera on the next frame once the layout is still',
+    Math.abs(panNow.x - (panFrom.x + 50 / panFrom.scale)) < 0.5 &&
+    Math.abs(panNow.y - (panFrom.y - 20 / panFrom.scale)) < 0.5,
+    JSON.stringify({ panFrom, panNow }));
+fire('mousemove', { clientX: 600, clientY: 540 });
+rafFlush(); await settle();
+fireDoc('mouseup', { clientX: 600, clientY: 540 });
+check('panning a still graph asks the backend for no physics', panSeen.ticks === ticksBefore,
+    `${ticksBefore} -> ${panSeen.ticks}`);
+panGraph.pause();
+rafQueue.length = 0;
