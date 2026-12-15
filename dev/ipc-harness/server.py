@@ -1624,8 +1624,11 @@ def sim_step(sim: GraphSim) -> dict:
                     if d2 > GRAPH_REPULSION_RANGE2:
                         continue
                     if d2 < 1.0:
+                        # Each its own way, as in lib.rs: one push for both sent a
+                        # pair of overlapping notes off together.
+                        away = 1.0 if i < j else -1.0
                         d2 = 1.0
-                        ddx, ddy = 1.0, 0.5
+                        ddx, ddy = away, 0.5 * away
                     force = (2600.0 / d2) * alpha
                     d = math.sqrt(d2)
                     fx += (ddx / d) * force
