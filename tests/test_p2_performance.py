@@ -435,5 +435,56 @@ class DatabaseStateTest(BrowserHarness):
         self.run_page({"Alpha.md": b"a\n", "Projects/Beta.md": b"beta\n", "Projects/Gamma.md": b"g\n"}, body)
 
 
+def hub_vault(notes=180, spokes=60, extras=4):
+    """A vault shaped like a real one: three hub notes, every note linking a few,
+    and hub mentions repeated so the index has to treat a link as a relation."""
+    files = {}
+    for h in range(3):
+        targets = [f"[[Note {(h * 7 + i * 11) % notes}]]" for i in range(spokes)]
+        files[f"Hub {h}.md"] = f"# Hub {h}\n\n{' '.join(targets)}\n\n{' '.join(targets[:12])}\n".encode("utf-8")
+    for i in range(notes):
+        targets = [f"[[Note {(i * 5 + 3 + k * 17) % notes}]]" for k in range(extras)]
+        files[f"Note {i}.md"] = f"# Note {i}\n\n{' '.join(targets)}\n".encode("utf-8")
+    return files
+
+
+class GraphCrowdingTest(GraphCalls, BrowserHarness):
+    """A large vault in the graph pane. Before the fix the layout collapsed into a
+    fixed-size knot: notes drawn on top of each other, every name piled on the next.
+    The page's own probe reports the crowding, so this checks what the user is shown."""
+
+    G = "document.getElementById('graph-canvas').graph"
+
+    def test_a_large_vault_gets_a_map_not_a_knot(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Hub 0")).to_have_count(1)
+            self.jump(page, "Hub 0")
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            self.ticks_settle(page)
+
+            stats = page.evaluate(f"{self.G}.crowdingStats()")
+            self.assertGreaterEqual(stats["nodes"], 180, stats)
+            self.assertLessEqual(stats["overlapping"], 6,
+                                 f"{stats['overlapping']} notes are drawn on top of each other")
+            self.assertGreaterEqual(stats["nearestScreen"], 14, stats)
+            self.assertGreater(stats["labels"], 0, "no names drawn at all")
+            self.assertLessEqual(stats["labels"], stats["nodes"], stats)
+
+            # A repeated [[link]] is one relation between two notes, not several springs.
+            index = page.evaluate("(root) => window.__TAURI__.core.invoke('vault_index', {root, force: true})",
+                                  str(root))
+            pairs = {tuple(sorted((e["from"], e["to"]))) for e in index["edges"]}
+            self.assertEqual(len(index["edges"]), len(pairs), "repeated mentions became extra edges")
+            self.assertEqual(index["stats"]["edges"], len(pairs))
+
+            # The hubs are the biggest nodes, and a hub is capped, not enormous.
+            biggest = max(page.evaluate(f"{self.G}.positions()"), key=lambda p: p["r"])
+            self.assertTrue(Path(biggest["id"]).name.startswith("Hub"), biggest)
+            self.assertLessEqual(biggest["r"], 13, biggest)
+
+        self.run_page(hub_vault(), body)
+
+
 if __name__ == "__main__":
     unittest.main()

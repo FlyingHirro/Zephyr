@@ -1,0 +1,18 @@
+{
+  "why": "A link is a relation between two notes, not a tally of mentions. The vault crate build_index and dev/ipc-harness/server.py cmd_index build the same graph from these notes and must agree with this file: one edge per unordered pair, degree = distinct neighbours, one backlink row per source note.",
+  "notes": {
+    "Alpha.md": "# Alpha\n\nSee [[Beta]] and [[Beta|again]] and [[Beta]].\n\n[[Gamma]] twice more: [[Gamma]] and [[Gamma]].\n\n[[Ghost]] is not a note.\n",
+    "Beta.md": "# Beta\n\nBack to [[Alpha]], then [[Alpha]] again.\n",
+    "Gamma.md": "# Gamma\n\n[[Alpha]].\n"
+  },
+  "expect": {
+    "edges": [
+      ["Alpha.md", "Beta.md"],
+      ["Alpha.md", "Gamma.md"]
+    ],
+    "degrees": { "Alpha.md": 2, "Beta.md": 1, "Gamma.md": 1 },
+    "backlinks": { "Beta.md": ["Alpha.md"], "Alpha.md": ["Beta.md", "Gamma.md"], "Gamma.md": ["Alpha.md"] },
+    "stats_edges": 2,
+    "unresolved": { "Ghost": 1 }
+  }
+}

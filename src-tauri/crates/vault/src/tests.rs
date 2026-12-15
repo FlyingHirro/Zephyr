@@ -186,3 +186,69 @@ fn the_cli_has_no_write_path_of_its_own() {
     }
     assert!(code.contains("create_at("), "add goes through storage::create_at");
 }
+
+/// tests/fixtures/graph-edges.json: a link is a relation between two notes, not a
+/// tally of mentions. Repeating [[Beta]] in one note is one edge, one neighbour in
+/// the degree and one backlink row. The graph layout reads those numbers, so
+/// multiplying them is what crushed the view in a large vault.
+#[test]
+fn graph_edges_are_relations_not_mention_counts() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/graph-edges.json")).unwrap();
+    let root = temp_vault("graph-edges");
+    for (name, text) in fixture["notes"].as_object().unwrap() {
+        fs::write(root.join(name), text.as_str().unwrap()).unwrap();
+    }
+    let index = build_index(&root);
+    // The index speaks in absolute paths; the fixture names notes by file.
+    let base = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+
+    let mut pairs: Vec<(String, String)> = index
+        .edges
+        .iter()
+        .map(|e| {
+            let (from, to) = (base(&e.from), base(&e.to));
+            if from < to { (from, to) } else { (to, from) }
+        })
+        .collect();
+    pairs.sort();
+    let mut want: Vec<(String, String)> = fixture["expect"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let a = e[0].as_str().unwrap().to_string();
+            let b = e[1].as_str().unwrap().to_string();
+            if a < b { (a, b) } else { (b, a) }
+        })
+        .collect();
+    want.sort();
+    assert_eq!(pairs, want, "{}", fixture["why"].as_str().unwrap());
+    assert_eq!(index.stats.edges, fixture["expect"]["stats_edges"].as_u64().unwrap() as usize);
+
+    for (id, degree) in fixture["expect"]["degrees"].as_object().unwrap() {
+        let node = index.nodes.iter().find(|n| base(&n.id) == *id).unwrap();
+        assert_eq!(node.degree, degree.as_u64().unwrap() as usize, "degree of {id}");
+    }
+    for (target, sources) in fixture["expect"]["backlinks"].as_object().unwrap() {
+        let key = root.join(target).to_string_lossy().to_string();
+        let mut got: Vec<String> = index.backlinks.get(&key).unwrap().iter().map(|p| base(p)).collect();
+        got.sort();
+        let mut want: Vec<String> = sources
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap().to_string())
+            .collect();
+        want.sort();
+        assert_eq!(got, want, "backlinks of {target} name the same note twice");
+    }
+    // A link to a note nobody has written is a ghost node, and its degree is how
+    // many notes ask for it — once per asking note, not once per mention.
+    for (name, count) in fixture["expect"]["unresolved"].as_object().unwrap() {
+        let ghost = index.nodes.iter().find(|n| n.id == format!("u:{name}")).unwrap();
+        assert!(!ghost.resolved, "{name} should be an unresolved node");
+        assert_eq!(ghost.degree, count.as_u64().unwrap() as usize, "ghost {name} counted per mention");
+    }
+    fs::remove_dir_all(&root).ok();
+}
