@@ -1,7 +1,8 @@
 """Every text file in the repository is UTF-8 without a BOM, and carries no mojibake.
 
 Mojibake is what UTF-8 looks like after a trip through Windows-1252: the calendar
-emoji (U+1F4C5) turns into `ð\x9f\x93\x85`, an em dash into `â€”`. The check looks for
+emoji (U+1F4C5) turns into U+00F0 and three cp1252 symbols, an em dash into
+U+00E2 U+20AC U+201D. The check looks for
 a Latin-1 lead byte character (U+00C2..U+00F4) followed by a character that only
 appears when a UTF-8 continuation byte was decoded as cp1252 or Latin-1.
 """
