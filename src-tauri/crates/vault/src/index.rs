@@ -116,43 +116,6 @@ pub fn normalize_tag(raw: &str) -> Option<String> {
     valid.then(|| tag.to_lowercase())
 }
 
-/// Tags from frontmatter, in the shapes notes actually use:
-/// `tags: a, b` · `tags: a b` · `tags: [a, "b"]` · a `- item` list on the
-/// following lines. `tag:` is accepted as a synonym. Not a YAML parser.
-pub fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_list = false;
-    for line in frontmatter.lines() {
-        if in_list {
-            let item = line.trim_start();
-            if let Some(rest) = item.strip_prefix('-') {
-                out.extend(normalize_tag(rest));
-                continue;
-            }
-            if item.is_empty() {
-                continue;
-            }
-            in_list = false;
-        }
-        // Top-level keys only: an indented `tags:` belongs to something else.
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else { continue };
-        if !matches!(key.trim().to_lowercase().as_str(), "tags" | "tag") {
-            continue;
-        }
-        let value = value.trim();
-        if value.is_empty() {
-            in_list = true;
-            continue;
-        }
-        let value = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
-        out.extend(value.split([',', ' ', '\t']).filter_map(normalize_tag));
-    }
-    out
-}
-
 /// Inline `#tags` in a note body. The same rule as the preview: the `#`
 /// starts the text or follows whitespace or `(`, so headings (`# Title`),
 /// URL fragments and `[[Note#Heading]]` are not tags. Fenced code blocks and

@@ -52,37 +52,305 @@ function anchorId(text, used) {
 }
 
 // Leading YAML frontmatter: `---` on the first line, closed by `---` or
-// `...`. Returns the line after it and its top-level keys, with `- item`
-// and indented lines folded into the key above them. Not a YAML parser.
+// `...`. Returns the line after it and the block's text.
 function frontmatter(lines) {
     const first = (lines[0] || '').replace(/^\ufeff/, '').replace(/\r$/, '');
     if (first !== '---') return null;
     const end = lines.findIndex((l, idx) => idx > 0 && /^(---|\.\.\.)\s*$/.test(l));
     if (end < 0) return null;
+    return { next: end + 1, text: lines.slice(1, end).join('\n') };
+}
+
+// ---------- frontmatter as YAML ----------
+//
+// The table reads frontmatter with a real YAML parser (crates/vault/src/
+// frontmatter.rs); the chips read it with this subset of YAML, which covers
+// what notes write: plain, quoted and block (| >) values, comments, lists in
+// block or flow form, and nested maps. A block that is not YAML, or that uses
+// what the subset leaves out (anchors, flow maps, ...), is folded by line,
+// the old rule, as the backend folds a block its parser rejects.
+// tests/fixtures/frontmatter.json holds both to an independent YAML parser.
+// A value is { text } | { list: [value] } | { map: [[key, value]] }.
+
+const FM_NULL = new Set(['~', 'null', 'Null', 'NULL']);
+
+function fmIndent(line) {
+    const m = /^( *)(\t?)/.exec(line);
+    return m[2] ? -1 : m[1].length;           // a tab in indentation is not YAML
+}
+
+function fmBlank(line) {
+    return /^\s*(#.*)?$/.test(line);
+}
+
+// A `key: rest` line, or null. The key is plain: no quotes, no indicators.
+function fmKeyLine(text) {
+    const m = /^([^\s\-?:,[\]{}#&*!|>'"%@`][^#]*?|-[^\s][^#]*?)\s*:(?:\s+(.*))?$/.exec(text);
+    if (!m || /:\s/.test(m[1])) return null;
+    return { key: m[1].trim(), rest: (m[2] || '').trim() };
+}
+
+// The value text after a plain scalar's comment is cut: `a b # c` -> `a b`.
+function fmCutComment(text) {
+    const at = text.search(/\s#/);
+    return (at < 0 ? text : text.slice(0, at)).trim();
+}
+
+function fmQuoted(text) {
+    if (text[0] === "'") {
+        const m = /^'((?:[^']|'')*)'\s*(#.*)?$/.exec(text);
+        return m ? m[1].replace(/''/g, "'") : null;
+    }
+    const m = /^"((?:[^"\\]|\\.)*)"\s*(#.*)?$/.exec(text);
+    if (!m) return null;
+    const esc = { '"': '"', '\\': '\\', '/': '/', n: '\n', t: '\t', r: '\r', '0': '\0', ' ': ' ' };
+    let bad = false;
+    const out = m[1].replace(/\\(.)/g, (_, c) => (c in esc ? esc[c] : (bad = true, '')));
+    return bad ? null : out;
+}
+
+// One scalar inside a flow list: quoted, or plain without the flow indicators.
+function fmFlowItem(text) {
+    const t = text.trim();
+    if (t[0] === '"' || t[0] === "'") return fmQuoted(t);
+    if (!t || /[[\]{}#&*!|>%@`]/.test(t[0]) || /[[\]{}]|:\s|\s#/.test(t)) return null;
+    return FM_NULL.has(t) ? '' : t;
+}
+
+// Split a flow list's inside on top-level commas (quotes respected).
+function fmFlowItems(inside) {
+    const items = [];
+    let cur = '', quote = '';
+    for (let k = 0; k < inside.length; k++) {
+        const c = inside[k];
+        if (quote) {
+            cur += c;
+            if (c === '\\' && quote === '"') cur += inside[++k] || '';
+            else if (c === quote) quote = '';
+        } else if (c === '"' || c === "'") { quote = c; cur += c; }
+        else if (c === ',') { items.push(cur); cur = ''; }
+        else cur += c;
+    }
+    if (quote) return null;
+    if (cur.trim()) items.push(cur);
+    else if (items.length && !cur.trim()) { /* a trailing comma */ }
+    const out = [];
+    for (const item of items) {
+        const v = fmFlowItem(item);
+        if (v === null) return null;
+        out.push({ text: v });
+    }
+    return out;
+}
+
+// The value of a key (or list item) whose own line says `rest`, at line i,
+// inside a parent indented `n`. Returns [value, next line] or null.
+function fmValue(lines, i, n, rest) {
+    if (rest === '' || rest[0] === '#') return fmNested(lines, i, n);
+    if (rest[0] === '|' || rest[0] === '>') {
+        const head = /^([|>])([+-]?)\s*(#.*)?$/.exec(rest);
+        if (!head) return null;
+        const body = [];
+        let j = i, inner = -1;
+        while (j < lines.length) {
+            const line = lines[j];
+            if (!line.trim()) { body.push(''); j++; continue; }
+            const ind = fmIndent(line);
+            if (ind < 0) return null;
+            if (ind <= n) break;
+            if (inner < 0) inner = ind;
+            if (ind < inner) return null;
+            if (ind > inner && head[1] === '>') return null;   // more-indented folded lines: not covered
+            body.push(line.slice(inner));
+            j++;
+        }
+        while (body.length && body[body.length - 1] === '') body.pop();
+        let text;
+        if (head[1] === '|') text = body.join('\n');
+        else {
+            text = '';
+            let blanks = 0;
+            for (const line of body) {
+                if (line === '') { blanks++; continue; }
+                text += text ? (blanks ? '\n'.repeat(blanks) : ' ') + line : line;
+                blanks = 0;
+            }
+        }
+        return [{ text }, j];
+    }
+    if (rest[0] === '[') {
+        let flow = rest, j = i;
+        while (!/\]\s*(#.*)?$/.test(flow)) {
+            if (j >= lines.length || !lines[j].trim() || fmIndent(lines[j]) <= n) return null;
+            flow += ' ' + lines[j].trim();
+            j++;
+        }
+        const m = /^\[(.*)\]\s*(#.*)?$/.exec(flow);
+        const items = m && fmFlowItems(m[1]);
+        return items ? [{ list: items }, j] : null;
+    }
+    if (rest[0] === '"' || rest[0] === "'") {
+        const text = fmQuoted(rest);
+        return text === null ? null : [{ text }, i];
+    }
+    if (/^[{&*!%@`]/.test(rest) || /^[-?:](\s|$)/.test(rest)) return null;
+    let text = fmCutComment(rest);
+    if (/:\s|:$/.test(text)) return null;                  // `a: b: c` is not YAML
+    let j = i;
+    const cut = text !== rest;
+    // A plain value continues on more-indented lines, folded with spaces.
+    while (!cut && j < lines.length && lines[j].trim() && fmIndent(lines[j]) > n) {
+        const more = lines[j].trim();
+        if (more[0] === '#' || /:\s|:$|\s#/.test(more)) return null;
+        text += ' ' + more;
+        j++;
+    }
+    return [{ text: FM_NULL.has(text) ? '' : text }, j];
+}
+
+// What follows a key with nothing after it: a block list, a nested map, or
+// nothing (an empty value).
+function fmNested(lines, i, n) {
+    let j = i;
+    while (j < lines.length && fmBlank(lines[j])) j++;
+    if (j >= lines.length) return [{ text: '' }, j];
+    const ind = fmIndent(lines[j]);
+    if (ind < 0) return null;
+    const text = lines[j].slice(ind);
+    if (ind >= n && /^-(\s|$)/.test(text)) return fmList(lines, j, ind, n);
+    if (ind > n) return fmMap(lines, j, ind);
+    return [{ text: '' }, i];
+}
+
+function fmList(lines, i, m, n) {
+    const items = [];
+    let j = i;
+    while (j < lines.length) {
+        if (fmBlank(lines[j])) { j++; continue; }
+        const ind = fmIndent(lines[j]);
+        if (ind < 0) return null;
+        const text = lines[j].slice(ind);
+        if (ind < m || (ind === m && !/^-(\s|$)/.test(text))) break;
+        if (ind > m) return null;
+        const rest = text.replace(/^-\s*/, '');
+        // A map or a list inside a list item: not covered.
+        if (/^-(\s|$)/.test(rest) || fmKeyLine(rest)) return null;
+        const got = fmValue(lines, j + 1, m, rest);
+        if (!got) return null;
+        items.push(got[0]);
+        j = got[1];
+    }
+    // A list at the key's own indent ends where the next key starts.
+    if (m === n && j < lines.length && !fmBlank(lines[j]) && fmIndent(lines[j]) > n) return null;
+    return [{ list: items }, j];
+}
+
+function fmMap(lines, i, m) {
+    const pairs = [];
+    let j = i;
+    while (j < lines.length) {
+        if (fmBlank(lines[j])) { j++; continue; }
+        const ind = fmIndent(lines[j]);
+        if (ind < 0) return null;
+        if (ind < m) break;
+        if (ind > m) return null;
+        const kv = fmKeyLine(lines[j].slice(ind));
+        if (!kv) return null;
+        const got = fmValue(lines, j + 1, m, kv.rest);
+        if (!got) return null;
+        pairs.push([kv.key, got[0]]);
+        j = got[1];
+    }
+    return [{ map: pairs }, j];
+}
+
+function fmYaml(lines) {
+    // Tabs: YAML parsers disagree about them inside values; leave it to the fold.
+    if (lines.some(l => l.includes('\t'))) return null;
     const entries = [];
-    for (const raw of lines.slice(1, end)) {
-        const line = raw.replace(/\r$/, '');
+    let j = 0;
+    while (j < lines.length) {
+        if (fmBlank(lines[j])) { j++; continue; }
+        if (fmIndent(lines[j]) !== 0) return null;
+        const kv = fmKeyLine(lines[j]);
+        if (!kv) return null;
+        const got = fmValue(lines, j + 1, 0, kv.rest);
+        if (!got) return null;
+        entries.push([kv.key, got[0]]);
+        j = got[1];
+    }
+    return entries;
+}
+
+// The old rule, for a block that is not YAML: `key: value` lines, with
+// `- item` and indented lines folded into the key above them.
+function fmFold(lines) {
+    const entries = [];
+    for (const line of lines) {
         if (!line.trim()) continue;
         const item = line.trimStart();
         const last = entries[entries.length - 1];
         if (last && (item.startsWith('-') || /^\s/.test(line))) {
-            last.items.push(item.replace(/^-\s*/, ''));
+            const value = item.replace(/^-+/, '').trim();
+            if (value) last.items.push(value);
             continue;
         }
         const idx = line.indexOf(':');
-        if (idx < 0) continue;
+        if (idx < 0 || !line.slice(0, idx).trim()) continue;
         entries.push({ key: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim(), items: [] });
     }
-    return { next: end + 1, entries };
+    return entries.map(e => [e.key, e.items.length
+        ? { list: [{ text: e.value }, ...e.items.map(text => ({ text }))] }
+        : { text: e.value }]);
 }
 
-function frontmatterTags(entry) {
-    let parts = entry.items.slice();
-    if (entry.value) {
-        const v = entry.value.replace(/^\[(.*)\]$/, '$1');
-        parts = parts.concat(v.split(/[,\s]+/));
+const isTagsKey = (key) => /^(tags|tag)$/i.test(key.trim());
+
+function readFrontmatter(text) {
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    const entries = fmYaml(lines);
+    if (!entries) return { yaml: false, entries: fmFold(lines) };
+    // `tags: #a #b` is a YAML comment, but it is what the writer meant.
+    for (const entry of entries) {
+        if (!isTagsKey(entry[0]) || entry[1].text !== '') continue;
+        const line = lines.find(l => /^[^\s]/.test(l) && l.slice(0, l.indexOf(':')).trim() === entry[0]);
+        const written = line && line.slice(line.indexOf(':') + 1).trim();
+        if (written && written[0] === '#') entry[1] = { text: written };
     }
-    return parts.map(normalizeTag).filter(Boolean);
+    return { yaml: true, entries };
+}
+
+function fmDisplay(value) {
+    if ('text' in value) return value.text.replace(/\s+$/, '');
+    if ('list' in value) return value.list.map(fmDisplay).filter(Boolean).join(', ');
+    return value.map.map(([k, v]) => (fmDisplay(v) ? `${k}: ${fmDisplay(v)}` : k)).join(', ');
+}
+
+/** Every key but tags:/tag:, as [key, shown value]. */
+function frontmatterFields(fm) {
+    return fm.entries.filter(([key]) => !isTagsKey(key)).map(([key, value]) => [key, fmDisplay(value)]);
+}
+
+/** The tags tags:/tag: name: a string split on commas and spaces, list items
+ *  whole (folded: the line's own value is the string). */
+function frontmatterTags(fm) {
+    const split = (text, unwrap) => {
+        const t = unwrap ? text.replace(/^\[(.*)\]$/, '$1') : text;
+        return t.split(/[,\s]+/).map(normalizeTag).filter(Boolean);
+    };
+    const out = [];
+    for (const [key, value] of fm.entries) {
+        if (!isTagsKey(key)) continue;
+        if ('text' in value) out.push(...split(value.text, !fm.yaml));
+        else if ('list' in value) {
+            value.list.forEach((item, k) => {
+                if (!('text' in item)) return;
+                if (!fm.yaml && k === 0) out.push(...split(item.text, true));
+                else { const tag = normalizeTag(item.text); if (tag) out.push(tag); }
+            });
+        }
+    }
+    return out;
 }
 
 // ---------- LaTeX subset ----------
@@ -541,18 +809,18 @@ function parseMarkdown(md, used, offset) {
     let i = 0;
 
     // Frontmatter as chips; tags become clickable tag chips.
-    const fm = frontmatter(lines);
-    if (fm) {
-        const chips = fm.entries.map((e) => {
-            if (/^tags?$/i.test(e.key)) {
-                const tags = frontmatterTags(e);
-                return tags.length ? `<span class="fm-tags"><b>${esc(e.key)}</b> ${tags.map(t => tagChip(t)).join(' ')}</span>` : '';
+    const block = frontmatter(lines);
+    if (block) {
+        const fm = readFrontmatter(block.text);
+        const chips = fm.entries.map(([key, value]) => {
+            if (isTagsKey(key)) {
+                const tags = frontmatterTags({ yaml: fm.yaml, entries: [[key, value]] });
+                return tags.length ? `<span class="fm-tags"><b>${esc(key)}</b> ${tags.map(t => tagChip(t)).join(' ')}</span>` : '';
             }
-            const value = [e.value].concat(e.items).filter(Boolean).join(', ');
-            return `<span><b>${esc(e.key)}</b> ${esc(value)}</span>`;
+            return `<span><b>${esc(key)}</b> ${esc(fmDisplay(value))}</span>`;
         }).filter(Boolean);
         if (chips.length) html += `<div class="frontmatter">${chips.join('')}</div>`;
-        i = fm.next;
+        i = block.next;
     }
 
     let inList = false, listType = '';
@@ -709,4 +977,4 @@ function parseMarkdown(md, used, offset) {
     return html;
 }
 
-export { parseMarkdown as parse, latex, mermaid, highlight, normalizeTag, slug };
+export { parseMarkdown as parse, latex, mermaid, highlight, normalizeTag, slug, readFrontmatter, frontmatterFields, frontmatterTags };

@@ -11,6 +11,9 @@ description = "Zephyr's vault on disk: storage, index, search and task edits, sh
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 walkdir = "2"
+# Frontmatter (frontmatter.rs). Default features off: no encoding_rs, the input is
+# already UTF-8 text.
+yaml-rust2 = { version = "0.13", default-features = false }
 
 [[bin]]
 name = "zephyr-cli"

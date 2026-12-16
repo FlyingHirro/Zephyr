@@ -414,3 +414,47 @@ fn an_incremental_update_equals_a_full_build() {
     }
     fs::remove_dir_all(&root).ok();
 }
+
+/// tests/fixtures/frontmatter.json: frontmatter read as YAML where it is YAML (the
+/// expected values come from an independent YAML parser), folded by line where
+/// it is not, and the same as the preview's chips (markdown.js) in both cases.
+#[test]
+fn frontmatter_reads_like_yaml_and_the_preview() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/frontmatter.json")).unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let why = case["why"].as_str().unwrap();
+        let text = case["frontmatter"].as_str().unwrap();
+        let fm = read_frontmatter(text);
+        assert_eq!(fm.yaml, case["yaml"].as_bool().unwrap(), "{why}: read as YAML?");
+        let want: Vec<(String, String)> = case["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f[0].as_str().unwrap().to_string(), f[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(fm.fields(), want, "{why}");
+        let mut tags = frontmatter_tags(text);
+        tags.sort();
+        tags.dedup();
+        let want: Vec<String> =
+            case["tags"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+        assert_eq!(tags, want, "{why}: tags");
+    }
+}
+
+/// An alias is never expanded: a "billion laughs" block costs nothing, and the
+/// alias reads as empty.
+#[test]
+fn frontmatter_aliases_are_not_expanded() {
+    let mut bomb = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+    for (i, name) in "bcdefghij".chars().enumerate() {
+        let prev = (b'a' + i as u8) as char;
+        bomb.push_str(&format!("{name}: &{name} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n"));
+    }
+    let started = Instant::now();
+    let fm = read_frontmatter(&bomb);
+    assert!(fm.yaml);
+    assert!(started.elapsed().as_millis() < 500, "an alias was expanded");
+    assert_eq!(fm.fields()[1], ("b".to_string(), String::new()));
+}

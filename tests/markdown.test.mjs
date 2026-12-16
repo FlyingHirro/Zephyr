@@ -159,3 +159,21 @@ check('calendar fills a whole month of day cells', (calHtml.match(/class="cal-da
 check('calendar escapes task text', !M.parse('```calendar\n- [ ] <b>bold</b> 📅 2099-05-06\n```').includes('<b>'));
 
 
+
+// tests/fixtures/frontmatter.json: the preview's chips read frontmatter as the
+// table (Rust, YAML) does. Valid YAML as YAML, anything else folded by line.
+{
+  const { readFileSync } = await import('node:fs');
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/frontmatter.json', import.meta.url), 'utf8'));
+  for (const c of fixture.cases) {
+    test(`frontmatter: ${c.why}`, () => {
+      const fm = M.readFrontmatter(c.frontmatter);
+      assert.equal(fm.yaml, c.yaml, 'read as YAML?');
+      assert.deepEqual(M.frontmatterFields(fm), c.fields);
+      assert.deepEqual([...new Set(M.frontmatterTags(fm))].sort(), c.tags);
+      // And the chips the preview draws say the same.
+      const html = M.parse(`---\n${c.frontmatter}---\nbody`);
+      for (const tag of c.tags) assert.ok(html.includes(`data-tag="${tag}"`), `chip for ${tag}: ${html}`);
+    });
+  }
+}

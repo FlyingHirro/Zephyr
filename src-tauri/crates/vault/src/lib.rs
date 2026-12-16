@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 pub mod changes;
 pub mod cli;
+pub mod frontmatter;
 pub mod incremental;
 pub mod index;
 pub mod prose;
@@ -30,6 +31,7 @@ pub mod tasks;
 mod tests;
 
 pub use changes::*;
+pub use frontmatter::*;
 pub use incremental::*;
 pub use index::*;
 pub use prose::*;

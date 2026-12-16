@@ -27,7 +27,7 @@ This file is for people working on Zephyr. It covers how the app is put together
 ## Design rules
 
 - **Local-first.** Notes are plain `.md` files on disk. There is no database and no cloud.
-- **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus two small crates: `notify` (the vault watcher) and `rayon` (graph physics). The frontend has no runtime dependencies, and Mermaid and LaTeX are small home-grown subsets.
+- **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus three small crates: `notify` (the vault watcher), `rayon` (graph physics) and `yaml-rust2` (frontmatter, without its optional encoding support). The frontend has no runtime dependencies, and Mermaid and LaTeX are small home-grown subsets.
 - **No Electron.** The UI runs in the system WebView: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows. Node only runs the tests and never ships.
 - **Notes are untrusted input.** See [Security model](#security-model).
 
@@ -65,7 +65,9 @@ With a watcher on the vault, the log holds every change, so an update is trusted
 
 So a `# comment` in a Python block is not a heading, and `` `[[Example]]` `` is not a link. Task line numbers still count the skipped lines, so task edits land on the right line. The page's Outline (`qol.js outline()`) uses the same fence rule, and the `prose` cases in `tests/fixtures/text-rules.json` run against all three implementations.
 
-**Tags** are `#tags` in the text plus `tags:` in the frontmatter (`tags: a, b`, `tags: [a, b]` or a `- item` list, with `tag:` as a synonym). They are case-insensitive. Nested tags (`#project/alpha`) are included when you pick the parent, and all-digit tags like `#123` are ignored. The frontmatter parser is hand-written for these shapes and is not a general YAML parser.
+**Tags** are `#tags` in the text plus `tags:` in the frontmatter (`tags: a, b`, `tags: [a, b]` or a `- item` list, with `tag:` as a synonym). They are case-insensitive. Nested tags (`#project/alpha`) are included when you pick the parent, and all-digit tags like `#123` are ignored. A string of tags is split on commas and spaces, while a list item is one tag or none. `tags: #a #b` is a YAML comment, but it is read as tags because that is what the writer meant.
+
+**Frontmatter** (`crates/vault/src/frontmatter.rs`) is read as YAML by `yaml-rust2`, with default features off. Its event parser builds a small tree, so an alias is never expanded and a "billion laughs" block costs nothing; events and nesting are capped. Real notes often break YAML (`title: Re: weekly sync` puts `: ` inside a plain value), so a block the parser rejects is folded line by line instead: `key: value` lines, with `- item` and indented lines joined to the key above them. The table shows a value as text, a list joined with `, ` and a map as `key: value` pairs. The preview's chips read frontmatter with a YAML subset in `markdown.js`, which falls back to the same folding for what it leaves out (flow maps, anchors, tabs). `tests/fixtures/frontmatter.json` holds both readers to values computed by an independent YAML parser (`dev/make-frontmatter-fixture.py`, PyYAML). A differential run of 3,000 random blocks found no case where the readers disagree, other than the subset falling back.
 
 **Due dates** are a `📅 YYYY-MM-DD` token on a task line. The day must exist on the calendar (leap years are checked), and the same rule applies in Rust and the page.
 
