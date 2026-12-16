@@ -260,15 +260,33 @@ pub fn extract_due(text: &str) -> Option<String> {
     valid_date(&token)
 }
 
-/// `2026-12-11` and nothing else: four digits, two, two.
+/// `2026-12-11` and nothing else: four digits, two, two, and a day that exists
+/// on the calendar (no `2026-02-30`, no `2025-02-29`, no year zero).
 pub fn valid_date(raw: &str) -> Option<String> {
     let parts: Vec<&str> = raw.split('-').collect();
     let shape = parts.len() == 3
         && parts[0].len() == 4
         && parts[1].len() == 2
         && parts[2].len() == 2
-        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    shape.then(|| raw.to_string())
+        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()));
+    if !shape {
+        return None;
+    }
+    let num = |p: &str| p.parse::<u32>().ok();
+    let (year, month, day) = (num(parts[0])?, num(parts[1])?, num(parts[2])?);
+    (year >= 1 && (1..=days_in_month(year, month)).contains(&day)).then(|| raw.to_string())
+}
+
+/// Days in a month of the proleptic Gregorian calendar; 0 for a month that is not one.
+pub fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 pub fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {

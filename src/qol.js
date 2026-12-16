@@ -878,9 +878,20 @@
         { id: 'done', label: 'Done', tone: 'success' }
     ];
 
+    // The token after the calendar mark, if it is a real calendar day. Same rule
+    // as the vault crate's extract_due / valid_date (tests/fixtures/text-rules.json).
+    function validDate(raw) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+        if (!m) return false;
+        const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+        const leap = (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+        const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][mo - 1] || 0;
+        return y >= 1 && d >= 1 && d <= days;
+    }
+
     function dueDate(text) {
-        const m = String(text).match(/\u{1F4C5}\s*(\d{4}-\d{2}-\d{2})/u);
-        return m ? m[1] : '';
+        const m = String(text).match(/\u{1F4C5}\s*(\S*)/u);
+        return m && validDate(m[1]) ? m[1] : '';
     }
 
     // ---------- calendar dates ----------
@@ -999,6 +1010,6 @@
         folderColors, setFolderColor, clearFolderColor, resetFolderColors,
         tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR,
         META_NAME_KEY, metaValue, metaSort, metaFilter, metaColumns, vaultFolders,
-        KANBAN_COLUMNS, dueDate, daySlice, kanbanColumns, kanbanColumnOf, boardMove, localDate, addDays
+        KANBAN_COLUMNS, dueDate, validDate, daySlice, kanbanColumns, kanbanColumnOf, boardMove, localDate, addDays
     };
 })();

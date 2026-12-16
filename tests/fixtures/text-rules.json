@@ -372,5 +372,88 @@
     "free"
    ]
   }
+ ],
+ "dates": [
+  {
+   "raw": "2026-12-11",
+   "valid": true
+  },
+  {
+   "raw": "2026-12-31",
+   "valid": true
+  },
+  {
+   "raw": "2026-04-30",
+   "valid": true
+  },
+  {
+   "raw": "2024-02-29",
+   "valid": true,
+   "why": "leap year"
+  },
+  {
+   "raw": "2000-02-29",
+   "valid": true,
+   "why": "divisible by 400"
+  },
+  {
+   "raw": "2026-99-99",
+   "valid": false
+  },
+  {
+   "raw": "2026-02-30",
+   "valid": false
+  },
+  {
+   "raw": "2025-02-29",
+   "valid": false,
+   "why": "not a leap year"
+  },
+  {
+   "raw": "1900-02-29",
+   "valid": false,
+   "why": "divisible by 100, not 400"
+  },
+  {
+   "raw": "2026-04-31",
+   "valid": false
+  },
+  {
+   "raw": "2026-13-01",
+   "valid": false
+  },
+  {
+   "raw": "2026-00-10",
+   "valid": false
+  },
+  {
+   "raw": "2026-01-00",
+   "valid": false
+  },
+  {
+   "raw": "0000-01-01",
+   "valid": false,
+   "why": "there is no year zero"
+  },
+  {
+   "raw": "2026-1-01",
+   "valid": false
+  },
+  {
+   "raw": "2026-12-110",
+   "valid": false
+  },
+  {
+   "raw": "2026-12-11x",
+   "valid": false
+  },
+  {
+   "raw": "tomorrow",
+   "valid": false
+  },
+  {
+   "raw": "",
+   "valid": false
+  }
  ]
 }
