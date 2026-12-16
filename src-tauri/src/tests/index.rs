@@ -149,7 +149,8 @@ fn frontmatter_tags_in_every_common_shape() {
     // Nested keys, other keys, numbers and junk are not tags.
     assert!(frontmatter_tags("meta:\n  tags: nested").is_empty());
     assert!(frontmatter_tags("title: tags are here").is_empty());
-    assert_eq!(frontmatter_tags("tags: [2024, ok, \"two words\"]"), vec!["ok", "two", "words"]);
+    // A list item is one tag or none: "two words" is one item with a space in it.
+    assert_eq!(frontmatter_tags("tags: [2024, ok, \"two words\"]"), vec!["ok"]);
     assert_eq!(frontmatter_tags("tags: a!b, c"), vec!["c"]);
 }
 

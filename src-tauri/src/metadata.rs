@@ -46,48 +46,14 @@ pub struct MetaCache {
     pub rows: Vec<MetadataRow>,
 }
 
-/// Top-level frontmatter keys folded into fields: a `- item` list or an
-/// indented continuation belongs to the key above it, joined with ", ". Not a
-/// YAML parser, and the same rule the preview's chips use; `tags:` is left out
-/// because the view has a tag column of its own.
+/// Frontmatter keys as table fields, read as YAML (or folded by line when the
+/// block is not YAML; see zephyr_vault::frontmatter), the same as the preview's
+/// chips. `tags:` is left out because the view has a tag column of its own.
 pub(crate) fn frontmatter_fields(frontmatter: &str) -> Vec<MetaField> {
-    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
-    for raw in frontmatter.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.trim().is_empty() {
-            continue;
-        }
-        let item = line.trim_start();
-        if let Some(last) = entries.last_mut() {
-            if item.starts_with('-') || line.starts_with([' ', '\t']) {
-                let value = item.trim_start_matches('-').trim().to_string();
-                if !value.is_empty() {
-                    last.1.push(value);
-                }
-                continue;
-            }
-        }
-        let Some((key, value)) = line.split_once(':') else { continue };
-        let key = key.trim().to_string();
-        if key.is_empty() {
-            continue;
-        }
-        entries.push((key, vec![value.trim().to_string()]));
-    }
-    entries
+    read_frontmatter(frontmatter)
+        .fields()
         .into_iter()
-        .filter(|(key, _)| !matches!(key.to_lowercase().as_str(), "tags" | "tag"))
-        .map(|(key, items)| MetaField {
-            key,
-            value: items
-                .into_iter()
-                .filter(|v| !v.is_empty())
-                .collect::<Vec<_>>()
-                .join(", ")
-                .chars()
-                .take(META_FIELD_CHARS)
-                .collect(),
-        })
+        .map(|(key, value)| MetaField { key, value: value.chars().take(META_FIELD_CHARS).collect() })
         .take(MAX_META_FIELDS)
         .collect()
 }
