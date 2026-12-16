@@ -955,6 +955,16 @@ function dueDate(text) {
     return m && validDate(m[1]) ? m[1] : '';
 }
 
+// A task's words without the date token dueDate reads: a board card or a day
+// cell shows the date on its own, so leaving it in the text says it twice. An
+// invalid date is shown nowhere else, so it stays.
+function taskLabel(text) {
+    const s = String(text);
+    const m = s.match(/\s*\u{1F4C5}\s*(\S*)/u);
+    if (!m || m.index === undefined || !validDate(m[1])) return s.trim();
+    return (s.slice(0, m.index).trimEnd() + ' ' + s.slice(m.index + m[0].length).trimStart()).trim();
+}
+
 // ---------- calendar dates ----------
 // A task's date is a calendar day, not an instant. "Today" is read from the
 // local clock's year, month and day; arithmetic happens on the calendar, never
@@ -1064,5 +1074,5 @@ export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, f
     loadPrefs, savePrefs, pushRecent, recentPaths, pins, togglePin, renamePath, saveSession,
     loadSession, readingTime, folderColors, setFolderColor, clearFolderColor, resetFolderColors,
     tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR, META_NAME_KEY,
-    metaValue, metaSort, metaFilter, metaColumns, vaultFolders, KANBAN_COLUMNS, dueDate, validDate,
+    metaValue, metaSort, metaFilter, metaColumns, vaultFolders, KANBAN_COLUMNS, dueDate, taskLabel, validDate,
     daySlice, kanbanColumns, kanbanColumnOf, boardMove, localDate, addDays };

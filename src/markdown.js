@@ -695,7 +695,7 @@ function kanban(code, lang) {
             + `<span class="board-count">${items.length}</span></div>`);
         if (!items.length) grid.push('<div class="empty-note">Nothing here</div>');
         for (const t of items) {
-            grid.push(`<div class="board-card${t.done ? ' done' : ''}">${esc(t.text)}`
+            grid.push(`<div class="board-card${t.done ? ' done' : ''}">${esc(Q.taskLabel(t.text))}`
                 + (t.due ? `<span class="board-due">\u{1F4C5} ${t.due}</span>` : '')
                 + '</div>');
         }
@@ -735,7 +735,7 @@ function calendar(tasks, today, code) {
             const iso = `${key}-${String(d).padStart(2, '0')}`;
             const cls = 'cal-day' + (hits.length ? ' cal-has' : '') + (iso === today ? ' cal-today' : '');
             const note = hits.slice(0, 3)
-                .map((t) => `<span class="cal-task${t.done ? ' done' : ''}">${esc(t.text)}</span>`).join('');
+                .map((t) => `<span class="cal-task${t.done ? ' done' : ''}">${esc(Q.taskLabel(t.text))}</span>`).join('');
             const more = hits.length > 3 ? `<span class="cal-more">+${hits.length - 3}</span>` : '';
             cells.push(`<div class="${cls}"><span class="cal-num">${d}</span>${note}${more}</div>`);
         }

@@ -295,6 +295,10 @@ class BoardDateTest(BrowserHarness):
             page.click("#toggle-board")
             # The board's own label names the local day, not the UTC one.
             expect(page.locator(".board-bar")).to_contain_text(today)
+            # The date shows once, in the card's footer, not again in its text.
+            card = page.locator(".board-card", has_text="Tomorrow")
+            expect(card.locator(".board-card-text")).to_have_text("Tomorrow")
+            expect(card.locator(".board-due")).to_have_text(f"\U0001F4C5 {tomorrow}")
             # Dropping "Tomorrow" back into Upcoming changes nothing.
             self.drag(page, "Tomorrow", "upcoming")
             page.wait_for_timeout(400)
