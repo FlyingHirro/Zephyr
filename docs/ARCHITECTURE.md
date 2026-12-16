@@ -92,7 +92,7 @@ The app itself lives in `src/app/`, one module per area:
 | `preview.js` | The rendered preview, links panel, vault images, scroll sync, switching views |
 | `views.js` | Graph, canvas, database and board views, and the chips that drive them |
 | `tabs.js` | The right-hand panel: outline, unresolved links, orphans, tags, tasks |
-| `editing.js` | Find and replace, `[[link]]`/`#tag` completion, formatting, the table-cell editor, pasted attachments |
+| `editing.js` | Find and replace, `[[link]]`/`#tag` completion, formatting, the table-cell editor, pasted and dropped attachments |
 | `command-palette.js` | The command palette, quick switcher and templates |
 | `settings.js` | The settings dialog |
 | `events.js` | Keyboard and mouse wiring, the "more" menu, accessible rows, startup |
@@ -164,7 +164,7 @@ A link is a relation between two notes, not a count of mentions. Repeating `[[Be
 
 **Watcher.** `notify` watches the vault and tells the page when something changed outside the app. Reading the vault does not count as a change. A 15-second poll is the fallback.
 
-**Attachments.** A pasted or dropped file is saved in `.attachments/` beside the note, with a timestamped name, and `![](.attachments/…)` is inserted at the cursor. A single vault-wide folder was considered and rejected: every link would become `../../.attachments/…` and break when a folder moves, while per-folder attachments move with their folder. Images in the preview are read through `read_asset` and shown as `data:` URLs (up to 6 MB in, 4 MB shown).
+**Attachments.** A pasted image, or one dropped on the editor, is saved in `.attachments/` beside the note, with a timestamped name, and `![](.attachments/…)` is inserted at the cursor (for a drop, where it landed). The window turns off Tauri's own drag-and-drop handler (`dragDropEnabled: false`), so a dropped file reaches the page as an ordinary HTML5 drop; that also keeps the board's card drags working on Windows. A file dropped anywhere but the editor is refused, so the webview never navigates away from the app to show it. A single vault-wide folder was considered and rejected: every link would become `../../.attachments/…` and break when a folder moves, while per-folder attachments move with their folder. Images in the preview are read through `read_asset` and shown as `data:` URLs (up to 6 MB in, 4 MB shown).
 
 ## Security model
 

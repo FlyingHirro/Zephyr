@@ -1,4 +1,4 @@
-// Zephyr — Editing aids: find and replace, [[link]]/#tag completion, formatting, the table-cell editor and pasted attachments.
+// Zephyr — Editing aids: find and replace, [[link]]/#tag completion, formatting, the table-cell editor and pasted or dropped attachments.
 import * as Q from '../qol.js';
 import { $, cellEdit, editor, findBar, findCount, findInput, invoke, replaceInput, wrapper } from './dom.js';
 import { prefs, S, state } from './state.js';
@@ -320,7 +320,8 @@ function closeCellEditor(commit) {
 }
 
 // ---------- attachments ----------
-// Pasting an image saves it beside the note and drops a ![](...) at the cursor.
+// Pasting an image, or dropping one on the editor, saves it beside the note and
+// puts a ![](...) at the cursor (for a drop, where it was dropped).
 
 const MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024;   // MAX_ATTACHMENT_BYTES in lib.rs
 
@@ -406,6 +407,21 @@ function init() {
         ev.preventDefault();
         for (const file of files) await savePastedFile(file);
     });
+    editor.addEventListener('drop', async (ev) => {
+        const files = ev.dataTransfer && ev.dataTransfer.files;
+        if (!files || !files.length) return;
+        ev.preventDefault();
+        if (!state.file) { fail('Open a note before dropping an image.'); return; }
+        const at = editor.posAtCoords(ev.clientX, ev.clientY);
+        if (at !== null) editor.setSelectionRange(at, at);
+        for (const file of files) await savePastedFile(file);
+    });
+    // A file dropped anywhere else is refused: left alone, the webview would
+    // navigate away from the app to show it. Drags inside the page (board
+    // cards, tree rows) carry no files and are untouched.
+    const carriesFiles = (ev) => !!ev.dataTransfer && [...ev.dataTransfer.types].includes('Files');
+    window.addEventListener('dragover', (ev) => { if (carriesFiles(ev)) ev.preventDefault(); });
+    window.addEventListener('drop', (ev) => { if (carriesFiles(ev)) ev.preventDefault(); });
 }
 
 export { findHits, findSel, findTimer, findOpts, openFind, hideFind, runFind, drawFindCount, highlightMatch,
