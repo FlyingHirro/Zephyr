@@ -1,7 +1,7 @@
 // The Kanban board: every task in the vault in five columns (overdue, today,
 // upcoming, backlog, done). This file draws it and reports what the user did;
 // it never edits a note. A drop calls onMove(path, line, column) and a click
-// calls onOpen(task); app.js turns those into one task edit or one navigation.
+// calls onOpen(task); the app (src/app/) turns those into one task edit or one navigation.
 // The column rules live in qol.js (kanbanColumns, boardMove).
 // Moved out of app.js unchanged (P2.3).
 import * as Q from '../qol.js';

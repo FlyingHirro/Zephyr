@@ -1,6 +1,6 @@
 """The page boots as native ES modules with nothing in the console.
 
-index.html loads one module (app.js), which imports everything else; no file puts
+index.html loads one module (main.js), which imports everything else; no file puts
 anything on window. A missing export, a typo in an import path or a module that
 throws at load time shows up here as a console error or an uncaught exception,
 so this drives the main views once and expects silence.

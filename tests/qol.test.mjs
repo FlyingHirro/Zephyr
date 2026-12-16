@@ -326,16 +326,32 @@ check('folder colours and suggestions default to on',
 // ---------- the wiring must match the markup it drives ----------
 
 const html = readFileSync(fileURLToPath(new URL('../src/index.html', import.meta.url)), 'utf8');
-const appSrc = readFileSync(fileURLToPath(new URL('../src/app.js', import.meta.url)), 'utf8');
+// The app is src/main.js plus the modules under src/app/; the checks below read
+// them as one text, the way they once read the single app.js.
+const appDir = fileURLToPath(new URL('../src/app/', import.meta.url));
+const appModules = readdirSync(appDir).filter((f) => f.endsWith('.js')).sort();
+const mainSrc = readFileSync(fileURLToPath(new URL('../src/main.js', import.meta.url)), 'utf8');
+const appSrc = [mainSrc, ...appModules.map((f) => readFileSync(appDir + f, 'utf8'))].join('\n');
 const css = readFileSync(fileURLToPath(new URL('../src/style.css', import.meta.url)), 'utf8');
 
 const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const reached = [...new Set([...appSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
 const missing = reached.filter((id) => !ids.has(id));
-check('every id app.js reaches for exists in index.html', missing.length === 0, missing.join(' '));
+check('every id the app reaches for exists in index.html', missing.length === 0, missing.join(' '));
 check('index.html loads one ES module and nothing else',
-    (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="app.js"></script>'));
-check('app.js imports qol.js as a module', /^import \* as Q from '\.\/qol\.js';$/m.test(appSrc));
+    (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="main.js"></script>'));
+check('the app imports qol.js as a module', /^import \* as Q from '\.\.\/qol\.js';$/m.test(appSrc));
+check('main.js imports every module under src/app/',
+    appModules.every((f) => mainSrc.includes(`from './app/${f}';`)), appModules.join(' '));
+for (const f of appModules) {
+    const mod = readFileSync(appDir + f, 'utf8');
+    // Wiring runs from main.js, after every module has loaded: a module's own top
+    // level only declares, so a cycle between modules can never meet a binding
+    // that is not initialised yet.
+    const loose = mod.split('\n').filter((line) => /^[a-zA-Z$_][\w$.]*(\(|\.addEventListener|\.onclick\s*=)/.test(line)
+        && !/^(import|export|function|async function|const|let|var)\b/.test(line));
+    check(`src/app/${f} only declares at its top level`, loose.length === 0, loose.join(' | '));
+}
 for (const cls of ['suggest', 'suggest-item', 'result-line', 'result-ln', 'task-jump', 'zen', 'light']) {
     check(`style.css styles .${cls}`, css.includes('.' + cls), `.${cls}`);
 }
@@ -497,11 +513,11 @@ const canvasSrc = readFileSync(fileURLToPath(new URL('../src/canvas.js', import.
 // set is dead weight: the override silently keeps the dark default instead.
 const themeKeysRead = (src) => new Set([...src.matchAll(/\btheme\.([A-Za-z]+)\b/g)].map(m => m[1]));
 
-// Body of a top-level function in app.js, by brace matching. Enough to assert
+// Body of a top-level function in the app, by brace matching. Enough to assert
 // what a function does without running it.
 function fnBody(src, name) {
     const at = src.indexOf(`function ${name}`);
-    assert.ok(at >= 0, `app.js has no function ${name}`);
+    assert.ok(at >= 0, `the app has no function ${name}`);
     const open = src.indexOf('{', at);
     let depth = 0;
     for (let j = open; j < src.length; j++) {

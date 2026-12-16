@@ -9,7 +9,7 @@
 // document stays exactly where it was otherwise.
 //
 // Everything with a face is a callback: dialogs, the editor lock, error
-// messages. app.js supplies them; the Node tests supply fakes and drive the real
+// messages. The app supplies them; the Node tests supply fakes and drive the real
 // save engine (core/documents.js). Moved out of app.js (P2.3) unchanged.
 /**
  * @param {{
