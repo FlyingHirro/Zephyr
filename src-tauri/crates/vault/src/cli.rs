@@ -211,8 +211,11 @@ pub fn run(
             let meta = index.files.iter().find(|f| f.path == path).expect("resolved note is indexed");
             let content = fs::read_to_string(&path).map_err(|e| failed(format!("{path}: {e}")))?;
             let mut out = note_json(&root, meta);
-            let backlinks: Vec<String> =
-                index.backlinks.get(&path).map(|b| b.iter().map(|p| rel(&root, p)).collect()).unwrap_or_default();
+            let backlinks: Vec<String> = index
+                .backlinks
+                .get(path.as_str())
+                .map(|b| b.iter().map(|p| rel(&root, p)).collect())
+                .unwrap_or_default();
             out["backlinks"] = json!(backlinks);
             out["content"] = json!(content);
             out
@@ -275,7 +278,7 @@ pub fn run(
             let path = find_note(&index, &root, ident)?;
             let backlinks: Vec<Value> = index
                 .backlinks
-                .get(&path)
+                .get(path.as_str())
                 .map(|b| b.iter().map(|p| json!({ "path": p, "rel": rel(&root, p) })).collect())
                 .unwrap_or_default();
             json!({ "note": rel(&root, &path), "backlinks": backlinks })

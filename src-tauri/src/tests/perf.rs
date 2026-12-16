@@ -126,6 +126,10 @@ fn bench_vault_at_scale() {
         serde_json::json!({ "median": v[v.len() / 2], "min": v[0], "max": v[v.len() - 1], "runs": v.len() })
     };
     let state = AppState::default();
+    *state.store.watched.lock().unwrap() = Some((root.clone(), now_ms()));
+    let scratch = root.join("Bench scratch.md");
+    fs::write(&scratch, "# Scratch\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
 
     let mut cold = Vec::new();
     let mut notes = 0;
@@ -141,16 +145,30 @@ fn bench_vault_at_scale() {
         index_for(&root, &state.store, false).unwrap();
         cached.push(ms(t));
     }
-    // What one save costs the index: the write marks a change, and the next
-    // request rebuilds.
-    let scratch = root.join("Bench scratch.md");
+    // What one save costs the index: the write logs its path, and the next
+    // request reads that note again and patches the links it gained or lost.
+    let scanned_at = index_for(&root, &state.store, false).unwrap().scan_started_ms;
     let mut after_save = Vec::new();
     for k in 0..runs {
-        fs::write(&scratch, format!("# Scratch\n\nedit {k} links [[Note 1]]\n")).unwrap();
-        mark_changed(&state.store.changes);
+        let links = if k % 2 == 0 { "[[Note 1]] [[Nowhere]] #bench" } else { "[[Note 2]]" };
+        fs::write(&scratch, format!("# Scratch\n\nedit {k} links {links}\n- [ ] task {k}\n")).unwrap();
+        mark_path_changed(&state.store.changes, &scratch);
         let t = Instant::now();
-        index_for(&root, &state.store, false).unwrap();
+        let index = index_for(&root, &state.store, false).unwrap();
         after_save.push(ms(t));
+        assert_eq!(index.scan_started_ms, scanned_at, "a save was applied by a full scan");
+    }
+    // A new note changes what bare links resolve to: the index is assembled again
+    // from the notes it holds, reading only the new one.
+    let mut after_create = Vec::new();
+    for k in 0..runs {
+        let path = root.join(format!("Bench new {k}.md"));
+        fs::write(&path, "new [[Note 3]]\n").unwrap();
+        mark_path_changed(&state.store.changes, &path);
+        let t = Instant::now();
+        let index = index_for(&root, &state.store, false).unwrap();
+        after_create.push(ms(t));
+        assert_eq!(index.scan_started_ms, scanned_at, "a new note was indexed by a full scan");
     }
     let index = index_for(&root, &state.store, false).unwrap();
     let mut metadata = Vec::new();
@@ -171,6 +189,9 @@ fn bench_vault_at_scale() {
         search_rare.push(ms(t));
     }
     fs::remove_file(&scratch).ok();
+    for k in 0..runs {
+        fs::remove_file(root.join(format!("Bench new {k}.md"))).ok();
+    }
     // Peak resident memory of this process (Linux), the closest native number
     // to "what does indexing this vault cost".
     let peak_kb = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
@@ -186,6 +207,7 @@ fn bench_vault_at_scale() {
         "index_cold_ms": summary(cold),
         "index_cached_ms": summary(cached),
         "index_after_one_save_ms": summary(after_save),
+        "index_after_new_note_ms": summary(after_create),
         "metadata_build_ms": summary(metadata),
         "search_common_ms": summary(search_common),
         "search_rare_ms": summary(search_rare),

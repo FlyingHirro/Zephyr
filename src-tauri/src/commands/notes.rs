@@ -85,7 +85,7 @@ pub fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<St
     // recreate the file the user just threw away.
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     let trash = move_to_trash(&vault, &path)?;
-    mark_changed(&state.store.changes);
+    mark_path_changed(&state.store.changes, &path);
     Ok(trash.to_string_lossy().to_string())
 }
 

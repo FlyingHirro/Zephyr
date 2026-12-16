@@ -243,7 +243,7 @@ fn open_external_refuses_non_web_links() {
 fn rename_refuses_dot_only_names() {
     let root = temp_vault("dots");
     write(&root.join("a.md"), "one");
-    let dirty = AtomicU64::new(0);
+    let dirty = Changes::default();
     let path = root.join("a.md").to_string_lossy().to_string();
     assert!(rename_note_at(path.clone(), "..".into(), &dirty).is_err());
     assert!(rename_note_at(path, "...".into(), &dirty).is_err());

@@ -388,6 +388,7 @@ ROWS = [
     ("JS heap peak (MB)", ("heap_peak_mb",)),
     ("native: index cold (ms)", ("native", "index_cold_ms", "median")),
     ("native: index after a save (ms)", ("native", "index_after_one_save_ms", "median")),
+    ("native: index after a new note (ms)", ("native", "index_after_new_note_ms", "median")),
     ("native: metadata (ms)", ("native", "metadata_build_ms", "median")),
     ("native: search (ms)", ("native", "search_common_ms", "median")),
     ("native: peak RSS (MB)", ("native", "peak_rss_kb")),

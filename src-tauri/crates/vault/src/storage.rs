@@ -297,7 +297,7 @@ pub fn save_locked(
         });
     }
     journal_clear(vault, path);
-    mark_changed(&state.changes);
+    mark_path_changed(&state.changes, path);
     Ok(WriteOutcome {
         status: "saved".to_string(),
         revision: mine.clone(),
@@ -328,7 +328,7 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
         .map_err(|e| format!("{} already exists or could not be created: {e}", path.display()))?;
     file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     file.sync_all().map_err(|e| e.to_string())?;
-    mark_changed(&state.changes);
+    mark_path_changed(&state.changes, path);
     Ok(WriteOutcome {
         status: "created".to_string(),
         revision: revision_of(text.as_bytes()),

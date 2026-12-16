@@ -45,7 +45,7 @@ pub(crate) fn renamed_file_name(old: &Path, typed: &str) -> Result<String, Strin
     Ok(format!("{name}.{ext}"))
 }
 
-pub(crate) fn rename_note_at(path: String, new_name: String, changes: &AtomicU64) -> Result<String, String> {
+pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) -> Result<String, String> {
     let old = PathBuf::from(&path);
     let name = renamed_file_name(&old, &new_name)?;
     let parent = old.parent().ok_or_else(|| "No parent directory".to_string())?;
@@ -56,11 +56,19 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &AtomicU64
     // A collision changes nothing: the old file keeps its name. A case-only rename
     // on a case-insensitive disk finds "itself" here, which is the same file and
     // may go ahead.
-    if target.exists() && !same_file(&old, &target) {
+    let case_only = target.exists();
+    if case_only && !same_file(&old, &target) {
         return Err(format!("A file named {name} already exists — nothing was renamed"));
     }
     fs::rename(&old, &target).map_err(|e| e.to_string())?;
-    mark_changed(changes);
+    if case_only {
+        // Both spellings open the one file on this disk: only a scan can tell
+        // which one the folder lists now.
+        mark_changed(changes);
+    } else {
+        mark_path_changed(changes, &old);
+        mark_path_changed(changes, &target);
+    }
     Ok(target.to_string_lossy().to_string())
 }
 

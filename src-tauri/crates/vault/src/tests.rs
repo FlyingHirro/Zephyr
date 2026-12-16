@@ -172,7 +172,7 @@ fn an_injected_failure_preserves_the_old_bytes() {
         fs::write(&path, "old bytes\n").unwrap();
         let store = Store::default();
         let before = revision_of(b"old bytes\n");
-        let changes = store.changes.load(Ordering::SeqCst);
+        let changes = store.changes.current();
 
         storage::FAIL_AT.with(|f| f.set(Some(step)));
         let out = save_locked(&root, &store, &path, "new draft\n", Some(&before));
@@ -189,7 +189,7 @@ fn an_injected_failure_preserves_the_old_bytes() {
         assert!(left.is_empty(), "{step}: temporary files left behind: {left:?}");
         let kept = journal_read_at(&root, &path).unwrap().expect(step);
         assert_eq!(kept.content, "new draft\n", "{step}: the draft is journaled");
-        assert_eq!(store.changes.load(Ordering::SeqCst), changes, "{step}: a failed write is not a change");
+        assert_eq!(store.changes.current(), changes, "{step}: a failed write is not a change");
 
         let retry = save_locked(&root, &store, &path, "new draft\n", Some(&before)).unwrap();
         assert_eq!(retry.status, "saved", "{step}");
@@ -266,7 +266,7 @@ fn graph_edges_are_relations_not_mention_counts() {
     }
     for (target, sources) in fixture["expect"]["backlinks"].as_object().unwrap() {
         let key = root.join(target).to_string_lossy().to_string();
-        let mut got: Vec<String> = index.backlinks.get(&key).unwrap().iter().map(|p| base(p)).collect();
+        let mut got: Vec<String> = index.backlinks.get(key.as_str()).unwrap().iter().map(|p| base(p)).collect();
         got.sort();
         let mut want: Vec<String> =
             sources.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
@@ -279,6 +279,138 @@ fn graph_edges_are_relations_not_mention_counts() {
         let ghost = index.nodes.iter().find(|n| n.id == format!("u:{name}")).unwrap();
         assert!(!ghost.resolved, "{name} should be an unresolved node");
         assert_eq!(ghost.degree, count.as_u64().unwrap() as usize, "ghost {name} counted per mention");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Everything the page sees of an index, minus the fields that differ between
+/// two builds of the same vault by design (when, how long, against which count).
+fn canonical(index: &VaultIndex) -> serde_json::Value {
+    let mut v = serde_json::to_value(index).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("generated_ms");
+    obj.remove("generation");
+    obj["stats"].as_object_mut().unwrap().remove("rebuild_ms");
+    v
+}
+
+/// A small deterministic generator, so a failing sequence can be replayed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next() % items.len() as u64) as usize]
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+const NAMES: [&str; 9] = [
+    "Alpha.md",
+    "Beta.md",
+    "Gamma.md",
+    "sub/Gamma.md",
+    "sub/Delta.md",
+    "Echo.md",
+    "deep/x/Foxtrot.md",
+    "Gamma 2.md",
+    "sub/Alpha.md",
+];
+
+fn random_note(rng: &mut Rng) -> String {
+    let links = [
+        "Alpha",
+        "Beta",
+        "Gamma",
+        "sub/Gamma",
+        "Delta",
+        "Echo",
+        "Foxtrot",
+        "Missing",
+        "missing",
+        "Nowhere",
+        "x/Foxtrot",
+        "Alpha.md",
+    ];
+    let tags = ["#one", "#two", "#Two", "#three/sub", "#123"];
+    let mut out = String::new();
+    if rng.chance(40) {
+        out.push_str(&format!("---\ntags: [{}, four]\nstatus: draft\n---\n", rng.pick(&["five", "one", "six"])));
+    }
+    let lines = 1 + rng.next() % 6;
+    for _ in 0..lines {
+        match rng.next() % 5 {
+            0 => out.push_str(&format!("See [[{}]] and [[{}|alias]].\n", rng.pick(&links), rng.pick(&links))),
+            1 => out.push_str(&format!("- [{}] task {} {}\n", rng.pick(&[" ", "x"]), rng.next() % 9, rng.pick(&tags))),
+            2 => out.push_str(&format!("# Heading {}\n", rng.next() % 4)),
+            3 => out.push_str(&format!("words {} {}\n", rng.pick(&tags), rng.next() % 100)),
+            _ => out.push_str(&format!("[[{}#Part]] `[[Code]]`\n", rng.pick(&links))),
+        }
+    }
+    out
+}
+
+fn write_note(root: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// P4.1: an index updated in place from the paths that changed is the index a full
+/// scan builds — files, graph, backlinks, ghosts, tasks, tags and stats alike — and
+/// it stays fresh to the probe. Edits, creates, deletes, renames, files that are
+/// not notes and files in ignored folders, in random order.
+#[test]
+fn an_incremental_update_equals_a_full_build() {
+    let root = temp_vault("incremental");
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    for rel in &NAMES[..6] {
+        write_note(&root, rel, &random_note(&mut rng));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut index = build_index_at(&root, 0);
+    let mut generation = 0;
+    for step in 0..400 {
+        let mut changed = Vec::new();
+        let ops = 1 + rng.next() % 3;
+        for _ in 0..ops {
+            let rel = *rng.pick(&NAMES);
+            let path = root.join(rel);
+            match rng.next() % 10 {
+                0..=4 => changed.push(write_note(&root, rel, &random_note(&mut rng))),
+                5 | 6 => {
+                    if path.exists() {
+                        fs::remove_file(&path).unwrap();
+                    }
+                    changed.push(path);
+                }
+                7 => {
+                    let to = root.join(rng.pick(&NAMES));
+                    if path.exists() && !to.exists() {
+                        fs::create_dir_all(to.parent().unwrap()).unwrap();
+                        fs::rename(&path, &to).unwrap();
+                    }
+                    changed.push(path);
+                    changed.push(to);
+                }
+                8 => changed.push(write_note(&root, ".trash/Old.md", &random_note(&mut rng))),
+                _ => changed.push(write_note(&root, &format!("{}.canvas", rel), "{}")),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        generation += 1;
+        index = apply_changes(&index, &root, &changed, generation).unwrap_or_else(|| panic!("step {step}: no update"));
+        let full = build_index_at(&root, generation);
+        assert_eq!(canonical(&index), canonical(&full), "step {step}: {changed:?}");
+        assert_eq!(index.snapshot, full.snapshot, "step {step}: snapshot");
+        assert!(is_fresh(&root, &index), "step {step}: the updated index is fresh");
     }
     fs::remove_dir_all(&root).ok();
 }
