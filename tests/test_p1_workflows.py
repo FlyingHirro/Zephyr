@@ -527,5 +527,36 @@ class EditorShortcutTest(BrowserHarness):
         self.assertTrue(seen["zen"], "zen toggled twice: on and back off")
 
 
+class PreviewTaskListTest(BrowserHarness):
+    """A task in the preview shows its box, not a list bullet beside the box,
+    and its words start where a plain item's words do."""
+
+    MEASURE = """() => {
+        const textLeft = (li) => {
+            const node = [...li.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim());
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return range.getBoundingClientRect().left;
+        };
+        const task = document.querySelector('#preview li[data-line]');
+        const plain = document.querySelector('#preview li:not([data-line])');
+        return { bullet: getComputedStyle(task).listStyleType,
+                 task: textLeft(task), plain: textLeft(plain) };
+    }"""
+
+    def test_a_task_item_has_a_box_and_no_bullet(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "List")
+            page.click("#toggle-preview")
+            expect(page.locator("#preview li[data-line] .task-box")).to_have_count(2)
+            seen.update(page.evaluate(self.MEASURE))
+
+        self.run_page({"List.md": b"- [ ] open task\n- [x] done task\n- plain item\n"}, body)
+        self.assertEqual(seen["bullet"], "none")
+        self.assertAlmostEqual(seen["task"], seen["plain"], delta=2, msg=seen)
+
+
 if __name__ == "__main__":
     unittest.main()
