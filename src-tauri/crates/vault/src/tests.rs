@@ -80,6 +80,19 @@ fn shared_text_rules_hold() {
         let got = line_body(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize);
         assert_eq!(got, opt(&c["expect"]), "line {} of {:?}", c["line"], c["content"]);
     }
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+    };
+    for c in f["prose"].as_array().unwrap() {
+        let content = c["content"].as_str().unwrap();
+        let why = c["why"].as_str().unwrap();
+        assert_eq!(extract_headings(content), strings(&c["headings"]), "headings: {why}");
+        assert_eq!(extract_links(content), strings(&c["links"]), "links: {why}");
+        assert_eq!(extract_tags(content), strings(&c["tags"]), "tags: {why}");
+        let lines: Vec<u64> = extract_tasks(content, "n.md", "n.md").iter().map(|t| t.line as u64).collect();
+        let want: Vec<u64> = c["task_lines"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect();
+        assert_eq!(lines, want, "task lines: {why}");
+    }
     for c in f["splice"].as_array().unwrap() {
         let got = splice_line(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize, c["body"].as_str().unwrap());
         assert_eq!(got, opt(&c["expect"]), "splice line {} of {:?}", c["line"], c["content"]);

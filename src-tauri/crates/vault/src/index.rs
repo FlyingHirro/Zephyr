@@ -52,27 +52,32 @@ pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// `[[Note]]`, `[[Note|alias]]` and `[[Note#Heading]]` in a note's prose (see
+/// [`prose_lines`]): never in code, never across a line break.
 pub fn extract_links(content: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(pos) = content[cursor..].find("[[") {
-        let start = cursor + pos + 2;
-        let Some(end) = content[start..].find("]]") else { break };
-        let raw = &content[start..start + end];
-        let name = raw.split(['|', '#']).next().unwrap_or("").trim();
-        if !name.is_empty() {
-            out.push(name.to_string());
+    for line in prose_lines(content) {
+        let text = line.text.as_ref();
+        let mut cursor = 0usize;
+        while let Some(pos) = text[cursor..].find("[[") {
+            let start = cursor + pos + 2;
+            let Some(end) = text[start..].find("]]") else { break };
+            let raw = &text[start..start + end];
+            let name = raw.split(['|', '#']).next().unwrap_or("").trim();
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+            cursor = start + end + 2;
         }
-        cursor = start + end + 2;
     }
     out
 }
 
+/// ATX headings in a note's prose, as written (code spans in them included).
 pub fn extract_headings(content: &str) -> Vec<String> {
-    content
-        .lines()
+    prose_lines(content)
         .filter_map(|line| {
-            let trimmed = line.trim_start();
+            let trimmed = line.raw.trim_start();
             if !trimmed.starts_with('#') {
                 return None;
             }
@@ -164,31 +169,16 @@ pub fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
 /// Inline `#tags` in a note body. The same rule as the preview: the `#`
 /// starts the text or follows whitespace or `(`, so headings (`# Title`),
 /// URL fragments and `[[Note#Heading]]` are not tags. Fenced code blocks and
-/// inline code spans are skipped.
+/// inline code spans are skipped (see [`body_prose_lines`]).
 pub fn inline_tags(body: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut fence: Option<&str> = None;
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if let Some(open) = fence {
-            if trimmed.starts_with(open) {
-                fence = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
-            continue;
-        }
-        let mut in_code = false;
+    for line in body_prose_lines(body) {
         let mut prev: Option<char> = None;
-        let chars: Vec<char> = line.chars().collect();
+        let chars: Vec<char> = line.text.chars().collect();
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            if c == '`' {
-                in_code = !in_code;
-            } else if c == '#' && !in_code && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
+            if c == '#' && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
                 let tag: String = chars[i + 1..]
                     .iter()
                     .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
@@ -214,9 +204,11 @@ pub fn extract_tags(content: &str) -> Vec<String> {
     tags
 }
 
+/// Task lines in a note's prose. `line` is the 1-based line in the whole note.
 pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
     let mut out = Vec::new();
-    for (i, line) in content.lines().enumerate() {
+    for prose in prose_lines(content) {
+        let line = prose.raw;
         let indent = line.len() - line.trim_start().len();
         let body = line.trim_start();
         let rest = match body
@@ -241,7 +233,7 @@ pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem
         out.push(TaskItem {
             file: file.to_string(),
             file_name: file_name.to_string(),
-            line: i + 1,
+            line: prose.number,
             text,
             done,
             indent,

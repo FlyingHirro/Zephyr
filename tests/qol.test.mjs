@@ -46,6 +46,16 @@ const heads = Q.outline(doc);
 check('frontmatter is skipped', heads[0].text === 'Top' && heads[0].line === 5, JSON.stringify(heads[0]));
 check('code fences are skipped', heads.length === 3 && !heads.some(h => h.text === 'not a heading'), JSON.stringify(heads));
 check('levels and ids', heads[1].level === 2 && heads[1].id === 'second' && heads[2].line === 12, JSON.stringify(heads[2]));
+// The outline reads prose the way the vault crate's index does: the shared cases
+// in tests/fixtures/text-rules.json ("prose") give the same headings here.
+const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
+for (const c of textRules.prose) {
+    const got = Q.outline(c.content).map((h) => h.text);
+    check(`outline skips code and frontmatter like the index: ${c.why}`,
+        JSON.stringify(got) === JSON.stringify(c.headings), JSON.stringify(got));
+}
+check('outline line numbers count the fenced lines it skipped',
+    Q.outline('~~~\n# no\n~~~\n# yes').map((h) => h.line).join() === '4');
 check('outline caps its length', Q.outline('# a\n'.repeat(300), 50).length === 50);
 
 // ---------- fuzzy matching ----------
