@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 pub mod cli;
 pub mod index;
+pub mod prose;
 pub mod search;
 pub mod storage;
 pub mod tasks;
@@ -27,6 +28,7 @@ pub mod tasks;
 mod tests;
 
 pub use index::*;
+pub use prose::*;
 pub use search::*;
 pub use storage::*;
 pub use tasks::*;

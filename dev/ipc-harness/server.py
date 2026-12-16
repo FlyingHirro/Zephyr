@@ -541,28 +541,111 @@ def collect_md_files(root: Path) -> list[Path]:
     return out
 
 
+# Mirror of crates/vault/src/prose.rs: which lines of a note are prose. Fenced
+# code and frontmatter are skipped; inline code spans are masked byte for byte
+# (one mask character per UTF-8 byte in Rust; here per character, which is all
+# a line scanner needs).
+CODE_MASK = "\x1a"
+
+
+def _fence_open(line: str):
+    trimmed = line.lstrip()
+    if not trimmed or trimmed[0] not in "`~":
+        return None
+    marker = trimmed[0]
+    n = len(trimmed) - len(trimmed.lstrip(marker))
+    if n < 3 or (marker == "`" and "`" in trimmed[n:]):
+        return None
+    return marker, n
+
+
+def _fence_closes(line: str, fence) -> bool:
+    marker, n = fence
+    trimmed = line.strip()
+    run = len(trimmed) - len(trimmed.lstrip(marker))
+    return run >= n and run == len(trimmed)
+
+
+def mask_code_spans(line: str) -> str:
+    if "`" not in line:
+        return line
+    out = list(line)
+
+    def run_at(i):
+        j = i
+        while j < len(line) and line[j] == "`":
+            j += 1
+        return j - i
+
+    i = 0
+    while i < len(line):
+        if line[i] != "`":
+            i += 1
+            continue
+        opened = run_at(i)
+        j, close = i + opened, None
+        while j < len(line):
+            if line[j] == "`":
+                run = run_at(j)
+                if run == opened:
+                    close = j + run
+                    break
+                j += run
+            else:
+                j += 1
+        if close is None:
+            i += opened
+        else:
+            out[i:close] = CODE_MASK * (close - i)
+            i = close
+    return "".join(out)
+
+
+def prose_lines(content: str, frontmatter: bool = True):
+    """(1-based line number, raw line, masked line) for every prose line."""
+    skip = 0
+    if frontmatter:
+        fm, _ = split_frontmatter(content)
+        if fm is not None:
+            skip = len(_lines(fm)) + 2
+    fence = None
+    for index, raw in enumerate(_lines(content)):
+        if index < skip:
+            continue
+        if fence:
+            if _fence_closes(raw, fence):
+                fence = None
+            continue
+        opened = _fence_open(raw)
+        if opened:
+            fence = opened
+            continue
+        yield index + 1, raw, mask_code_spans(raw)
+
+
 def extract_links(content: str) -> list[str]:
     out = []
-    cursor = 0
-    while True:
-        pos = content.find("[[", cursor)
-        if pos < 0:
-            break
-        start = pos + 2
-        end = content.find("]]", start)
-        if end < 0:
-            break
-        raw = content[start:end]
-        name = raw.split("|")[0].split("#")[0].strip()
-        if name:
-            out.append(name)
-        cursor = end + 2
+    for _, _, text in prose_lines(content):
+        cursor = 0
+        while True:
+            pos = text.find("[[", cursor)
+            if pos < 0:
+                break
+            start = pos + 2
+            end = text.find("]]", start)
+            if end < 0:
+                break
+            raw = text[start:end]
+            name = raw.split("|")[0].split("#")[0].strip()
+            if name:
+                out.append(name)
+            cursor = end + 2
     return out
 
 
 def extract_headings(content: str) -> list[str]:
     out = []
-    for line in content.splitlines():
+    for _, line, _ in prose_lines(content):
         trimmed = line.lstrip()
         if not trimmed.startswith("#"):
             continue
@@ -580,7 +663,7 @@ def extract_headings(content: str) -> list[str]:
 
 def extract_tasks(content: str, file: str, file_name: str) -> list[dict]:
     out = []
-    for i, line in enumerate(content.splitlines()):
+    for number, line, _ in prose_lines(content):
         indent = len(line) - len(line.lstrip())
         body = line.lstrip()
         rest = None
@@ -596,7 +679,7 @@ def extract_tasks(content: str, file: str, file_name: str) -> list[dict]:
             done, tail = False, rest[2:]
         else:
             continue
-        out.append({"file": file, "file_name": file_name, "line": i + 1,
+        out.append({"file": file, "file_name": file_name, "line": number,
                     "text": tail.strip(), "done": done, "indent": indent,
                     "due": extract_due(tail)})
     return out
@@ -728,21 +811,11 @@ def frontmatter_tags(frontmatter: str) -> list[str]:
 
 
 def inline_tags(body: str) -> list[str]:
-    out, fence = [], None
-    for line in _lines(body):
-        trimmed = line.lstrip()
-        if fence:
-            if trimmed.startswith(fence):
-                fence = None
-            continue
-        if trimmed.startswith(("```", "~~~")):
-            fence = trimmed[:3]
-            continue
-        in_code, prev = False, None
+    out = []
+    for _, _, line in prose_lines(body, frontmatter=False):
+        prev = None
         for i, c in enumerate(line):
-            if c == "`":
-                in_code = not in_code
-            elif c == "#" and not in_code and (prev is None or prev.isspace() or prev == "("):
+            if c == "#" and (prev is None or prev.isspace() or prev == "("):
                 j = i + 1
                 while j < len(line) and _tag_char(line[j]):
                     j += 1

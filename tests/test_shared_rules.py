@@ -1,7 +1,7 @@
 """The rules the Python harness must share with lib.rs, checked against the same
 files lib.rs checks itself against.
 
-tests/fixtures/text-rules.json  revisions, line endings, task lines, line splicing
+tests/fixtures/text-rules.json  revisions, line endings, task lines, line splicing, prose
 tests/fixtures/link-resolution.json  (run in test_harness_ipc.py)
 lib.rs MAX_* limits               every one has the same value in the harness, and
                                   the page's copies (graph.js) agree as well
@@ -63,6 +63,16 @@ class TextRulesTest(unittest.TestCase):
         source = (ROOT / "dev" / "ipc-harness" / "server.py").read_text(encoding="utf-8")
         self.assertIn('"eol": "crlf" if b"\\r\\n" in data else "lf"', source)
         self.assertIn('"final_newline": data.endswith(b"\\n")', source)
+
+    def test_prose(self):
+        h = self.h
+        for case in FIXTURE["prose"]:
+            content, why = case["content"], case["why"]
+            self.assertEqual(h.extract_headings(content), case["headings"], f"headings: {why}")
+            self.assertEqual(h.extract_links(content), case["links"], f"links: {why}")
+            self.assertEqual(h.extract_tags(content), case["tags"], f"tags: {why}")
+            lines = [t["line"] for t in h.extract_tasks(content, "n.md", "n.md")]
+            self.assertEqual(lines, case["task_lines"], f"task lines: {why}")
 
     def test_task_lines(self):
         h = self.h

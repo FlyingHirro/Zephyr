@@ -27,6 +27,19 @@
         return seen === 0 ? base : base + '-' + (seen + 1);
     }
 
+    // A fence opens on three or more backticks or tildes (a backtick fence's info
+    // holds no backtick) and closes on a run of the same character, at least as
+    // long, alone on its line. Same rule as crates/vault/src/prose.rs.
+    function fenceOpen(line) {
+        const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+        if (!m || (m[1][0] === '`' && m[2].includes('`'))) return null;
+        return m[1];
+    }
+    function fenceCloses(line, open) {
+        const t = line.trim();
+        return t.length >= open.length && [...t].every((c) => c === open[0]);
+    }
+
     // Headings of a note, in document order, with the line each one sits on.
     // Frontmatter and fenced code are skipped: a `#` inside a code block is not
     // a heading, and neither is a YAML key.
@@ -38,10 +51,11 @@
             const close = lines.findIndex((l, idx) => idx > 0 && /^(---|\.\.\.)\s*$/.test(l));
             if (close > 0) i = close + 1;
         }
-        let fence = false;
+        let fence = null;
         for (; i < lines.length; i++) {
-            const line = lines[i];
-            if (line.trim().startsWith('```')) { fence = !fence; continue; }
+            const line = lines[i].replace(/\r$/, '');
+            if (fence) { if (fenceCloses(line, fence)) fence = null; continue; }
+            fence = fenceOpen(line);
             if (fence) continue;
             const h = /^(#{1,6})\s+(.+)$/.exec(line);
             if (!h) continue;
