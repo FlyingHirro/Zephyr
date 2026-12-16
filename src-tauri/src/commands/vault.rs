@@ -7,28 +7,44 @@ use crate::*;
 /// The picker runs here, not in the page, so the page cannot name a vault
 /// the user never chose. Async so the blocking dialog stays off the main thread.
 #[tauri::command]
-pub async fn open_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+pub async fn open_vault<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let Some(picked) = app.dialog().file().set_title("Choose your notes folder").blocking_pick_folder() else {
         return Ok(None);
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
+    set_vault(&state, &path).map(Some)
+}
+
+/// Makes `path` the open vault and answers the path to hand the page. Shared by
+/// the folder picker and the dev server, which has no picker.
+pub(crate) fn set_vault(state: &AppState, path: &Path) -> Result<String, String> {
     let real = path.canonicalize().map_err(|e| e.to_string())?;
     *state.store.vault.lock().map_err(|e| e.to_string())? = Some(real);
     mark_changed(&state.store.changes);
     // The path as picked, not canonical: on Windows canonicalize() yields
     // \\?\C:\... paths the frontend's path helpers do not expect.
-    Ok(Some(path.to_string_lossy().to_string()))
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Only http(s) and mailto links leave the app, and none with whitespace or
+/// control characters in them.
+pub(crate) fn external_url_allowed(url: &str) -> Result<(), String> {
+    let lower = url.to_ascii_lowercase();
+    let allowed = ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p));
+    if !allowed || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Refused to open {url}"));
+    }
+    Ok(())
 }
 
 /// Opens a web or mail link in the system's default handler. Only http(s)
 /// and mailto are accepted, whatever the page asks for.
 #[tauri::command]
 pub fn open_external(url: String) -> Result<(), String> {
-    let lower = url.to_ascii_lowercase();
-    let allowed = ["http://", "https://", "mailto:"].iter().any(|p| lower.starts_with(p));
-    if !allowed || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("Refused to open {url}"));
-    }
+    external_url_allowed(&url)?;
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = std::process::Command::new("rundll32");

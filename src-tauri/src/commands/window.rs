@@ -13,7 +13,10 @@ pub fn close_cancel(state: tauri::State<'_, AppState>) -> Result<(), String> {
 /// Closes the window once the page has resolved unsaved work. Only this path
 /// authorizes a close; every other request is deferred to the page.
 #[tauri::command]
-pub fn close_window(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub fn close_window<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     state.close_state.store(CLOSE_AUTHORIZED, Ordering::Release);
     // The page has resolved its unsaved work, so closing is safe. Tauri hands out
     // the windows as a map; whichever one this is, it closes.

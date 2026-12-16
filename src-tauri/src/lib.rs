@@ -81,41 +81,47 @@ pub fn run() {
                 let _ = window.app_handle().emit("close-requested", ());
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            open_vault,
-            open_external,
-            close_window,
-            list_dir,
-            read_file,
-            file_state,
-            write_file,
-            delete_file,
-            create_file,
-            create_canvas,
-            close_cancel,
-            journal_list,
-            journal_read,
-            journal_save,
-            journal_discard,
-            search_files,
-            vault_index,
-            get_backlinks,
-            apply_task_edit,
-            rename_note,
-            read_canvas,
-            save_canvas,
-            list_canvas,
-            get_folder_metadata,
-            save_attachment,
-            read_asset,
-            graph_seed,
-            graph_tick,
-            graph_stop,
-            watch_vault
-        ])
+        .invoke_handler(commands())
         .manage(AppState::default())
         .run(tauri::generate_context!())
         .expect("error while running Zephyr");
+}
+
+/// Every command the page may invoke. One list, registered by run() and by the
+/// dev server (src/dev_server.rs), so the browser tests call the same handlers.
+pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        open_vault,
+        open_external,
+        close_window,
+        list_dir,
+        read_file,
+        file_state,
+        write_file,
+        delete_file,
+        create_file,
+        create_canvas,
+        close_cancel,
+        journal_list,
+        journal_read,
+        journal_save,
+        journal_discard,
+        search_files,
+        vault_index,
+        get_backlinks,
+        apply_task_edit,
+        rename_note,
+        read_canvas,
+        save_canvas,
+        list_canvas,
+        get_folder_metadata,
+        save_attachment,
+        read_asset,
+        graph_seed,
+        graph_tick,
+        graph_stop,
+        watch_vault
+    ]
 }
 
 #[cfg(test)]
