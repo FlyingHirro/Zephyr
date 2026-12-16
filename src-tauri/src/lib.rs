@@ -1057,7 +1057,7 @@ fn folder_of(root: &Path, path: &str) -> String {
     let rel = Path::new(path)
         .strip_prefix(root)
         .map(|p| p.to_path_buf())
-        .unwrap_or_else(|_| Path::new(path).file_name().map(|f| PathBuf::from(f)).unwrap_or_default());
+        .unwrap_or_else(|_| Path::new(path).file_name().map(PathBuf::from).unwrap_or_default());
     rel.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()
 }
 
@@ -1681,10 +1681,10 @@ fn watch_vault(root: String, app: tauri::AppHandle, state: tauri::State<'_, AppS
     thread::spawn(move || {
         while alive.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(250));
-            if flag.compare_exchange(true, false, Ordering::Acquire, Ordering::Acquire).is_ok() {
-                if app.emit("vault-changed", ()).is_err() {
-                    return;
-                }
+            if flag.compare_exchange(true, false, Ordering::Acquire, Ordering::Acquire).is_ok()
+                && app.emit("vault-changed", ()).is_err()
+            {
+                return;
             }
         }
     });
@@ -3026,7 +3026,7 @@ mod tests {
         let root = temp_vault("attach");
         write(&root.join("Projects/Beta.md"), "# Beta\n");
         let note = root.join("Projects/Beta.md");
-        let png: Vec<u8> = [0x89u8, 80, 78, 71, 13, 10, 26, 10].into_iter().chain((0..40u8).map(|i| i)).collect();
+        let png: Vec<u8> = [0x89u8, 80, 78, 71, 13, 10, 26, 10].into_iter().chain(0..40u8).collect();
         let saved = save_attachment_at(&note, "screenshot 2026?!png", &png).expect("saved");
         assert_eq!(saved.mime, "image/png");
         assert_eq!(saved.bytes, png.len());

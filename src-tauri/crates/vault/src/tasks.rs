@@ -113,6 +113,8 @@ pub fn splice_line(content: &str, line: usize, new_body: &str) -> Option<String>
 
 /// The one task operation: the marker, the due date, or both, against a version the
 /// caller read and a task text the caller saw. A line number alone is never trusted.
+// Each argument is one fact the edit is checked against; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_task_edit_at(
     state: &Store,
     vault: &Path,
