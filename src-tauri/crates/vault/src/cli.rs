@@ -63,7 +63,8 @@ struct Args {
 }
 
 fn parse(args: &[String]) -> Result<Option<Args>, CliError> {
-    let mut parsed = Args { command: String::new(), rest: Vec::new(), vault: None, pretty: None, open: false, done: false };
+    let mut parsed =
+        Args { command: String::new(), rest: Vec::new(), vault: None, pretty: None, open: false, done: false };
     let mut it = args.iter();
     let mut only_positional = false;
     while let Some(arg) = it.next() {
@@ -178,7 +179,11 @@ fn new_note_path(root: &Path, real: &Path, ident: &str) -> Result<PathBuf, CliEr
 
 /// Runs one command and returns its JSON result. `stdin` is read only by
 /// `add` when no text is given on the command line.
-pub fn run(args: &[String], env_vault: Option<String>, stdin: &mut dyn Read) -> Result<(Value, Option<bool>), CliError> {
+pub fn run(
+    args: &[String],
+    env_vault: Option<String>,
+    stdin: &mut dyn Read,
+) -> Result<(Value, Option<bool>), CliError> {
     let Some(a) = parse(args)? else {
         return Ok((Value::String(USAGE.to_string()), None));
     };
@@ -206,7 +211,8 @@ pub fn run(args: &[String], env_vault: Option<String>, stdin: &mut dyn Read) -> 
             let meta = index.files.iter().find(|f| f.path == path).expect("resolved note is indexed");
             let content = fs::read_to_string(&path).map_err(|e| failed(format!("{path}: {e}")))?;
             let mut out = note_json(&root, meta);
-            let backlinks: Vec<String> = index.backlinks.get(&path).map(|b| b.iter().map(|p| rel(&root, p)).collect()).unwrap_or_default();
+            let backlinks: Vec<String> =
+                index.backlinks.get(&path).map(|b| b.iter().map(|p| rel(&root, p)).collect()).unwrap_or_default();
             out["backlinks"] = json!(backlinks);
             out["content"] = json!(content);
             out
@@ -315,7 +321,11 @@ mod tests {
     fn vault(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zephyr-cli-{tag}-{}-{}", now_ms(), std::process::id()));
         fs::create_dir_all(dir.join("Projects")).unwrap();
-        fs::write(dir.join("Alpha.md"), "---\ntags: [work]\n---\n# Alpha\nSee [[Beta]].\n- [ ] open one\n- [x] done one\n").unwrap();
+        fs::write(
+            dir.join("Alpha.md"),
+            "---\ntags: [work]\n---\n# Alpha\nSee [[Beta]].\n- [ ] open one\n- [x] done one\n",
+        )
+        .unwrap();
         fs::write(dir.join("Beta.md"), "# Beta\n#work/deep and #idea\n").unwrap();
         fs::write(dir.join("Projects/Beta.md"), "# Nested beta\n").unwrap();
         dir

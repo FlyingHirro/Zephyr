@@ -28,10 +28,7 @@ pub fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
 }
 
 pub fn is_ignored(dir: &Path) -> bool {
-    dir
-        .file_name()
-        .map(|n| IGNORED_DIRS.contains(&n.to_string_lossy().as_ref()))
-        .unwrap_or(false)
+    dir.file_name().map(|n| IGNORED_DIRS.contains(&n.to_string_lossy().as_ref())).unwrap_or(false)
 }
 
 pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
@@ -41,12 +38,7 @@ pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
         .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
         .filter_map(|e| e.ok())
         .filter(|e| {
-            e.file_type().is_file()
-                && e
-                    .path()
-                    .extension()
-                    .map(|x| x.eq_ignore_ascii_case("md"))
-                    .unwrap_or(false)
+            e.file_type().is_file() && e.path().extension().map(|x| x.eq_ignore_ascii_case("md")).unwrap_or(false)
         })
         .map(|e| e.path().to_path_buf())
         .collect()
@@ -118,11 +110,7 @@ pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
 /// (`project/alpha`), or None when it is not a usable tag. Letters, digits,
 /// `_`, `-` and `/` only, and not all digits, so `#123` stays an issue number.
 pub fn normalize_tag(raw: &str) -> Option<String> {
-    let tag = raw
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim_start_matches('#')
-        .trim_matches('/');
+    let tag = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim_start_matches('#').trim_matches('/');
     let valid = !tag.is_empty()
         && tag.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
         && !tag.chars().all(|c| c.is_ascii_digit() || c == '/');
@@ -179,10 +167,8 @@ pub fn inline_tags(body: &str) -> Vec<String> {
         while i < chars.len() {
             let c = chars[i];
             if c == '#' && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
-                let tag: String = chars[i + 1..]
-                    .iter()
-                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
-                    .collect();
+                let tag: String =
+                    chars[i + 1..].iter().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')).collect();
                 if let Some(tag) = normalize_tag(&tag) {
                     out.push(tag);
                 }
@@ -339,10 +325,7 @@ pub fn link_key(ident: &str) -> String {
 pub fn rel_of(root: &Path, path: &str) -> String {
     match Path::new(path).strip_prefix(root) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-        Err(_) => Path::new(path)
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default(),
+        Err(_) => Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
     }
 }
 
@@ -449,21 +432,13 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     // different stamp (or an mtime at or after the scan start) on the next probe.
     let snapshot = stamp_files(&paths);
 
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let chunk = paths.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
     for group in paths.chunks(chunk) {
         let group = group.to_vec();
-        handles.push(thread::spawn(move || {
-            group
-                .iter()
-                .filter_map(|p| scan_note(p.as_path()))
-                .collect::<Vec<_>>()
-        }));
+        handles.push(thread::spawn(move || group.iter().filter_map(|p| scan_note(p.as_path())).collect::<Vec<_>>()));
     }
     let mut scanned = Vec::new();
     for handle in handles {
@@ -507,10 +482,7 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
                         continue;
                     }
                     if seen_back.insert((target.clone(), meta.path.clone())) {
-                        backlinks
-                            .entry(target.clone())
-                            .or_default()
-                            .push(meta.path.clone());
+                        backlinks.entry(target.clone()).or_default().push(meta.path.clone());
                     }
                     let pair = if meta.path < *target {
                         (meta.path.clone(), target.clone())
@@ -518,10 +490,7 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
                         (target.clone(), meta.path.clone())
                     };
                     if seen_pairs.insert(pair) {
-                        edges.push(GraphEdge {
-                            from: meta.path.clone(),
-                            to: target.clone(),
-                        });
+                        edges.push(GraphEdge { from: meta.path.clone(), to: target.clone() });
                         *degree.entry(meta.path.clone()).or_insert(0) += 1;
                         *degree.entry(target.clone()).or_insert(0) += 1;
                     }
@@ -536,12 +505,7 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     }
 
     for (name, count) in unresolved.clone() {
-        nodes.push(GraphNode {
-            id: format!("u:{name}"),
-            name,
-            degree: count,
-            resolved: false,
-        });
+        nodes.push(GraphNode { id: format!("u:{name}"), name, degree: count, resolved: false });
     }
     // Only the notes that exist get a neighbour count. A ghost's degree is how many
     // notes ask for it, which is what makes a much-requested ghost a bigger node.
@@ -556,10 +520,8 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
             *tag_counts.entry(tag.as_str()).or_insert(0) += 1;
         }
     }
-    let mut tags: Vec<TagCount> = tag_counts
-        .into_iter()
-        .map(|(tag, count)| TagCount { tag: tag.to_string(), count })
-        .collect();
+    let mut tags: Vec<TagCount> =
+        tag_counts.into_iter().map(|(tag, count)| TagCount { tag: tag.to_string(), count }).collect();
     tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
     let tag_total = tags.len();
     let notes = scanned.len();
@@ -629,9 +591,7 @@ pub fn index_for(root: &Path, state: &Store, force: bool) -> Result<Arc<VaultInd
 
 /// Two builds may race: an older one finishing last must not replace a newer one.
 pub fn keep_newest(slot: &mut Option<Arc<VaultIndex>>, index: Arc<VaultIndex>) {
-    let newer_held = slot
-        .as_ref()
-        .is_some_and(|held| held.root == index.root && held.generation > index.generation);
+    let newer_held = slot.as_ref().is_some_and(|held| held.root == index.root && held.generation > index.generation);
     if !newer_held {
         *slot = Some(index);
     }
