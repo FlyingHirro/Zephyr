@@ -84,8 +84,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      # One pinned TypeScript for both this step and tests/test_typecheck.py: the
+      # runner's own tsc on PATH is another version and reads the JSDoc differently.
       - name: Type check (JSDoc, jsconfig.json)
-        run: npx --yes --package typescript@6.0.2 tsc --noEmit -p jsconfig.json
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/typescript" typescript@6.0.2
+          echo "TSC=$RUNNER_TEMP/typescript/node_modules/.bin/tsc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/typescript/node_modules/.bin/tsc" --noEmit -p jsconfig.json
       - name: Python test dependencies
         run: |
           python -m pip install --upgrade pip
