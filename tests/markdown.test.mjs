@@ -3,10 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.window = {};
-// qol.js loads first: markdown.js borrows ZephyrQol.slug for heading anchors.
-await import(new URL('../src/qol.js', import.meta.url));
-await import(new URL('../src/markdown.js', import.meta.url));
-const M = globalThis.window.ZephyrMarkdown;
+// markdown.js imports qol.js itself (Q.slug for heading anchors).
+const M = await import(new URL('../src/markdown.js', import.meta.url));
 
 function check(label, condition, detail) {
   test(label, () => { assert.ok(condition, detail ? `${label} -> ${detail}` : label); });

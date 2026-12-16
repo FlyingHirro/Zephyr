@@ -10,8 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
 globalThis.window = {};
-new Function(src)();
-const Q = globalThis.window.ZephyrQol;
+const Q = await import(new URL('../src/qol.js', import.meta.url));
 
 function inZone(tz, fn) {
   const before = process.env.TZ;

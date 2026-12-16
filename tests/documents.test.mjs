@@ -9,8 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/core/documents.js', import.meta.url)), 'utf8');
 globalThis.window = {};
-new Function(src)();
-const docs = globalThis.window.documents;
+const docs = await import(new URL('../src/core/documents.js', import.meta.url));
 
 const rev = (text) => docs.revisionOf(text);
 

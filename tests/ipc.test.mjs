@@ -11,8 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/core/ipc.js', import.meta.url)), 'utf8');
 globalThis.window = globalThis;
-new Function(src)();
-const { create, IpcError, errorText } = globalThis.ZephyrIpc;
+const { create, IpcError, errorText } = await import(new URL('../src/core/ipc.js', import.meta.url));
 
 const bridge = (impl) => ({ core: { invoke: impl } });
 
