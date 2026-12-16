@@ -331,20 +331,26 @@ def create_at(path: Path, text: str) -> dict:
 
 
 def move_to_trash(target: Path) -> Path:
-    """Mirror of lib.rs move_to_trash: a delete moves the file into .trash, which the
-    index skips, so one careless click is not a data loss."""
+    """Mirror of storage::move_to_trash: a delete moves the file into .trash, in the
+    folder it was deleted from, never over a file already there."""
+    try:
+        rel = target.relative_to(VAULT)
+    except ValueError as exc:
+        raise ValueError(f"{target} is not inside the vault") from exc
+    if rel.parts and rel.parts[0] == ".trash":
+        raise ValueError(f"{target} is already in the trash")
     name = target.name
-    dir_ = VAULT / ".trash"
+    dir_ = VAULT / ".trash" / rel.parent
     dir_.mkdir(parents=True, exist_ok=True)
-    dest = dir_ / name
-    n = 2
-    while dest.exists():
-        if n > 100:
-            raise ValueError(f"too many files already named {name} in .trash")
-        dest = dir_ / f"{name}~{n}"
-        n += 1
-    os.rename(target, dest)
-    return dest
+    for n in range(1, 101):
+        dest = dir_ / (name if n == 1 else f"{name}~{n}")
+        try:
+            os.link(target, dest)       # fails on an occupied name, like the Rust side
+        except FileExistsError:
+            continue
+        os.unlink(target)
+        return dest
+    raise ValueError(f"too many files already named {name} in {dir_}")
 
 
 def read_content_at(path: Path) -> dict:

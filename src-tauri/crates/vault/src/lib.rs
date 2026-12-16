@@ -62,8 +62,10 @@ pub struct Store {
 // .zephyr-journal holds drafts Zephyr could not write (see save_locked). None of
 // these are vault content, so the index and the file tree skip them.
 pub const JOURNAL_DIR: &str = ".zephyr-journal";
+/// Deleted files, in the folders they were deleted from (see storage::move_to_trash).
+pub const TRASH_DIR: &str = ".trash";
 
-pub const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments", JOURNAL_DIR];
+pub const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", TRASH_DIR, ".attachments", JOURNAL_DIR];
 
 pub const MAX_SEARCH_FILES: usize = 60;
 
