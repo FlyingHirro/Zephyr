@@ -9,9 +9,14 @@ change Zephyr adopted can never be brought back by Ctrl+Z.
 
 Run: python tests/test_editor.py   (or: python -m unittest discover -s tests)
 """
+import base64
 import unittest
+from pathlib import Path
 
 from test_note_switch import BrowserHarness
+
+ROOT = Path(__file__).resolve().parent.parent
+PNG = base64.b64encode((ROOT / "src-tauri" / "icons" / "32x32.png").read_bytes()).decode()
 
 VALUE = "document.getElementById('editor-host').editor.value"
 
@@ -202,6 +207,42 @@ class EditorTest(BrowserHarness):
             self.assertEqual(self.value(page), "# Alpha\n- [x] task\n- [ ] [[Alpha]]")
 
         self.run_page({"Alpha.md": b"# Alpha"}, body)
+
+
+# Pastes an image file at the caret, the way the clipboard hands one over.
+PASTE = """(b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], 'shot.png', { type: 'image/png' }));
+    const ev = new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true });
+    return !document.getElementById('editor').dispatchEvent(ev);
+}"""
+
+
+class PastedImageTest(BrowserHarness):
+    """A pasted image is saved beside the note, byte for byte, and linked at the
+    caret. It never was: the page sent the whole data: URL, header included, and
+    the backend refused it as "Not base64"."""
+
+    def test_a_pasted_image_is_saved_and_linked(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "alpha")
+            page.click("#editor")
+            page.keyboard.press("Control+End")
+            seen["taken"] = page.evaluate(PASTE, PNG)
+            expect(page.locator("#stat-notice")).to_contain_text("Attached")
+            seen["text"] = page.evaluate(self.EDITOR_TEXT)
+            seen["saved"] = [(p.name, p.read_bytes()) for p in (root / ".attachments").iterdir()]
+
+        self.run_page({"Alpha.md": b"alpha"}, body)
+        self.assertTrue(seen["taken"])
+        self.assertEqual(len(seen["saved"]), 1)
+        name, data = seen["saved"][0]
+        self.assertEqual(data, base64.b64decode(PNG))
+        self.assertEqual(seen["text"], f"alpha![](.attachments/{name})")
 
 
 if __name__ == "__main__":
