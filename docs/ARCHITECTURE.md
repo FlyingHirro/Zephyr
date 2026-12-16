@@ -111,6 +111,35 @@ Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`)
 
 ## Subsystems in detail
 
+**Markdown** (`src/markdown.js`, evaluated in P4.2). The preview keeps its own renderer, which runs synchronously in the page with no dependency. Two alternatives were measured on the 652 CommonMark 0.31.2 spec examples (`dev/commonmark-score.mjs`):
+
+| | Spec examples matched | Cost |
+|---|---|---|
+| `markdown.js` | 175 (26.8%) | none; all 652 render in about 13 ms |
+| `pulldown-cmark` 0.13 (Rust) | 640 (98.2%) | all 652 in under 1 ms, plus an IPC round trip for every preview render |
+
+The score undersells `markdown.js` because Zephyr departs from CommonMark on purpose in several ways:
+
+- A line break is a `<br>`, as in Obsidian.
+- Raw HTML is shown as text, never run.
+- Lists stay tight.
+- Wiki-links, `#tags`, callouts, math, Mermaid and task boxes that carry the file line they sit on are Zephyr's own syntax.
+
+Moving the preview to `pulldown-cmark` would mean:
+
+- reimplementing all of that as event rewrites;
+- escaping its raw HTML events, since it passes HTML through by default;
+- making every caller of `parse` asynchronous.
+
+A frontend CommonMark library would add a runtime dependency and an HTML sanitizer, against the no-dependency rule. So the renderer stays, and the gaps that real notes hit are fixed and tested against `tests/fixtures/notes/Project plan.md`, a note with multiline YAML, a table, nested lists with tasks, a fence inside a fence, a callout and raw HTML. Fixed in P4.2:
+
+- Fences follow the index's rule, so a ```` fence can show a ``` block.
+- Lists nest by indentation, and an item's indented lines (a sub-list, a paragraph, code) stay inside it.
+- A `|` in a code span or written `\|` no longer splits a table cell, and the delimiter row sets each column's alignment.
+- A link's `"title"` is a title, and an address may hold balanced parentheses.
+
+Still not supported: setext headings, indented code blocks, link reference definitions and loose-list paragraphs.
+
 **Graph view** (`Ctrl+G`). The physics runs in Rust (`graph_seed`, `graph_tick`, `graph_stop`). A spatial hash puts nodes into 200 px cells so repulsion only reads neighbouring cells, and `rayon` spreads the force math across cores. Springs stay serial because they write two nodes at once. The backend accepts up to 4000 nodes and keeps the busiest above that. The canvas only draws: each frame takes the flat coordinate array from `graph_tick`, and a dragged node is pinned by index. If the backend is unreachable, the page falls back to its own simulation.
 
 A link is a relation between two notes, not a count of mentions. Repeating `[[Beta]]` in one note is still one edge, and two notes linking each other is also one edge. Room is measured in node size, so a hub pushes its neighbours further out. Gravity weakens as notes are added, and once the forces cool, a contact sweep stops two notes being drawn on top of each other. A refresh with the same notes and links does not move anything. Each layout is named, so a late reply cannot revive or move one the user has closed. `tests/fixtures/graph-physics.json` pins these numbers and cases for both layout engines: Rust (`graph_seed`/`graph_tick`) and the fallback in `graph.js` that takes over if the backend layout fails. Each engine's own tests run the same file.
