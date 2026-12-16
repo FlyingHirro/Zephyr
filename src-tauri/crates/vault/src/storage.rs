@@ -301,23 +301,62 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
 }
 
 /// The vault's trash folder: a deleted file is moved there rather than removed,
-/// and the index skips it, so one careless click is not a data loss.
+/// and the index skips it, so one careless click is not a data loss. The file
+/// keeps the folder it was deleted from (`Projects/Alpha.md` goes to
+/// `.trash/Projects/Alpha.md`), the way `.zephyr-journal/` mirrors the vault,
+/// so two notes with the same name in different folders stay told apart. A name
+/// already in the trash is never overwritten: the newcomer becomes `Alpha.md~2`.
 pub fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
-    let name = path
+    let rel = path
+        .strip_prefix(vault)
+        .map_err(|_| format!("{} is not inside the vault", path.display()))?;
+    if rel.components().next().is_some_and(|c| c.as_os_str() == TRASH_DIR) {
+        return Err(format!("{} is already in the trash", path.display()));
+    }
+    let name = rel
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .ok_or_else(|| "No file name".to_string())?;
-    let dir = vault.join(".trash");
+    let dir = match rel.parent() {
+        Some(parent) => vault.join(TRASH_DIR).join(parent),
+        None => vault.join(TRASH_DIR),
+    };
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut target = dir.join(&name);
-    let mut n = 2;
-    while target.exists() {
-        if n > 100 {
-            return Err(format!("too many files already named {name} in .trash"));
+    for n in 1..=100 {
+        let target = if n == 1 { dir.join(&name) } else { dir.join(format!("{name}~{n}")) };
+        match move_no_clobber(path, &target) {
+            Ok(()) => return Ok(target),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
-        target = dir.join(format!("{name}~{n}"));
-        n += 1;
     }
-    fs::rename(path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(target)
+    Err(format!("too many files already named {name} in {}", dir.display()))
+}
+
+/// Move a file to `to` only if nothing is there, decided by the filesystem in
+/// one step rather than by an `exists()` check a moment earlier: a hard link
+/// fails with `AlreadyExists` on an occupied name, and the original is removed
+/// only once the link is in place. Where hard links are not available (another
+/// volume, FAT, some network shares) it falls back to a checked rename.
+pub fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    let taken = || std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists", to.display()));
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_file() {
+        match fs::hard_link(from, to) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(from) {
+                    // Leave things as they were rather than with two names.
+                    let _ = fs::remove_file(to);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(taken());
+    }
+    fs::rename(from, to)
 }

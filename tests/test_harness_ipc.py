@@ -243,6 +243,18 @@ class HarnessIPCTest(unittest.TestCase):
         index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
         self.assertEqual(index["stats"]["notes"], 1)
 
+    def test_delete_keeps_the_folder_inside_the_trash(self):
+        (self.vault / "Projects").mkdir()
+        nested = self.vault / "Projects" / "Beta.md"
+        nested.write_text("nested beta\n", encoding="utf-8")
+        trash = Path(self.invoke("delete_file", {"path": str(nested)})["result"])
+        self.assertEqual(trash, self.vault / ".trash" / "Projects" / "Beta.md")
+        self.assertEqual(trash.read_text(encoding="utf-8"), "nested beta\n")
+        # The root Beta.md lands beside it, not on top of it.
+        root_trash = Path(self.invoke("delete_file", {"path": str(self.vault / "Beta.md")})["result"])
+        self.assertEqual(root_trash, self.vault / ".trash" / "Beta.md")
+        self.assertEqual(trash.read_text(encoding="utf-8"), "nested beta\n")
+
     def test_close_window_is_a_command_the_page_can_ask_for(self):
         self.assertTrue(self.invoke("close_window")["ok"])
 

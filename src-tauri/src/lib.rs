@@ -2123,6 +2123,52 @@ mod tests {
     }
 
     #[test]
+    fn the_trash_keeps_the_folder_a_note_was_deleted_from() {
+        let root = temp_vault("trash-tree");
+        write(&root.join("Projects/Alpha.md"), "projects\n");
+        write(&root.join("Archive/Alpha.md"), "archive\n");
+        write(&root.join("Alpha.md"), "root\n");
+        let vault = root.canonicalize().unwrap();
+        let a = move_to_trash(&vault, &vault.join("Projects/Alpha.md")).unwrap();
+        let b = move_to_trash(&vault, &vault.join("Archive/Alpha.md")).unwrap();
+        let c = move_to_trash(&vault, &vault.join("Alpha.md")).unwrap();
+        // Same name, three folders: three places in the trash, none renamed.
+        assert_eq!(a, vault.join(".trash/Projects/Alpha.md"));
+        assert_eq!(b, vault.join(".trash/Archive/Alpha.md"));
+        assert_eq!(c, vault.join(".trash/Alpha.md"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "projects\n");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "archive\n");
+        // A second delete from the same folder keeps the first copy.
+        write(&vault.join("Projects/Alpha.md"), "again\n");
+        let d = move_to_trash(&vault, &vault.join("Projects/Alpha.md")).unwrap();
+        assert_eq!(d, vault.join(".trash/Projects/Alpha.md~2"));
+        assert_eq!(fs::read_to_string(&a).unwrap(), "projects\n");
+        assert_eq!(fs::read_to_string(&d).unwrap(), "again\n");
+        // Nothing outside the vault, and nothing already in the trash, goes in.
+        assert!(move_to_trash(&vault, &root.parent().unwrap().join("elsewhere.md")).is_err());
+        assert!(move_to_trash(&vault, &a).is_err(), "the trash is not trashed into itself");
+        assert_eq!(fs::read_to_string(&a).unwrap(), "projects\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_trash_name_taken_while_moving_is_never_overwritten() {
+        // The move itself refuses an existing target, so a file that appears in
+        // the trash between the check and the move survives.
+        let root = temp_vault("trash-race");
+        write(&root.join("Alpha.md"), "new\n");
+        let vault = root.canonicalize().unwrap();
+        write(&vault.join(".trash/Alpha.md"), "old\n");
+        assert!(matches!(
+            move_no_clobber(&vault.join("Alpha.md"), &vault.join(".trash/Alpha.md")),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read_to_string(vault.join(".trash/Alpha.md")).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(vault.join("Alpha.md")).unwrap(), "new\n");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn disk_state_and_note_reads_report_the_version_without_guessing() {
         let root = temp_vault("disk-state");
         write(&root.join("Crlf.md"), "a\r\nb\r\n");
