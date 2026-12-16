@@ -766,13 +766,18 @@ function parseInline(text) {
     s = s.replace(/(?<![\w])_([^_]+?)_(?![\w])/g, '<em>$1</em>');
     s = s.replace(/~~(.+?)~~/g, '<del>$1</del>');
     s = s.replace(/==(.+?)==/g, '<mark style="background:var(--accent-soft);color:var(--accent);border-radius:3px;padding:1px 4px">$1</mark>');
-    s = s.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, url) => {
-        const src = safeUrl(url, IMAGE_SCHEMES, true);
-        return src ? `<img src="${src}" alt="${alt}" />` : alt;
+    // (address "title"): the address may hold one level of balanced
+    // parentheses (javascript:alert(1), wiki/Foo_(bar)), and a title in
+    // double or single quotes is a title, not part of the address.
+    const target = String.raw`\(((?:[^()]|\([^()]*\))+?)(?:\s+(?:&quot;(.*?)&quot;|'([^']*)'))?\)`;
+    const titled = (t1, t2) => (t1 ?? t2) ? ` title="${t1 ?? t2}"` : '';
+    s = s.replace(new RegExp(String.raw`!\[([^\]]*)\]` + target, 'g'), (_, alt, url, t1, t2) => {
+        const src = safeUrl(url.trim(), IMAGE_SCHEMES, true);
+        return src ? `<img src="${src}" alt="${alt}"${titled(t1, t2)} />` : alt;
     });
-    s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
-        const href = safeUrl(url, LINK_SCHEMES, false);
-        return href ? `<a href="${href}">${label}</a>` : label;
+    s = s.replace(new RegExp(String.raw`\[([^\]]+)\]` + target, 'g'), (_, label, url, t1, t2) => {
+        const href = safeUrl(url.trim(), LINK_SCHEMES, false);
+        return href ? `<a href="${href}"${titled(t1, t2)}>${label}</a>` : label;
     });
     // s is already escaped here, so the label must not be escaped again
     // (that turned [[A & B]] into the visible text "A &amp; B").
@@ -796,12 +801,133 @@ function parseInline(text) {
 
 // ---------- Block level ----------
 
+// ---------- Lists ----------
+
+// `- text`, `* text`, `+ text`, `1. text`, `1) text`: the item's indent, its
+// marker, whether it is ordered, where its text starts, and the text.
+function listItem(line) {
+    const m = /^( *)([-*+]|\d{1,9}[.)])( +|$)(.*)$/.exec(line);
+    if (!m) return null;
+    // `---` and `***` are rules, not items.
+    if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) return null;
+    const indent = m[1].length;
+    const gap = m[3].length > 4 ? 1 : Math.max(m[3].length, 1);
+    return {
+        indent,
+        ordered: !/[-*+]/.test(m[2]),
+        start: parseInt(m[2], 10),
+        content: indent + m[2].length + gap,
+        text: m[4],
+    };
+}
+
+// A line that starts a block of its own, so it never continues an item's text.
+function startsBlock(line) {
+    return !!(listItem(line) || Q.fenceOpen(line) || /^ {0,3}(#{1,6}\s|>|\|)/.test(line) || line.trim() === '$$');
+}
+
+const indentOf = (line) => line.length - line.trimStart().length;
+
+// One list starting at line i, and every item of it: an item's text is its
+// first line plus the lines that wrap it; lines indented to the item's text
+// belong to the item and are Markdown of their own (a nested list, a
+// paragraph, code). A task reports the line the file has it on.
+function parseList(lines, i, used, offset) {
+    const first = listItem(lines[i]);
+    const tag = first.ordered ? 'ol' : 'ul';
+    const start = first.ordered && first.start !== 1 ? ` start="${first.start}"` : '';
+    let html = `<${tag}${start}>`;
+    // An item indented past the last item's text is inside it (its body); one
+    // short of that is the next item of this list, however it drifts.
+    let last = first;
+    while (i < lines.length) {
+        const item = listItem(lines[i]);
+        // Another list (other kind, or shallower than this one) ends this one.
+        if (!item || item.ordered !== first.ordered || item.indent < first.indent || item.indent >= last.content) break;
+        last = item;
+        const at = i;
+        const text = [item.text];
+        i++;
+        // Lines that wrap the item's text.
+        while (i < lines.length && lines[i].trim() !== '' && indentOf(lines[i]) < item.content && !startsBlock(lines[i])) {
+            text.push(lines[i].trim());
+            i++;
+        }
+        // The item's own blocks: indented to its text, blank lines between them.
+        const body = [];
+        const bodyAt = i;
+        while (i < lines.length) {
+            const l = lines[i];
+            if (l.trim() === '') {
+                let k = i;
+                while (k < lines.length && lines[k].trim() === '') k++;
+                if (k < lines.length && indentOf(lines[k]) >= item.content) {
+                    for (; i < k; i++) body.push('');
+                    continue;
+                }
+                break;
+            }
+            if (indentOf(l) < item.content) break;
+            body.push(l.slice(item.content));
+            i++;
+        }
+        const task = /^\[( |x|X)\s*\]\s?(.*)$/.exec(text[0]);
+        if (task) text[0] = task[2];
+        const inner = text.map(parseInline).join('<br />')
+            + (body.length ? parseMarkdown(body.join('\n'), used, offset + bodyAt, true) : '');
+        if (task) {
+            const done = task[1].toLowerCase() === 'x';
+            // data-line lets the preview tick this box by calling the same
+            // apply_task_edit the task panel uses, at the real file line.
+            html += `<li class="${done ? 'done' : ''}" data-line="${offset + at + 1}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${inner}</li>`;
+        } else {
+            html += `<li>${inner}</li>`;
+        }
+        // Blank lines between two items of this list.
+        let k = i;
+        while (k < lines.length && lines[k].trim() === '') k++;
+        const next = k < lines.length && listItem(lines[k]);
+        if (k > i && next && next.ordered === first.ordered && next.indent >= first.indent && next.indent < last.content) i = k;
+    }
+    return [html + `</${tag}>`, i];
+}
+
+// A table row's cells. A `|` inside a code span or written `\|` is part of the
+// cell, not a border; `\|` shows as `|`.
+function tableCells(row, literalTicks) {
+    const cells = [];
+    let cur = '', tick = 0;
+    const t = row.trim();
+    for (let k = 0; k < t.length; k++) {
+        const c = t[k];
+        if (c === '\\' && t[k + 1] === '|') { cur += '|'; k++; continue; }
+        if (c === '`' && !literalTicks) {
+            let run = 1;
+            while (t[k + run] === '`') run++;
+            if (!tick) tick = run; else if (tick === run) tick = 0;
+            cur += t.slice(k, k + run);
+            k += run - 1;
+            continue;
+        }
+        if (c === '|' && !tick) { cells.push(cur); cur = ''; continue; }
+        cur += c;
+    }
+    // A backtick that never closes is just a backtick.
+    if (tick) return tableCells(row, true);
+    cells.push(cur);
+    // Leading and trailing borders.
+    if (t.startsWith('|')) cells.shift();
+    if (t.endsWith('|') && !t.endsWith('\\|')) cells.pop();
+    return cells.map((c) => c.trim());
+}
+
 const CALLOUT_TYPES = { note: '', info: '', tip: 'tip', warning: 'warning', danger: 'danger', bug: 'danger', quote: '' };
 
 // `used` dedupes heading ids across nested blocks (callouts, blockquotes);
 // `offset` is how many lines were already consumed, so a task inside a
-// callout still reports the line the file actually has.
-function parseMarkdown(md, used, offset) {
+// callout still reports the line the file actually has; `nested` marks the
+// inside of a list item, quote or callout, which has no frontmatter.
+function parseMarkdown(md, used, offset, nested) {
     used = used || new Map();
     offset = offset || 0;
     const lines = md.split('\n');
@@ -809,7 +935,7 @@ function parseMarkdown(md, used, offset) {
     let i = 0;
 
     // Frontmatter as chips; tags become clickable tag chips.
-    const block = frontmatter(lines);
+    const block = nested ? null : frontmatter(lines);
     if (block) {
         const fm = readFrontmatter(block.text);
         const chips = fm.entries.map(([key, value]) => {
@@ -823,33 +949,37 @@ function parseMarkdown(md, used, offset) {
         i = block.next;
     }
 
-    let inList = false, listType = '';
-    let inTable = false, tableRows = [];
+    let inTable = false, tableRows = [], tableAlign = [];
 
-    const closeList = () => { if (inList) { html += listType === 'ul' ? '</ul>' : '</ol>'; inList = false; } };
     const closeTable = () => {
         if (!inTable) return;
         html += '<table>';
         tableRows.forEach((row, r) => {
-            const cells = row.split('|').slice(1, -1).map(c => c.trim());
             const tag = r === 0 ? 'th' : 'td';
-            html += `<tr>${cells.map(c => `<${tag}>${parseInline(c)}</${tag}>`).join('')}</tr>`;
+            html += `<tr>${tableCells(row).map((c, k) => {
+                const align = tableAlign[k] ? ` style="text-align:${tableAlign[k]}"` : '';
+                return `<${tag}${align}>${parseInline(c)}</${tag}>`;
+            }).join('')}</tr>`;
         });
         html += '</table>';
         inTable = false;
         tableRows = [];
+        tableAlign = [];
     };
 
     while (i < lines.length) {
         const line = lines[i];
 
-        // Fenced code / mermaid
-        if (line.trim().startsWith('```')) {
-            closeList(); closeTable();
-            const lang = line.trim().slice(3).trim().toLowerCase();
+        // Fenced code / mermaid. The fence rule the index and the outline use
+        // (qol.js fenceOpen): backticks or tildes, closed by a run at least as
+        // long, so a ```` fence can show a ``` block inside it.
+        const fence = Q.fenceOpen(line);
+        if (fence) {
+            closeTable();
+            const lang = line.trim().slice(fence.length).trim().toLowerCase();
             const body = [];
             i++;
-            while (i < lines.length && !lines[i].trim().startsWith('```')) { body.push(lines[i]); i++; }
+            while (i < lines.length && !Q.fenceCloses(lines[i], fence)) { body.push(lines[i]); i++; }
             i++;
             const code = body.join('\n');
             if (lang === 'mermaid') html += mermaid(code);
@@ -860,7 +990,7 @@ function parseMarkdown(md, used, offset) {
 
         // Display math: $$ on its own lines, with the TeX spanning many lines.
         if (line.trim() === '$$') {
-            closeList(); closeTable();
+            closeTable();
             const body = [];
             i++;
             while (i < lines.length && lines[i].trim() !== '$$') { body.push(lines[i]); i++; }
@@ -872,7 +1002,7 @@ function parseMarkdown(md, used, offset) {
         // Callouts
         const callout = line.match(/^>\s*\[!(\w+)\]\s*(.*)$/);
         if (callout) {
-            closeList(); closeTable();
+            closeTable();
             const type = CALLOUT_TYPES[callout[1].toLowerCase()] ?? '';
             const title = callout[2].trim() || callout[1].toUpperCase();
             const body = [];
@@ -882,27 +1012,32 @@ function parseMarkdown(md, used, offset) {
                 body.push(lines[i].replace(/^>\s?/, ''));
                 i++;
             }
-            html += `<div class="callout ${type}"><div class="callout-title">${esc(title)}</div>${parseMarkdown(body.join('\n'), used, offset + bodyStart)}</div>`;
+            html += `<div class="callout ${type}"><div class="callout-title">${esc(title)}</div>${parseMarkdown(body.join('\n'), used, offset + bodyStart, true)}</div>`;
             continue;
         }
 
         // Blockquote
         if (/^>\s?/.test(line)) {
-            closeList(); closeTable();
+            closeTable();
             const body = [];
             const bodyStart = i;
             while (i < lines.length && /^>\s?/.test(lines[i]) && !/^>\s*\[!\w+\]/.test(lines[i])) {
                 body.push(lines[i].replace(/^>\s?/, ''));
                 i++;
             }
-            html += `<blockquote>${parseMarkdown(body.join('\n'), used, offset + bodyStart)}</blockquote>`;
+            html += `<blockquote>${parseMarkdown(body.join('\n'), used, offset + bodyStart, true)}</blockquote>`;
             continue;
         }
 
         // Tables
         if (line.trim().startsWith('|') && line.includes('|')) {
-            if (/^\|[\s\-:|]+\|$/.test(line.trim())) { i++; continue; }
-            closeList();
+            if (/^\|[\s\-:|]+\|$/.test(line.trim())) {
+                // The delimiter row: `:--` left, `:-:` centre, `--:` right.
+                tableAlign = tableCells(line).map((c) => (/^:-+:$/.test(c) ? 'center'
+                    : /^:-+$/.test(c) ? 'left' : /^-+:$/.test(c) ? 'right' : ''));
+                i++;
+                continue;
+            }
             inTable = true;
             tableRows.push(line);
             i++;
@@ -913,7 +1048,6 @@ function parseMarkdown(md, used, offset) {
         // Headings
         const h = line.match(/^(#{1,6})\s+(.+)$/);
         if (h) {
-            closeList();
             html += `<h${h[1].length} id="${anchorId(h[2].trim(), used)}">${parseInline(h[2].trim())}</h${h[1].length}>`;
             i++;
             continue;
@@ -921,40 +1055,18 @@ function parseMarkdown(md, used, offset) {
 
         // Rules
         if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) {
-            closeList();
             html += '<hr />';
             i++;
             continue;
         }
 
-        // Tasks
-        const task = line.match(/^\s*[-*+]\s+\[( |x|X)\s*\]\s?(.*)$/);
-        if (task) {
-            if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
-            const done = task[1].toLowerCase() === 'x';
-            // data-line lets the preview tick this box by calling the same
-            // apply_task_edit the task panel uses, at the real file line.
-            html += `<li class="${done ? 'done' : ''}" data-line="${offset + i + 1}"><span class="task-box ${done ? 'done' : ''}">${done ? '✓' : ''}</span>${parseInline(task[2])}</li>`;
-            i++;
+        // Lists (tasks are list items too), nested by indentation.
+        if (listItem(line)) {
+            const [list, next] = parseList(lines, i, used, offset);
+            html += list;
+            i = next;
             continue;
         }
-
-        // Lists
-        const ul = line.match(/^\s*[-*+]\s+(.+)$/);
-        if (ul) {
-            if (!inList || listType !== 'ul') { closeList(); html += '<ul>'; inList = true; listType = 'ul'; }
-            html += `<li>${parseInline(ul[1])}</li>`;
-            i++;
-            continue;
-        }
-        const ol = line.match(/^\s*\d+[.)]\s+(.+)$/);
-        if (ol) {
-            if (!inList || listType !== 'ol') { closeList(); html += '<ol>'; inList = true; listType = 'ol'; }
-            html += `<li>${parseInline(ol[1])}</li>`;
-            i++;
-            continue;
-        }
-        closeList();
 
         if (line.trim() === '') { i++; continue; }
 
@@ -963,7 +1075,7 @@ function parseMarkdown(md, used, offset) {
         i++;
         while (i < lines.length && lines[i].trim() !== '' &&
             lines[i].trim() !== '$$' &&
-            !lines[i].trim().startsWith('```') && !/^#{1,6}\s/.test(lines[i]) &&
+            !Q.fenceOpen(lines[i]) && !/^#{1,6}\s/.test(lines[i]) &&
             !/^>\s?/.test(lines[i]) && !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+[.)]\s/.test(lines[i]) &&
             !lines[i].trim().startsWith('|')) {
             para.push(lines[i]);
@@ -972,7 +1084,6 @@ function parseMarkdown(md, used, offset) {
         html += `<p>${para.map(parseInline).join('<br />')}</p>`;
     }
 
-    closeList();
     closeTable();
     return html;
 }

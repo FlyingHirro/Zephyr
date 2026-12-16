@@ -177,3 +177,43 @@ check('calendar escapes task text', !M.parse('```calendar\n- [ ] <b>bold</b> ðŸ“
     });
   }
 }
+
+// tests/fixtures/notes/Project plan.md: a note shaped like real ones, with
+// multiline YAML, a table, nested lists with tasks, a fence inside a fence, a
+// callout, raw HTML and links with titles. The index reads the same note
+// (crates/vault/src/tests.rs).
+{
+  const { readFileSync } = await import('node:fs');
+  const note = readFileSync(new URL('./fixtures/notes/Project plan.md', import.meta.url), 'utf8');
+  const html = M.parse(note);
+  const lineOf = (text) => note.split('\n').findIndex((l) => l.includes(text)) + 1;
+  const between = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
+
+  check('complex: a fence inside a longer fence stays code',
+    html.includes('<pre><code class="lang-markdown">') && !html.includes('data-note="Not a link"')
+      && !html.includes('data-tag="not-a-tag"') && html.includes('const s = &quot;[[Not a link]]&quot;; // #not-a-tag'), html);
+  check('complex: a task inside a fence is not a task', !/data-line="\d+"><span class="task-box "><\/span>not a task/.test(html));
+  check('complex: table alignment from the delimiter row',
+    html.includes('<th style="text-align:left">Area</th><th style="text-align:center">Owner</th><th style="text-align:right">Notes</th>'), html);
+  check('complex: a pipe in code or escaped does not split a cell',
+    /<tr><td[^>]*>Index<\/td><td[^>]*>Ada<\/td><td[^>]*>uses <code>a\|b<\/code> and \| pipes<\/td><\/tr>/.test(html), html);
+  check('complex: a nested list stays inside its item',
+    /<ol><li>Design<ul>/.test(html) && /Review with .*?<ol><li>nested ordered<\/li><li>second<\/li><\/ol><\/li><\/ul><\/li><li>Build/.test(html), html);
+  check('complex: a nested task reports its own line',
+    html.includes(`data-line="${lineOf('Draft [[RFC 12]]')}"`) && html.includes(`data-line="${lineOf('Review with')}"`), html);
+  check('complex: a paragraph indented under an item belongs to it',
+    /<li>Build<ul>.*?Ship.*?<\/ul><p>A paragraph that belongs to item 2.<\/p><\/li><\/ol>/.test(between('<li>Build', '</ol>') + '</ol>'), between('<li>Build', '</ol>'));
+  check('complex: a link title is a title, not part of the address',
+    html.includes('<a href="https://example.com" title="Title">ok</a>'), html);
+  check('complex: a dropped javascript: link leaves its label and nothing else',
+    html.includes(' and bad and ') && !html.includes('javascript'), html);
+  check('complex: raw HTML is shown, never run', html.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && !html.includes('<script'));
+}
+check('table: an unclosed backtick does not swallow the row',
+  /<td>a `b<\/td><td>c<\/td>/.test(M.parse('| x | y |\n|---|---|\n| a `b | c |')), M.parse('| x | y |\n|---|---|\n| a `b | c |'));
+check('a block inside an item or a quote is never frontmatter',
+  !M.parse('- item\n  ---\n  a: b\n  ---\n').includes('class="frontmatter"')
+    && !M.parse('> ---\n> a: b\n> ---\n').includes('class="frontmatter"'),
+  M.parse('> ---\n> a: b\n> ---\n'));
+check('items that drift by a space or two stay one list',
+  M.parse('- a\n - b\n  - c\n - d\n') === '<ul><li>a</li><li>b</li><li>c</li><li>d</li></ul>', M.parse('- a\n - b\n  - c\n - d\n'));

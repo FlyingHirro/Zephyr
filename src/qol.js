@@ -990,7 +990,7 @@ function sizedCache(limit) {
     };
 }
 
-export { sizedCache, slug, uniqueSlug, outline, fuzzy, findMatches, matchAround, replaceOne,
+export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, scrollTopForLine, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
