@@ -9,7 +9,7 @@ import * as Q from '../qol.js';
 /**
  * @param {HTMLElement} boardView  the element the board fills
  * @param {{
- *   el: (tag: string, cls?: string, text?: string) => HTMLElement,
+ *   el: <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K],
  *   chipButton: (label: string, active: boolean, run: () => void, title?: string) => HTMLElement,
  *   baseName: (path: string) => string,
  *   barExtras: () => HTMLElement[],

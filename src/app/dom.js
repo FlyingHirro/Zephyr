@@ -1,57 +1,71 @@
 // Zephyr — The Tauri handle, the IPC entry point and the page elements every module looks up.
 import * as Ipc from '../core/ipc.js';
 
+/** @type {import('../core/ipc.js').TauriBridge | undefined} */
 const TAURI = window.__TAURI__;
 // Every backend call goes through core/ipc.js: results as sent, failures as
 // IpcError with the backend's own words.
+/** @type {import('../core/ipc.js').Invoke} */
 const invoke = Ipc.create(TAURI);
 
+/**
+ * A page element by id. Markup and code are checked against each other by the
+ * Node tests (every id the app reaches for exists in index.html).
+ * @param {string} id
+ * @returns {HTMLElement}
+ */
 const $ = (id) => document.getElementById(id);
-const editor = $('editor');
+/**
+ * A button by id, for the places that enable or disable one.
+ * @param {string} id
+ * @returns {HTMLButtonElement}
+ */
+const button = (id) => /** @type {HTMLButtonElement} */ ($(id));
+const editor = /** @type {HTMLTextAreaElement} */ ($('editor'));
 const preview = $('preview');
 const tree = $('file-tree');
 const results = $('search-results');
-const searchInput = $('search-input');
+const searchInput = /** @type {HTMLInputElement} */ ($('search-input'));
 const fileTitle = $('current-file');
-const renameInput = $('rename-input');
+const renameInput = /** @type {HTMLInputElement} */ ($('rename-input'));
 const saveState = $('save-state');
 const emptyState = $('empty-state');
 const wrapper = $('editor-wrapper');
-const graphCanvas = $('graph-canvas');
+const graphCanvas = /** @type {HTMLCanvasElement} */ ($('graph-canvas'));
 const graphHint = $('graph-hint');
 const graphTip = $('graph-tip');
-const drawingCanvas = $('drawing-canvas');
+const drawingCanvas = /** @type {HTMLCanvasElement} */ ($('drawing-canvas'));
 const canvasHint = $('canvas-hint');
 const canvasName = $('canvas-name');
-const canvasNameBtn = $('canvas-name-btn');
-const canvasNameInput = $('canvas-name-input');
+const canvasNameBtn = /** @type {HTMLButtonElement} */ ($('canvas-name-btn'));
+const canvasNameInput = /** @type {HTMLInputElement} */ ($('canvas-name-input'));
 const tableView = $('table-view');
 const boardView = $('board-view');
-const cellEdit = $('cell-edit');
+const cellEdit = /** @type {HTMLTextAreaElement} */ ($('cell-edit'));
 
 const findBar = $('find-bar');
-const findInput = $('find-input');
-const replaceInput = $('replace-input');
+const findInput = /** @type {HTMLInputElement} */ ($('find-input'));
+const replaceInput = /** @type {HTMLInputElement} */ ($('replace-input'));
 const findCount = $('find-count');
 const diskBadge = $('stat-disk');
 const paneToolbar = $('pane-toolbar');
 const outlinePanel = $('panel-outline');
 const palette = $('palette');
-const paletteInput = $('palette-input');
+const paletteInput = /** @type {HTMLInputElement} */ ($('palette-input'));
 const paletteList = $('palette-list');
 const settingsOverlay = $('settings');
 const settingsBody = $('settings-body');
 
 const switcher = $('quick-switcher');
-const switcherInput = $('switcher-input');
+const switcherInput = /** @type {HTMLInputElement} */ ($('switcher-input'));
 const switcherList = $('switcher-list');
 
 const templateMenu = $('template-menu');
 const templateList = $('template-list');
-const moreBtn = $('more-actions');
+const moreBtn = /** @type {HTMLButtonElement} */ ($('more-actions'));
 const actionsMenu = $('actions-menu');
 
-export { TAURI, invoke, $, editor, preview, tree, results, searchInput, fileTitle, renameInput, saveState,
+export { TAURI, invoke, $, button, editor, preview, tree, results, searchInput, fileTitle, renameInput, saveState,
     emptyState, wrapper, graphCanvas, graphHint, graphTip, drawingCanvas, canvasHint, canvasName, canvasNameBtn,
     canvasNameInput, tableView, boardView, cellEdit, findBar, findInput, replaceInput, findCount, diskBadge,
     paneToolbar, outlinePanel, palette, paletteInput, paletteList, settingsOverlay, settingsBody, switcher,

@@ -10,13 +10,13 @@ import * as Q from '../qol.js';
 /**
  * @param {HTMLElement} tableView  the element the table fills
  * @param {{
- *   invoke: (cmd: string, args?: object) => Promise<any>,
+ *   invoke: import("../core/ipc.js").Invoke,
  *   errorText: (e: any) => string,
- *   el: (tag: string, cls?: string, text?: string) => HTMLElement,
+ *   el: <K extends keyof HTMLElementTagNameMap>(tag: K, cls?: string, text?: string) => HTMLElementTagNameMap[K],
  *   chipButton: (label: string, active: boolean, run: () => void, title?: string) => HTMLElement,
  *   relPath: (path: string) => string,
  *   root: () => string|null,
- *   index: () => object|null,
+ *   index: () => import("../core/ipc.js").VaultIndex|null,
  *   shown: () => boolean,
  *   barExtras: () => HTMLElement[],
  *   onOpen: (path: string) => void,

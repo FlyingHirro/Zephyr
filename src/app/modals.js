@@ -5,6 +5,14 @@ import { state } from './state.js';
 
 // ---------- helpers ----------
 
+/**
+ * A new element with an optional class and text.
+ * @template {keyof HTMLElementTagNameMap} K
+ * @param {K} tag
+ * @param {string} [cls]
+ * @param {string} [text]
+ * @returns {HTMLElementTagNameMap[K]}
+ */
 function el(tag, cls, text) {
     const node = document.createElement(tag);
     if (cls) node.className = cls;

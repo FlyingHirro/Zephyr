@@ -183,11 +183,14 @@ python -m pytest tests                     # everything else: harness IPC, Chrom
                                            # the Node suites, manifests, icons, encoding, privacy
 node --test tests/qol.test.mjs             # (any single Node suite; pytest runs them all)
 python dev/layout-check.py                 # the Chromium layout checks on their own
+npx -p typescript tsc -p jsconfig.json     # the JSDoc type check (no build: it only checks)
 ```
+
+The frontend's types are JSDoc, checked by TypeScript through `jsconfig.json` (`checkJs`): the IPC payloads in `src/core/ipc.js`, the app state in `src/app/state.js` and the page elements in `src/app/dom.js`. `types/globals.d.ts` declares `window.__TAURI__` for the checker only.
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, or the system `cc` elsewhere. `cargo check --all-targets` type-checks without linking.
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux, Windows and macOS are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests, `tsc --noEmit` and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux, Windows and macOS are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## Performance
 

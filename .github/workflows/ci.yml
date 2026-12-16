@@ -68,6 +68,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Type check (JSDoc, jsconfig.json)
+        run: npx --yes --package typescript@6.0.2 tsc --noEmit -p jsconfig.json
       - name: Python test dependencies
         run: |
           python -m pip install --upgrade pip

@@ -1,7 +1,7 @@
 // Zephyr — Keyboard and mouse wiring, the "more" menu, accessible rows, and the startup sequence.
 import * as Q from '../qol.js';
 import * as docs from '../core/documents.js';
-import { $, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, moreBtn, palette,
+import { $, button, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, moreBtn, palette,
     preview, renameInput, searchInput, settingsOverlay, switcher, switcherInput, TAURI, templateMenu } from './dom.js';
 import { prefs, S, state, store } from './state.js';
 import { applyChrome, attachResizer, toggleZen } from './layout.js';
@@ -50,7 +50,7 @@ function closeActionsMenu(refocus) {
 function openActionsMenu() {
     actionsMenu.textContent = '';
     for (const [id, label, keys] of hiddenActions()) {
-        const source = $(id);
+        const source = button(id);
         const item = el('button', 'menu-item' + (source.classList.contains('danger') ? ' danger' : '')
             + (source.classList.contains('active') ? ' active' : ''));
         item.type = 'button';
@@ -65,7 +65,7 @@ function openActionsMenu() {
     if (!actionsMenu.childNodes.length) return;
     actionsMenu.classList.remove('hidden');
     moreBtn.setAttribute('aria-expanded', 'true');
-    const first = actionsMenu.querySelector('.menu-item:not(:disabled)');
+    const first = /** @type {HTMLElement | null} */ (actionsMenu.querySelector('.menu-item:not(:disabled)'));
     if (first) first.focus();
 }
 
@@ -306,13 +306,13 @@ function init() {
     $('templates').onclick = openTemplates;
     $('rename-file').onclick = startRename;
     $('delete-file').onclick = deleteFlow;
-    document.querySelectorAll('.tab').forEach((t) => { t.onclick = () => switchTab(t.dataset.tab); });
+    document.querySelectorAll('.tab').forEach((/** @type {HTMLElement} */ t) => { t.onclick = () => switchTab(t.dataset.tab); });
     moreBtn.onclick = () => {
         if (actionsMenu.classList.contains('hidden')) openActionsMenu(); else closeActionsMenu(true);
     };
     actionsMenu.addEventListener('keydown', (ev) => {
-        const items = [...actionsMenu.querySelectorAll('.menu-item:not(:disabled)')];
-        const at = items.indexOf(document.activeElement);
+        const items = /** @type {HTMLElement[]} */ ([...actionsMenu.querySelectorAll('.menu-item:not(:disabled)')]);
+        const at = items.indexOf(/** @type {HTMLElement} */ (document.activeElement));
         const go = (i) => { ev.preventDefault(); items[(i + items.length) % items.length].focus(); };
         if (ev.key === 'ArrowDown') go(at + 1);
         else if (ev.key === 'ArrowUp') go(at - 1);
@@ -322,12 +322,13 @@ function init() {
         else if (ev.key === 'Tab') closeActionsMenu(false);
     });
     document.addEventListener('mousedown', (ev) => {
-        if (!actionsMenu.contains(ev.target) && ev.target !== moreBtn && !moreBtn.contains(ev.target)) closeActionsMenu(false);
+        const target = /** @type {Node} */ (ev.target);
+        if (!actionsMenu.contains(target) && target !== moreBtn && !moreBtn.contains(target)) closeActionsMenu(false);
     });
     new MutationObserver((changes) => {
         for (const change of changes) {
             for (const node of change.addedNodes) {
-                if (node.nodeType !== 1) continue;
+                if (!(node instanceof Element)) continue;
                 actionable(node);
                 node.querySelectorAll('*').forEach(actionable);
             }

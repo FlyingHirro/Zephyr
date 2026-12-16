@@ -77,7 +77,7 @@ function renderOutline() {
 
 function switchTab(tab) {
     state.tab = tab;
-    document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
+    document.querySelectorAll('.tab').forEach((/** @type {HTMLElement} */ t) => t.classList.toggle('active', t.dataset.tab === tab));
     $('panel-links').classList.toggle('hidden', tab !== 'links');
     $('panel-tasks').classList.toggle('hidden', tab !== 'tasks');
     $('panel-tags').classList.toggle('hidden', tab !== 'tags');
