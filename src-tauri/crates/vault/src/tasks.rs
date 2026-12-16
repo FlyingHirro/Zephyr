@@ -139,7 +139,12 @@ pub fn apply_task_edit_at(
     };
     let disk_rev = revision_of(content.as_bytes());
     if expected_revision.is_some() && expected_revision != Some(disk_rev.as_str()) {
-        return Ok(answer("conflict", disk_rev, line_body(&content, line), "the file changed since Zephyr read it; nothing was written".to_string()));
+        return Ok(answer(
+            "conflict",
+            disk_rev,
+            line_body(&content, line),
+            "the file changed since Zephyr read it; nothing was written".to_string(),
+        ));
     }
     let Some(old) = line_body(&content, line) else {
         return Ok(answer("stale", disk_rev, None, format!("line {line} is past the end of the file")));
@@ -160,7 +165,13 @@ pub fn apply_task_edit_at(
         updated = set_due_token(&updated, if token.is_empty() { None } else { Some(token) });
     }
     if updated == old {
-        return Ok(TaskEditOutcome { status: "unchanged".to_string(), revision: disk_rev, line, line_text: Some(old), message: None });
+        return Ok(TaskEditOutcome {
+            status: "unchanged".to_string(),
+            revision: disk_rev,
+            line,
+            line_text: Some(old),
+            message: None,
+        });
     }
     let next = splice_line(&content, line, &updated).ok_or_else(|| "Line not found".to_string())?;
     let wrote = save_locked(vault, state, path, &next, Some(disk_rev.as_str()))?;

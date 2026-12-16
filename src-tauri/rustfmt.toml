@@ -1,0 +1,3 @@
+# Wide lines are the house style; this keeps cargo fmt close to how the code was written.
+max_width = 120
+use_small_heuristics = "Max"

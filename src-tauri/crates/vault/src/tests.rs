@@ -6,9 +6,9 @@ use super::*;
 use std::path::PathBuf;
 
 fn temp_vault(tag: &str) -> PathBuf {
-let dir = std::env::temp_dir().join(format!("zephyr-vault-test-{tag}-{}-{}", now_ms(), std::process::id()));
-fs::create_dir_all(&dir).unwrap();
-dir
+    let dir = std::env::temp_dir().join(format!("zephyr-vault-test-{tag}-{}-{}", now_ms(), std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 /// tests/fixtures/link-resolution.json: the same answers the page (qol.js) and
@@ -26,12 +26,14 @@ fn links_resolve_like_the_page_and_the_harness() {
         let got = table.resolve(link);
         let want = case["path"].as_str().map(abs);
         assert_eq!(got.path, want, "link {link:?}: {}", case["why"]);
-        let candidates: Vec<String> = case["candidates"].as_array().unwrap().iter().map(|c| abs(c.as_str().unwrap())).collect();
+        let candidates: Vec<String> =
+            case["candidates"].as_array().unwrap().iter().map(|c| abs(c.as_str().unwrap())).collect();
         assert_eq!(got.candidates, candidates, "candidates for {link:?}");
     }
     assert_eq!(table.resolve(&abs("Projects/Gamma.md")).path, Some(abs("Projects/Gamma.md")));
     for case in fixture["extract"].as_array().unwrap() {
-        let want: Vec<String> = case["links"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+        let want: Vec<String> =
+            case["links"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
         assert_eq!(extract_links(case["text"].as_str().unwrap()), want, "{}", case["text"]);
     }
 }
@@ -100,7 +102,11 @@ fn shared_text_rules_hold() {
         assert_eq!(lines, want, "task lines: {why}");
     }
     for c in f["splice"].as_array().unwrap() {
-        let got = splice_line(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize, c["body"].as_str().unwrap());
+        let got = splice_line(
+            c["content"].as_str().unwrap(),
+            c["line"].as_u64().unwrap() as usize,
+            c["body"].as_str().unwrap(),
+        );
         assert_eq!(got, opt(&c["expect"]), "splice line {} of {:?}", c["line"], c["content"]);
     }
 }
@@ -131,7 +137,8 @@ fn the_cli_finds_notes_like_the_app_resolves_links() {
         if link.trim().is_empty() {
             continue; // the CLI refuses an empty name as bad usage, before any lookup
         }
-        let candidates: Vec<&str> = case["candidates"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let candidates: Vec<&str> =
+            case["candidates"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
         let got = get(link);
         match candidates.as_slice() {
             [] => {
@@ -220,14 +227,19 @@ fn graph_edges_are_relations_not_mention_counts() {
     }
     let index = build_index(&root);
     // The index speaks in absolute paths; the fixture names notes by file.
-    let base = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let base =
+        |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
     let mut pairs: Vec<(String, String)> = index
         .edges
         .iter()
         .map(|e| {
             let (from, to) = (base(&e.from), base(&e.to));
-            if from < to { (from, to) } else { (to, from) }
+            if from < to {
+                (from, to)
+            } else {
+                (to, from)
+            }
         })
         .collect();
     pairs.sort();
@@ -238,7 +250,11 @@ fn graph_edges_are_relations_not_mention_counts() {
         .map(|e| {
             let a = e[0].as_str().unwrap().to_string();
             let b = e[1].as_str().unwrap().to_string();
-            if a < b { (a, b) } else { (b, a) }
+            if a < b {
+                (a, b)
+            } else {
+                (b, a)
+            }
         })
         .collect();
     want.sort();
@@ -253,12 +269,8 @@ fn graph_edges_are_relations_not_mention_counts() {
         let key = root.join(target).to_string_lossy().to_string();
         let mut got: Vec<String> = index.backlinks.get(&key).unwrap().iter().map(|p| base(p)).collect();
         got.sort();
-        let mut want: Vec<String> = sources
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str().unwrap().to_string())
-            .collect();
+        let mut want: Vec<String> =
+            sources.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
         want.sort();
         assert_eq!(got, want, "backlinks of {target} name the same note twice");
     }

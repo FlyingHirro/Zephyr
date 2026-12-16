@@ -359,13 +359,8 @@ pub struct AppState {
 }
 
 fn vault_path(state: &AppState, path: &str) -> Result<PathBuf, String> {
-    let vault = state
-        .store
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     inside_vault(&vault, Path::new(path))
 }
 /// The version of one file, for a check that must not read the whole note.
@@ -376,13 +371,15 @@ fn file_state(path: String, state: tauri::State<'_, AppState>) -> Result<DiskSta
 
 #[tauri::command]
 fn journal_list(state: tauri::State<'_, AppState>) -> Result<Vec<JournalEntry>, String> {
-    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     Ok(journal_entries(&vault))
 }
 
 #[tauri::command]
 fn journal_read(path: String, state: tauri::State<'_, AppState>) -> Result<Option<JournalEntry>, String> {
-    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     journal_read_at(&vault, &vault_path(&state, &path)?)
 }
 
@@ -395,8 +392,14 @@ struct JournalOutcome {
 }
 
 #[tauri::command]
-fn journal_save(path: String, content: String, message: Option<String>, state: tauri::State<'_, AppState>) -> Result<JournalOutcome, String> {
-    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+fn journal_save(
+    path: String,
+    content: String,
+    message: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<JournalOutcome, String> {
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     let target = vault_path(&state, &path)?;
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     match journal_write(&vault, &target, &content, message.as_deref().unwrap_or("draft kept deliberately")) {
@@ -408,7 +411,8 @@ fn journal_save(path: String, content: String, message: Option<String>, state: t
 /// Drops the journaled draft for one file: the user chose to throw it away.
 #[tauri::command]
 fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let vault = state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     journal_clear(&vault, &vault_path(&state, &path)?);
     Ok(())
 }
@@ -418,12 +422,7 @@ fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<()
 /// the user never chose. Async so the blocking dialog stays off the main thread.
 #[tauri::command]
 async fn open_vault(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .set_title("Choose your notes folder")
-        .blocking_pick_folder()
-    else {
+    let Some(picked) = app.dialog().file().set_title("Choose your notes folder").blocking_pick_folder() else {
         return Ok(None);
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
@@ -490,11 +489,7 @@ fn list_dir(dir: String, state: tauri::State<'_, AppState>) -> Result<Vec<FileEn
             children: vec![],
         });
     }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     Ok(entries)
 }
 
@@ -548,7 +543,10 @@ fn create_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>
 fn create_canvas_at(state: &AppState, path: &Path, doc: CanvasDoc) -> Result<WriteOutcome, String> {
     let json = serialize_canvas(&doc)?;
     if json.len() > MAX_CANVAS_BYTES {
-        return Err(format!("this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it", json.len()));
+        return Err(format!(
+            "this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it",
+            json.len()
+        ));
     }
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     if path.exists() {
@@ -560,13 +558,8 @@ fn create_canvas_at(state: &AppState, path: &Path, doc: CanvasDoc) -> Result<Wri
 #[tauri::command]
 fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     let path = vault_path(&state, &path)?;
-    let vault = state
-        .store
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     // Under the write gate: a delete must not race with a save that would
     // recreate the file the user just threw away.
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
@@ -629,11 +622,7 @@ fn vault_index(
 }
 
 #[tauri::command(async)]
-fn get_backlinks(
-    root: String,
-    filename: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<Vec<String>, String> {
+fn get_backlinks(root: String, filename: String, state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
     let path = vault_path(&state, &root)?;
     let path = path.as_path();
     if !path.is_dir() {
@@ -693,9 +682,7 @@ fn renamed_file_name(old: &Path, typed: &str) -> Result<String, String> {
 fn rename_note_at(path: String, new_name: String, changes: &AtomicU64) -> Result<String, String> {
     let old = PathBuf::from(&path);
     let name = renamed_file_name(&old, &new_name)?;
-    let parent = old
-        .parent()
-        .ok_or_else(|| "No parent directory".to_string())?;
+    let parent = old.parent().ok_or_else(|| "No parent directory".to_string())?;
     let target = parent.join(&name);
     if target == old {
         return Ok(path);
@@ -741,15 +728,19 @@ fn apply_task_edit(
         (None, false) => None,
     };
     let path = vault_path(&state, &path)?;
-    let vault = state
-        .store
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
-    apply_task_edit_at(&state.store, &vault, &path, line, expected_text.as_deref(), expected_revision.as_deref(), done, token.as_deref())
+    apply_task_edit_at(
+        &state.store,
+        &vault,
+        &path,
+        line,
+        expected_text.as_deref(),
+        expected_revision.as_deref(),
+        done,
+        token.as_deref(),
+    )
 }
 
 fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
@@ -759,12 +750,7 @@ fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
         .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
         .filter_map(|e| e.ok())
         .filter(|e| {
-            e.file_type().is_file()
-                && e
-                    .path()
-                    .extension()
-                    .map(|x| x.eq_ignore_ascii_case("canvas"))
-                    .unwrap_or(false)
+            e.file_type().is_file() && e.path().extension().map(|x| x.eq_ignore_ascii_case("canvas")).unwrap_or(false)
         })
         .map(|e| e.path().to_path_buf())
         .collect()
@@ -847,13 +833,17 @@ fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
         if let Some(text) = &n.text {
             if text.chars().count() > MAX_CANVAS_TEXT {
                 read_only = true;
-                problems.push(format!("node \"{id}\" holds {} characters (max {MAX_CANVAS_TEXT})", text.chars().count()));
+                problems
+                    .push(format!("node \"{id}\" holds {} characters (max {MAX_CANVAS_TEXT})", text.chars().count()));
             }
         }
         if let Some(label) = &n.label {
             if label.chars().count() > MAX_CANVAS_LABEL {
                 read_only = true;
-                problems.push(format!("node \"{id}\" has a label of {} characters (max {MAX_CANVAS_LABEL})", label.chars().count()));
+                problems.push(format!(
+                    "node \"{id}\" has a label of {} characters (max {MAX_CANVAS_LABEL})",
+                    label.chars().count()
+                ));
             }
         }
         if n.kind == "link" && n.link.as_ref().map(|l| l.trim().is_empty()).unwrap_or(true) {
@@ -879,7 +869,11 @@ fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
         if let Some(label) = &e.label {
             if label.chars().count() > MAX_CANVAS_LABEL {
                 read_only = true;
-                problems.push(format!("edge \"{}\" has a label of {} characters (max {MAX_CANVAS_LABEL})", e.id.trim(), label.chars().count()));
+                problems.push(format!(
+                    "edge \"{}\" has a label of {} characters (max {MAX_CANVAS_LABEL})",
+                    e.id.trim(),
+                    label.chars().count()
+                ));
             }
         }
         if e.id.trim().is_empty() {
@@ -899,10 +893,16 @@ fn read_canvas_at(path: String) -> Result<CanvasRead, String> {
         return Err(format!("Canvas file is too large ({} bytes, max {MAX_CANVAS_BYTES})", bytes.len()));
     }
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
-        format!("{} is not UTF-8 text", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone()))
+        format!(
+            "{} is not UTF-8 text",
+            Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone())
+        )
     })?;
     let mut doc: CanvasDoc = serde_json::from_str(&text).map_err(|e| {
-        format!("{} is not a canvas file: {e}", Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone()))
+        format!(
+            "{} is not a canvas file: {e}",
+            Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone())
+        )
     })?;
     // A node with no `type` is a text node by the shape every tool writes; saying
     // so is honest, and the type Zephyr writes back is the one it read.
@@ -950,10 +950,19 @@ fn serialize_canvas(doc: &CanvasDoc) -> Result<String, String> {
 /// Write a canvas only while the disk still holds `expected`, and only after the
 /// candidate has been checked. An oversized candidate is rejected before the
 /// original is touched; nothing is ever truncated to fit.
-fn save_canvas_doc(vault: &Path, state: &AppState, path: &Path, doc: CanvasDoc, expected: Option<&str>) -> Result<WriteOutcome, String> {
+fn save_canvas_doc(
+    vault: &Path,
+    state: &AppState,
+    path: &Path,
+    doc: CanvasDoc,
+    expected: Option<&str>,
+) -> Result<WriteOutcome, String> {
     let json = serialize_canvas(&doc)?;
     if json.len() > MAX_CANVAS_BYTES {
-        return Err(format!("this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it", json.len()));
+        return Err(format!(
+            "this canvas would be {} bytes (max {MAX_CANVAS_BYTES}); Zephyr did not write it",
+            json.len()
+        ));
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -969,13 +978,8 @@ fn save_canvas(
     state: tauri::State<'_, AppState>,
 ) -> Result<WriteOutcome, String> {
     let path = vault_path(&state, &path)?;
-    let vault = state
-        .store
-        .vault
-        .lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| "No vault is open".to_string())?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     save_canvas_doc(&vault, &state, &path, doc, expected_revision.as_deref())
 }
@@ -1054,20 +1058,14 @@ fn folder_of(root: &Path, path: &str) -> String {
         .strip_prefix(root)
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|_| Path::new(path).file_name().map(|f| PathBuf::from(f)).unwrap_or_default());
-    rel
-        .parent()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_default()
+    rel.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default()
 }
 
 /// Read every note again to turn its frontmatter into table rows. Threaded like
 /// the index build, and cached until the index itself is rebuilt.
 fn build_metadata(root: &Path, index: &VaultIndex) -> Vec<MetadataRow> {
     let paths = collect_md_files(root);
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let chunk = paths.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
@@ -1128,9 +1126,9 @@ fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result<Arc<MetaCa
     let index = index_for(root, &state.store, force)?;
     let hit = state.meta.lock().map_err(|e| e.to_string())?.clone();
     if !force
-        && hit
-            .as_ref()
-            .is_some_and(|m| m.root == index.root && m.scan_started_ms == index.scan_started_ms && m.generation == index.generation)
+        && hit.as_ref().is_some_and(|m| {
+            m.root == index.root && m.scan_started_ms == index.scan_started_ms && m.generation == index.generation
+        })
     {
         return Ok(hit.expect("cached metadata"));
     }
@@ -1157,11 +1155,7 @@ fn get_folder_metadata(
         return Err(format!("Not a directory: {root}"));
     }
     let cache = metadata_for(path, &state, force.unwrap_or(false))?;
-    let Some(want) = folder
-        .as_ref()
-        .map(|f| f.trim().trim_end_matches('/'))
-        .filter(|f| !f.is_empty())
-    else {
+    let Some(want) = folder.as_ref().map(|f| f.trim().trim_end_matches('/')).filter(|f| !f.is_empty()) else {
         return Ok(cache);
     };
     Ok(Arc::new(MetaCache {
@@ -1172,15 +1166,13 @@ fn get_folder_metadata(
     }))
 }
 
-
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() / 3 * 4 + 4);
     for chunk in bytes.chunks(3) {
-        let n = (chunk[0] as u32) << 16
-            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
-            | (*chunk.get(2).unwrap_or(&0) as u32);
+        let n =
+            (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | (*chunk.get(2).unwrap_or(&0) as u32);
         out.push(B64[(n >> 18) as usize] as char);
         out.push(B64[((n >> 12) & 63) as usize] as char);
         out.push(if chunk.len() > 1 { B64[((n >> 6) & 63) as usize] as char } else { '=' });
@@ -1232,9 +1224,7 @@ fn base64_decode(raw: &str) -> Result<Vec<u8>, String> {
 /// MIME from the name first, then the magic bytes: a paste usually arrives
 /// without a name, and an extension can lie.
 fn mime_for(name: Option<&str>, bytes: &[u8]) -> String {
-    let ext = name
-        .and_then(|n| Path::new(n).extension())
-        .map(|e| e.to_string_lossy().to_lowercase());
+    let ext = name.and_then(|n| Path::new(n).extension()).map(|e| e.to_string_lossy().to_lowercase());
     match ext.as_deref() {
         Some("png") => return "image/png".to_string(),
         Some("jpg" | "jpeg") => return "image/jpeg".to_string(),
@@ -1269,10 +1259,7 @@ fn mime_for(name: Option<&str>, bytes: &[u8]) -> String {
 /// UTC stamp for attachment names: `2026-07-21-164502`. Hand-rolled because
 /// chrono would be the heavyweight way to get one string.
 fn timestamp_stamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let days = (secs / 86400) as i64;
     let time = secs % 86400;
     // Howard Hinnant's civil-from-days: no lookup table, no library.
@@ -1286,25 +1273,15 @@ fn timestamp_stamp() -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = mp + if mp < 10 { 3 } else { -9 };
     let year = y + if month <= 2 { 1 } else { 0 };
-    format!(
-        "{year:04}-{month:02}-{day:02}-{:02}{:02}{:02}",
-        time / 3600,
-        (time % 3600) / 60,
-        time % 60
-    )
+    format!("{year:04}-{month:02}-{day:02}-{:02}{:02}{:02}", time / 3600, (time % 3600) / 60, time % 60)
 }
 
 /// Filesystem-safe name for a pasted attachment: basename only, no separators,
 /// no exotic characters, and an extension matching what the bytes really are.
 fn safe_attachment_name(raw: &str, mime: &str) -> String {
-    let base = Path::new(raw)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let cleaned: String = base
-        .chars()
-        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' })
-        .collect();
+    let base = Path::new(raw).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let cleaned: String =
+        base.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
     let cleaned = cleaned.trim_matches('-').trim_matches('_').to_string();
     let stem = if cleaned.trim_matches('.').is_empty() { "paste".to_string() } else { cleaned };
     let short: String = stem.chars().take(MAX_ATTACHMENT_NAME).collect();
@@ -1372,10 +1349,7 @@ fn save_attachment_at(note: &Path, name: &str, bytes: &[u8]) -> Result<Attachmen
     if bytes.len() > MAX_ATTACHMENT_BYTES {
         return Err(format!("Attachment is {} bytes (max {MAX_ATTACHMENT_BYTES})", bytes.len()));
     }
-    let dir = note
-        .parent()
-        .ok_or_else(|| "No parent directory".to_string())?
-        .join(ATTACHMENT_DIR);
+    let dir = note.parent().ok_or_else(|| "No parent directory".to_string())?.join(ATTACHMENT_DIR);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let mime = mime_for(Some(name), bytes);
     let stem = safe_attachment_name(name, &mime);
@@ -1397,11 +1371,7 @@ fn read_asset_at(path: &Path) -> Result<Asset, String> {
     if bytes.len() > MAX_ASSET_BYTES {
         return Err(format!("Asset is {} bytes (max {MAX_ASSET_BYTES})", bytes.len()));
     }
-    Ok(Asset {
-        data: base64_encode(&bytes),
-        mime: mime_for(Some(&path.to_string_lossy()), &bytes),
-        bytes: bytes.len(),
-    })
+    Ok(Asset { data: base64_encode(&bytes), mime: mime_for(Some(&path.to_string_lossy()), &bytes), bytes: bytes.len() })
 }
 
 #[tauri::command]
@@ -1439,10 +1409,7 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
     let gravity = GRAPH_GRAVITY / (1.0 + n as f64 / GRAPH_GRAVITY_NODES);
     let mut cells: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(n);
     for i in 0..n {
-        let key = (
-            (sim.pos[2 * i] / GRAPH_CELL).floor() as i64,
-            (sim.pos[2 * i + 1] / GRAPH_CELL).floor() as i64,
-        );
+        let key = ((sim.pos[2 * i] / GRAPH_CELL).floor() as i64, (sim.pos[2 * i + 1] / GRAPH_CELL).floor() as i64);
         cells.entry(key).or_default().push(i);
     }
     {
@@ -1528,9 +1495,7 @@ fn sim_step(sim: &mut GraphSim) -> GraphTick {
         for _ in 0..GRAPH_RELAX_SWEEPS {
             let mut bins: HashMap<(i64, i64), Vec<usize>> = HashMap::with_capacity(n);
             for i in 0..n {
-                bins.entry(cell_of(pos[2 * i], pos[2 * i + 1]))
-                    .or_default()
-                    .push(i);
+                bins.entry(cell_of(pos[2 * i], pos[2 * i + 1])).or_default().push(i);
             }
             for i in 0..n {
                 let key = cell_of(pos[2 * i], pos[2 * i + 1]);
@@ -1617,12 +1582,7 @@ fn make_sim(nodes: Vec<String>, edges: Vec<usize>) -> Result<GraphSim, String> {
         return Err("Graph has too many edges".to_string());
     }
     let n = nodes.len();
-    let mut sim = GraphSim {
-        ids: nodes,
-        vel: vec![0.0; n * 2],
-        alpha: 1.0,
-        ..GraphSim::default()
-    };
+    let mut sim = GraphSim { ids: nodes, vel: vec![0.0; n * 2], alpha: 1.0, ..GraphSim::default() };
     // A spread-out spiral, like the canvas fallback, so switching backends does
     // not jump the layout.
     for i in 0..n {
@@ -1646,10 +1606,7 @@ fn make_sim(nodes: Vec<String>, edges: Vec<usize>) -> Result<GraphSim, String> {
 
 /// Keep only the rows in `folder`, and in its subfolders.
 fn rows_in_folder(rows: &[MetadataRow], folder: &str) -> Vec<MetadataRow> {
-    rows.iter()
-        .filter(|r| r.folder == folder || r.folder.starts_with(&format!("{folder}/")))
-        .cloned()
-        .collect()
+    rows.iter().filter(|r| r.folder == folder || r.folder.starts_with(&format!("{folder}/"))).cloned().collect()
 }
 
 /// Advance one frame. `hold` is `[index, x, y]` for a node being dragged.
@@ -1690,11 +1647,7 @@ fn counts_as_change(res: &notify::Result<notify::Event>) -> bool {
 /// moved. Replaces any watcher from a previous vault; the old debounce thread
 /// notices `alive` and exits.
 #[tauri::command]
-fn watch_vault(
-    root: String,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<(), String> {
+fn watch_vault(root: String, app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let path = vault_path(&state, &root)?;
     {
         let slot = state.watcher.lock().map_err(|e| e.to_string())?;
@@ -1717,11 +1670,11 @@ fn watch_vault(
     watcher
         .watch(&path, RecursiveMode::Recursive)
         .map_err(|e| format!("Vault watcher could not watch {}: {e}", path.display()))?;
-    let previous = state
-        .watcher
-        .lock()
-        .map_err(|e| e.to_string())?
-        .replace(VaultWatch { watcher, root: path.clone(), alive: alive.clone() });
+    let previous = state.watcher.lock().map_err(|e| e.to_string())?.replace(VaultWatch {
+        watcher,
+        root: path.clone(),
+        alive: alive.clone(),
+    });
     if let Some(old) = previous {
         old.alive.store(false, Ordering::Relaxed);
     }
@@ -1802,7 +1755,6 @@ pub fn run() {
         .expect("error while running Zephyr");
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1831,7 +1783,10 @@ mod tests {
         .unwrap();
         watcher.watch(&root, RecursiveMode::Recursive).unwrap();
         let settle = || thread::sleep(Duration::from_millis(400));
-        let take = || { settle(); counted.swap(0, Ordering::SeqCst) };
+        let take = || {
+            settle();
+            counted.swap(0, Ordering::SeqCst)
+        };
         settle();
         counted.store(0, Ordering::SeqCst);
 
@@ -1856,7 +1811,10 @@ mod tests {
         assert!(take() > 0, "a rename was not seen");
         fs::remove_file(root.join("N4.md")).unwrap();
         assert!(take() > 0, "a delete was not seen");
-        assert!(counts_as_change(&Err(notify::Error::generic("queue overflow"))), "an error is a change we could not see");
+        assert!(
+            counts_as_change(&Err(notify::Error::generic("queue overflow"))),
+            "an error is a change we could not see"
+        );
         drop(watcher);
         fs::remove_dir_all(&root).ok();
     }
@@ -1930,7 +1888,10 @@ mod tests {
         assert_eq!(set_task_state("- [X] ship", false).as_deref(), Some("- [ ] ship"));
         // Already in the requested state: the line comes back unchanged.
         assert_eq!(set_task_state("- [x] ship", true).as_deref(), Some("- [x] ship"));
-        assert_eq!(set_task_state("- [ ] write the literal [ ] marker", true).as_deref(), Some("- [x] write the literal [ ] marker"));
+        assert_eq!(
+            set_task_state("- [ ] write the literal [ ] marker", true).as_deref(),
+            Some("- [x] write the literal [ ] marker")
+        );
         assert_eq!(set_task_state("   - [ ] indented  ", true).as_deref(), Some("   - [x] indented  "));
         assert_eq!(set_task_state("just prose", true), None);
         assert_eq!(task_text("- [x] 📅 2026-01-02 Shipped").as_deref(), Some("📅 2026-01-02 Shipped"));
@@ -1984,20 +1945,46 @@ mod tests {
         // CRLF, an indented subtask, a trailing space and no final newline:
         // none of that may move when a checkbox or a date changes.
         let note = root.join("Board.md");
-        write(&note, "- [ ] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+        write(
+            &note,
+            "- [ ] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose",
+        );
         let state = vault_state(&root);
         let vault = root.canonicalize().unwrap();
         let rev = revision_of(fs::read(&note).unwrap().as_slice());
 
         // The text the index reports for this line, due token included.
-        let flip = apply_task_edit_at(&state.store, &vault, &note, 1, Some("Ship 📅 2026-01-02"), Some(&rev), Some(true), None).unwrap();
+        let flip = apply_task_edit_at(
+            &state.store,
+            &vault,
+            &note,
+            1,
+            Some("Ship 📅 2026-01-02"),
+            Some(&rev),
+            Some(true),
+            None,
+        )
+        .unwrap();
         assert_eq!(flip.status, "saved");
         assert_eq!(flip.line_text.as_deref(), Some("- [x] Ship 📅 2026-01-02  "));
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            "- [x] Ship 📅 2026-01-02  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose"
+        );
 
         // The date moves, and the marker stays as it is.
         let disk = disk_state_at(&note);
-        let moved = apply_task_edit_at(&state.store, &vault, &note, 1, None, Some(disk.revision.as_str()), None, Some("2027-03-04")).unwrap();
+        let moved = apply_task_edit_at(
+            &state.store,
+            &vault,
+            &note,
+            1,
+            None,
+            Some(disk.revision.as_str()),
+            None,
+            Some("2027-03-04"),
+        )
+        .unwrap();
         assert_eq!(moved.status, "saved");
         assert_eq!(moved.line_text.as_deref(), Some("- [x] Ship 📅 2027-03-04  "));
         let cleared = apply_task_edit_at(&state.store, &vault, &note, 1, None, None, None, Some("")).unwrap();
@@ -2005,16 +1992,26 @@ mod tests {
         assert_eq!(cleared.line_text.as_deref(), Some("- [x] Ship  "));
 
         // A line that is not a task, and a line past the end.
-        assert_eq!(apply_task_edit_at(&state.store, &vault, &note, 4, None, None, Some(true), None).unwrap().status, "stale");
-        assert_eq!(apply_task_edit_at(&state.store, &vault, &note, 9, None, None, Some(true), None).unwrap().status, "stale");
+        assert_eq!(
+            apply_task_edit_at(&state.store, &vault, &note, 4, None, None, Some(true), None).unwrap().status,
+            "stale"
+        );
+        assert_eq!(
+            apply_task_edit_at(&state.store, &vault, &note, 9, None, None, Some(true), None).unwrap().status,
+            "stale"
+        );
 
         // The text moved under the caller: the line is reported, not rewritten.
-        let stale = apply_task_edit_at(&state.store, &vault, &note, 1, Some("Ship Zephyr"), None, Some(false), None).unwrap();
+        let stale =
+            apply_task_edit_at(&state.store, &vault, &note, 1, Some("Ship Zephyr"), None, Some(false), None).unwrap();
         assert_eq!(stale.status, "stale");
         assert_eq!(stale.line_text.as_deref(), Some("- [x] Ship  "));
         // The message shows the line trimmed; line_text keeps the bytes as they are.
         assert_eq!(stale.message.as_deref(), Some("line 1 now reads \"- [x] Ship\""));
-        assert_eq!(fs::read_to_string(&note).unwrap(), "- [x] Ship  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose");
+        assert_eq!(
+            fs::read_to_string(&note).unwrap(),
+            "- [x] Ship  \r\n  - [ ] write the literal [ ] marker\r\n- [x] Done\r\n- plain prose"
+        );
 
         // An already-ticked task is untouched, and says so.
         let same = apply_task_edit_at(&state.store, &vault, &note, 3, Some("Done"), None, Some(true), None).unwrap();
@@ -2023,7 +2020,17 @@ mod tests {
 
         // A version that is not what the disk holds: conflict, and nothing written.
         let before = fs::read_to_string(&note).unwrap();
-        let clash = apply_task_edit_at(&state.store, &vault, &note, 3, Some("Done"), Some("v0-0000000000000000-0000000000000000"), Some(false), None).unwrap();
+        let clash = apply_task_edit_at(
+            &state.store,
+            &vault,
+            &note,
+            3,
+            Some("Done"),
+            Some("v0-0000000000000000-0000000000000000"),
+            Some(false),
+            None,
+        )
+        .unwrap();
         assert_eq!(clash.status, "conflict");
         assert_eq!(clash.revision, revision_of(before.as_bytes()));
         assert_eq!(fs::read_to_string(&note).unwrap(), before);
@@ -2224,10 +2231,7 @@ mod tests {
     #[test]
     fn index_resolves_links_backlinks_unresolved_and_stats() {
         let root = temp_vault("index");
-        write(
-            &root.join("alpha.md"),
-            "# Alpha\nlinks to [[beta]] and [[ghost]]\n- [ ] todo\n- [x] done\n",
-        );
+        write(&root.join("alpha.md"), "# Alpha\nlinks to [[beta]] and [[ghost]]\n- [ ] todo\n- [x] done\n");
         write(&root.join("sub").join("beta.md"), "# Beta\n[[alpha]]\n");
         let index = build_index(&root);
         assert_eq!(index.stats.notes, 2);
@@ -2319,7 +2323,10 @@ mod tests {
         assert_eq!(frontmatter_tags("tags: daily"), vec!["daily"]);
         assert_eq!(frontmatter_tags("tags: a, b c"), vec!["a", "b", "c"]);
         assert_eq!(frontmatter_tags("tags: [Work, \"#Project/Alpha\", 'x']"), vec!["work", "project/alpha", "x"]);
-        assert_eq!(frontmatter_tags("title: t\ntags:\n  - one\n  - \"two\"\n\n- three\nauthor: me"), vec!["one", "two", "three"]);
+        assert_eq!(
+            frontmatter_tags("title: t\ntags:\n  - one\n  - \"two\"\n\n- three\nauthor: me"),
+            vec!["one", "two", "three"]
+        );
         assert_eq!(frontmatter_tags("Tag: solo"), vec!["solo"]);
         // Nested keys, other keys, numbers and junk are not tags.
         assert!(frontmatter_tags("meta:\n  tags: nested").is_empty());
@@ -2389,8 +2396,15 @@ mod tests {
 
     #[test]
     fn open_external_refuses_non_web_links() {
-        for url in ["javascript:alert(1)", "file:///etc/passwd", "data:text/html,x", "/usr/bin/xterm",
-                    "https://example.com/ --flag", "https://example.com/\nx", "-https://x"] {
+        for url in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "/usr/bin/xterm",
+            "https://example.com/ --flag",
+            "https://example.com/\nx",
+            "-https://x",
+        ] {
             assert!(open_external(url.to_string()).is_err(), "{url:?} was accepted");
         }
     }
@@ -2415,12 +2429,7 @@ mod tests {
         // An edit landing in the same millisecond the scan began may have been
         // written after the scan read the file: it must not count as fresh.
         let stamp = UNIX_EPOCH + std::time::Duration::from_millis(index.scan_started_ms);
-        fs::File::options()
-            .write(true)
-            .open(root.join("a.md"))
-            .unwrap()
-            .set_modified(stamp)
-            .unwrap();
+        fs::File::options().write(true).open(root.join("a.md")).unwrap().set_modified(stamp).unwrap();
         assert!(!is_fresh(&root, &index), "same-millisecond edit was treated as fresh");
         fs::remove_dir_all(&root).ok();
     }
@@ -2539,8 +2548,7 @@ mod tests {
         let mut search = Vec::new();
         for _ in 0..3 {
             let started = Instant::now();
-            let hits = search_in(&root, "zephyr")
-                .unwrap_or_else(|e| panic!("search failed: {e}"));
+            let hits = search_in(&root, "zephyr").unwrap_or_else(|e| panic!("search failed: {e}"));
             assert_eq!(hits.len(), MAX_SEARCH_FILES);
             assert!(hits.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
             search.push(started.elapsed().as_millis() as u64);
@@ -2570,8 +2578,17 @@ mod tests {
     fn heavy_commands_stay_off_the_main_thread() {
         let source = include_str!("lib.rs");
         for name in [
-            "list_dir", "read_file", "search_files", "vault_index", "get_backlinks", "read_canvas",
-            "list_canvas", "get_folder_metadata", "read_asset", "graph_seed", "graph_tick",
+            "list_dir",
+            "read_file",
+            "search_files",
+            "vault_index",
+            "get_backlinks",
+            "read_canvas",
+            "list_canvas",
+            "get_folder_metadata",
+            "read_asset",
+            "graph_seed",
+            "graph_tick",
         ] {
             let wanted = format!("#[tauri::command(async)]\nfn {name}(");
             assert!(source.contains(&wanted), "{name} must be #[tauri::command(async)]");
@@ -2751,7 +2768,9 @@ mod tests {
         // Two edges sharing an id would both go on one Delete: refused, as before.
         let dup_edge = root.join("dup-edge.canvas");
         fs::write(&dup_edge, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"b","x":1,"y":1}],"edges":[{"id":"x","fromId":"a","toId":"b"},{"id":" x ","fromId":"b","toId":"a"}]}"#).unwrap();
-        assert!(read_canvas_at(dup_edge.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas edge id"));
+        assert!(read_canvas_at(dup_edge.to_string_lossy().to_string())
+            .unwrap_err()
+            .contains("Duplicate canvas edge id"));
 
         // A generated name never collides with an id another edge already has.
         let named = root.join("named.canvas");
@@ -2762,7 +2781,8 @@ mod tests {
         assert_eq!(read.problems.last().map(String::as_str), Some("edge 1 has no id, so Zephyr names it \"e1-1\""));
 
         let dangling = root.join("bad.canvas");
-        fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#).unwrap();
+        fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#)
+            .unwrap();
         assert!(read_canvas_at(dangling.to_string_lossy().to_string()).unwrap_err().contains("not on the canvas"));
 
         let linkless = root.join("linkless.canvas");
@@ -2799,7 +2819,8 @@ mod tests {
 
         // A candidate too big to write is refused before the original is touched.
         let board = root.join("Board.canvas");
-        fs::write(&board, r#"{"nodes":[{"id":"a","x":0,"y":0,"width":100,"height":40,"text":"small"}],"edges":[]}"#).unwrap();
+        fs::write(&board, r#"{"nodes":[{"id":"a","x":0,"y":0,"width":100,"height":40,"text":"small"}],"edges":[]}"#)
+            .unwrap();
         let before = fs::read_to_string(&board).unwrap();
         // A node with no `type` is read as text, and said to be.
         let opened = read_canvas_at(board.to_string_lossy().to_string()).unwrap();
@@ -2847,9 +2868,19 @@ mod tests {
         write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
         write(&root.join("Note.md"), "hi");
         let state = AppState::default();
-        let canvas = rename_note_at(root.join("Board.canvas").to_string_lossy().to_string(), "Plan.canvas".to_string(), &state.store.changes).unwrap();
+        let canvas = rename_note_at(
+            root.join("Board.canvas").to_string_lossy().to_string(),
+            "Plan.canvas".to_string(),
+            &state.store.changes,
+        )
+        .unwrap();
         assert_eq!(Path::new(&canvas).file_name().unwrap().to_string_lossy(), "Plan.canvas");
-        let note = rename_note_at(root.join("Note.md").to_string_lossy().to_string(), "Renamed".to_string(), &state.store.changes).unwrap();
+        let note = rename_note_at(
+            root.join("Note.md").to_string_lossy().to_string(),
+            "Renamed".to_string(),
+            &state.store.changes,
+        )
+        .unwrap();
         assert_eq!(Path::new(&note).file_name().unwrap().to_string_lossy(), "Renamed.md");
         fs::remove_dir_all(&root).ok();
     }
@@ -2956,10 +2987,7 @@ mod tests {
         fs::write(root.join("Journal.md"), "---\nstatus: open\n---\nBody\n").unwrap();
         let rebuilt = metadata_for(&root, &state, false).unwrap();
         assert!(!Arc::ptr_eq(&cache, &rebuilt));
-        assert_eq!(
-            rebuilt.rows.iter().find(|r| r.name == "Journal.md").unwrap().fields[0].value,
-            "open"
-        );
+        assert_eq!(rebuilt.rows.iter().find(|r| r.name == "Journal.md").unwrap().fields[0].value, "open");
         fs::remove_dir_all(&root).ok();
     }
 
@@ -2998,10 +3026,7 @@ mod tests {
         let root = temp_vault("attach");
         write(&root.join("Projects/Beta.md"), "# Beta\n");
         let note = root.join("Projects/Beta.md");
-        let png: Vec<u8> = [0x89u8, 80, 78, 71, 13, 10, 26, 10]
-            .into_iter()
-            .chain((0..40u8).map(|i| i))
-            .collect();
+        let png: Vec<u8> = [0x89u8, 80, 78, 71, 13, 10, 26, 10].into_iter().chain((0..40u8).map(|i| i)).collect();
         let saved = save_attachment_at(&note, "screenshot 2026?!png", &png).expect("saved");
         assert_eq!(saved.mime, "image/png");
         assert_eq!(saved.bytes, png.len());
@@ -3181,7 +3206,8 @@ mod tests {
         assert!(journal_path(&vault, &vault.join("Alpha.md")).unwrap().ends_with("Alpha.md.zjournal"));
         journal_clear(&vault, &vault.join("Alpha.md"));
         assert!(journal_read_at(&vault, &vault.join("Alpha.md")).unwrap().is_none());
-        let err = journal_write(&vault, &vault.join("Alpha.md"), &"x".repeat(JOURNAL_MAX_BYTES + 1), "too big").unwrap_err();
+        let err =
+            journal_write(&vault, &vault.join("Alpha.md"), &"x".repeat(JOURNAL_MAX_BYTES + 1), "too big").unwrap_err();
         assert!(err.contains("too big to journal"), "{err}");
         fs::remove_dir_all(&root).ok();
     }
@@ -3221,8 +3247,11 @@ mod tests {
         fs::remove_file(&note).unwrap();
         let gone = save_at(&state.store, &note, "my draft\n", Some(&revision_of(b"one\n"))).unwrap();
         assert_eq!(gone.status, "missing");
-        assert!(gone.message.as_deref().unwrap().contains(".zephyr-journal"),
-                "the answer never said where the draft went: {:?}", gone.message);
+        assert!(
+            gone.message.as_deref().unwrap().contains(".zephyr-journal"),
+            "the answer never said where the draft went: {:?}",
+            gone.message
+        );
         let vault = root.canonicalize().unwrap();
         let kept = journal_read_at(&vault, &note).unwrap().expect("the draft was thrown away");
         assert_eq!(kept.content, "my draft\n");
@@ -3240,8 +3269,11 @@ mod tests {
         fs::create_dir_all(vault.join(JOURNAL_DIR).join("Alpha.md.zjournal")).unwrap();
         let clash = save_at(&state.store, &note, "mine\n", Some(&revision_of(b"other\n"))).unwrap();
         assert_eq!(clash.status, "conflict");
-        assert!(clash.message.as_deref().unwrap().contains("recovery copy failed"),
-                "a swallowed journal error: {:?}", clash.message);
+        assert!(
+            clash.message.as_deref().unwrap().contains("recovery copy failed"),
+            "a swallowed journal error: {:?}",
+            clash.message
+        );
         fs::remove_dir_all(&root).ok();
     }
 
@@ -3297,10 +3329,10 @@ mod tests {
     /// which the page and the dev harness check against the same file.
     #[test]
     fn the_layout_numbers_match_the_fixture() {
-        let fixture: serde_json::Value = serde_json::from_str(&fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"),
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"))
+                .unwrap(),
         )
-        .unwrap())
         .unwrap();
         let constants = fixture["constants"].as_object().unwrap();
         let pinned: [(&str, f64); 15] = [
@@ -3342,10 +3374,10 @@ mod tests {
     /// times inside 542 px.
     #[test]
     fn a_large_vault_gets_a_map_not_a_knot() {
-        let fixture: serde_json::Value = serde_json::from_str(&fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"),
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/graph-physics.json"))
+                .unwrap(),
         )
-        .unwrap())
         .unwrap();
         let gen = fixture["generator"].as_object().unwrap();
         let hubs = gen["hubs"].as_u64().unwrap() as usize;
@@ -3402,9 +3434,8 @@ mod tests {
                             if j <= i {
                                 continue;
                             }
-                            let d = ((pos[2 * i] - pos[2 * j]).powi(2)
-                                + (pos[2 * i + 1] - pos[2 * j + 1]).powi(2))
-                                .sqrt();
+                            let d =
+                                ((pos[2 * i] - pos[2 * j]).powi(2) + (pos[2 * i + 1] - pos[2 * j + 1]).powi(2)).sqrt();
                             nearest = nearest.min(d);
                             if d < sim.radius[i] + sim.radius[j] {
                                 overlapping += 1;
@@ -3415,7 +3446,8 @@ mod tests {
             }
             let xs: Vec<f64> = pos.iter().step_by(2).copied().collect();
             let ys: Vec<f64> = pos.iter().skip(1).step_by(2).copied().collect();
-            let span = |values: &[f64]| values.iter().fold((f64::MAX, f64::MIN), |acc, v| (acc.0.min(*v), acc.1.max(*v)));
+            let span =
+                |values: &[f64]| values.iter().fold((f64::MAX, f64::MIN), |acc, v| (acc.0.min(*v), acc.1.max(*v)));
             let (x_lo, x_hi) = span(&xs);
             let (y_lo, y_hi) = span(&ys);
             let extent = (x_hi - x_lo).max(y_hi - y_lo);
