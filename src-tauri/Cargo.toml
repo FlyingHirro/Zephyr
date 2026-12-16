@@ -30,3 +30,11 @@ rayon = "1"
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+# The browser tests' server (src/dev_server.rs): the app's commands on Tauri's
+# mock runtime behind a small std::net HTTP front. Never part of the app build.
+dev-server = ["tauri/test"]
+
+[[bin]]
+name = "zephyr-dev-server"
+path = "src/bin/zephyr-dev-server.rs"
+required-features = ["dev-server"]

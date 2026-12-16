@@ -294,7 +294,7 @@ pub fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
 
 /// A note's identity: its vault-relative path with `/` separators, the one
 /// recognised extension dropped, case folded. A dot anywhere else belongs to the
-/// title ("Release 1.2"). Same rule as `noteKey` in qol.js and the Python harness.
+/// title ("Release 1.2"). Same rule as `noteKey` in qol.js.
 pub fn note_key(rel: &str) -> String {
     let s = rel.replace('\\', "/");
     let s = s.trim_start_matches('/');

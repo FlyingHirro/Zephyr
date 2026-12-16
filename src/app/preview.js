@@ -82,8 +82,8 @@ function followLink(href) {
     pickNote(rel, hit.candidates).then((path) => { if (path) navigate(path); });
 }
 
-// Every link click resolves through Q.linkTable, the rule lib.rs and the
-// harness also follow (tests/fixtures/link-resolution.json), so the preview,
+// Every link click resolves through Q.linkTable, the rule lib.rs also
+// follows (tests/fixtures/link-resolution.json), so the preview,
 // the Links panel, the graph, backlinks and the CLI agree on where a link goes.
 let linkTableFor = null, linkTableCache = null;
 function resolveLink(name) {

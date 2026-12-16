@@ -1,4 +1,4 @@
-"""The reliability review's backend promises, driven through the dev IPC harness.
+"""The reliability review's backend promises, driven through the Rust dev server.
 
 These are the claims a frontend test cannot see: the recovery journal mirrors the
 vault's own layout (so `Projects/Gamma.md` and `Projects-Gamma.md` keep separate
@@ -8,67 +8,30 @@ and the window-close guard only waves through a close the page authorised.
 
 Run: python tests/test_reliability_ipc.py   (or: python -m unittest discover -s tests)
 """
-import importlib.util
 import json
 import os
 import tempfile
-import threading
 import time
 import unittest
-import urllib.error
-import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote
+
+from devserver import DevServerCase
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS = ROOT / "dev" / "ipc-harness" / "server.py"
-REQUEST_TIMEOUT = 3.0
 
 
-def load_harness():
-    spec = importlib.util.spec_from_file_location("zephyr_reliability_harness", HARNESS)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class ReliabilityMirrorTest(unittest.TestCase):
+class ReliabilityMirrorTest(DevServerCase):
     def setUp(self):
-        self.harness = load_harness()
         self.vault = Path(tempfile.mkdtemp(prefix="zephyr-reliability-"))
         (self.vault / "Alpha.md").write_text("# Alpha\n\n- [ ] buy milk\n", encoding="utf-8")
         (self.vault / "Beta.md").write_text("# Beta\n", encoding="utf-8")
-        self.harness.VAULT = self.vault
         # The freshness probe counts a file stamped in the same millisecond as the scan
         # as stale, so the fixtures must be clearly older than any scan here.
         old = time.time() - 1.0
         for path in self.vault.iterdir():
             os.utime(path, (old, old))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.harness.Handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.cleanup)
+        self.serve(self.vault)
 
-    def cleanup(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=REQUEST_TIMEOUT)
-
-    def invoke(self, cmd, args=None):
-        url = f"http://127.0.0.1:{self.port}/ipc/{quote(cmd)}"
-        request = urllib.request.Request(
-            url, method="POST",
-            data=json.dumps(args or {}).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            self.fail(f"{cmd} returned HTTP {exc.code}")
-        except Exception as exc:
-            self.fail(f"{cmd} did not answer within {REQUEST_TIMEOUT}s: {exc!r}")
 
     def test_recovery_drafts_mirror_the_vault_layout(self):
         # `Projects/Gamma.md` and `Projects-Gamma.md` are two documents. Flattening the
@@ -154,16 +117,16 @@ class ReliabilityMirrorTest(unittest.TestCase):
     def test_a_close_only_slips_past_when_the_page_authorised_it(self):
         self.assertTrue(self.invoke("close_requested")["result"]["prevented"],
                         "the first close request was waved through")
-        self.assertEqual(self.harness.state["close_state"], self.harness.CLOSE_WAITING)
+        self.assertEqual(self.server.state()["close_state"], "waiting")
         # The page cancelled its dialog: the next request is deferred too, not waved
         # through the way a stale boolean used to do.
         self.invoke("close_cancel")
-        self.assertEqual(self.harness.state["close_state"], self.harness.CLOSE_IDLE)
+        self.assertEqual(self.server.state()["close_state"], "idle")
         self.assertTrue(self.invoke("close_requested")["result"]["prevented"],
                         "a cancelled close left the next request unprotected")
         # Only a close the page resolved goes through.
         self.invoke("close_window")
-        self.assertEqual(self.harness.state["close_state"], self.harness.CLOSE_AUTHORIZED)
+        self.assertEqual(self.server.state()["close_state"], "authorized")
         self.assertFalse(self.invoke("close_requested")["result"]["prevented"])
 
     def test_the_read_delay_hook_slows_reads_only(self):

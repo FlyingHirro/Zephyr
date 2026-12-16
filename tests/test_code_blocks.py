@@ -1,8 +1,8 @@
-"""Code is not prose: in the real page, against the harness, a heading, a task or a
+"""Code is not prose: in the real page, against the dev server, a heading, a task or a
 link written inside a fenced block or an inline code span shows up nowhere.
 
 The rule itself is pinned by tests/fixtures/text-rules.json ("prose"), which the
-vault crate, the harness and the page's outline all run; this checks that the
+vault crate and the page's outline both run; this checks that the
 three places a reader would see the mistake (the Outline, the graph and the task
 board) are fed by it.
 """

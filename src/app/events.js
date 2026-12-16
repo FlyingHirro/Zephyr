@@ -95,7 +95,7 @@ function wideChip() {
 }
 
 // The watcher in Rust reports real disk changes through vault-changed; a slow
-// poll stays as the fallback for a window without the event API (the harness).
+// poll stays as the fallback for a window without the event API (the dev server).
 function quiet() {
     return $('modal').classList.contains('hidden') && switcher.classList.contains('hidden')
         && actionsMenu.classList.contains('hidden')

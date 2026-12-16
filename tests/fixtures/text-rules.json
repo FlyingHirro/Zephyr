@@ -1,5 +1,5 @@
 {
- "about": "Text rules that lib.rs, the Python harness and the page must agree on. Run by the vault crate (shared_text_rules_hold), tests/test_shared_rules.py and documents.test.mjs. Where they differ, lib.rs is the reference.",
+ "about": "Text rules that lib.rs and the page must agree on. Run by the vault crate (shared_text_rules_hold) and the Node suites (documents, qol, dates). Where they differ, lib.rs is the reference.",
  "revision": [
   {
    "text": "",

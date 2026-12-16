@@ -1,31 +1,23 @@
-"""The P0 regression checks, in a real browser against the dev IPC harness.
+"""The P0 regression checks, in a real browser against the Rust dev server.
 
 These are the claims the reliability review asked for: typing in a note and
 immediately leaving it must write that note's bytes and touch nothing else, and a
 board Zephyr cannot write safely must open read-only and never be written back.
-The harness serves src/ with a stubbed window.__TAURI__, so the frontend runs under
-its real CSP against a Python mirror of lib.rs. Needs playwright plus Chromium
+The Rust dev server (tests/devserver.py) serves src/ with a stubbed window.__TAURI__,
+so the frontend runs under its real CSP against the app's own command handlers.
+Needs cargo, playwright and Chromium
 (`python -m playwright install chromium`).
 
 Run: python tests/test_note_switch.py   (or: python -m unittest discover -s tests)
 """
-import importlib.util
 import json
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+
+from devserver import DevServer
 
 ROOT = Path(__file__).resolve().parent.parent
-HARNESS = ROOT / "dev" / "ipc-harness" / "server.py"
-
-
-def load_harness():
-    spec = importlib.util.spec_from_file_location("zephyr_harness", HARNESS)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def playwright_module():
@@ -44,43 +36,32 @@ class BrowserHarness(unittest.TestCase):
 
     def run_page(self, files, body, watch=("write_file", "save_canvas"), before=None, page_options=None):
         pw = playwright_module()
-        server = load_harness()
-        self.server = server          # a test body may point the harness elsewhere
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
-            server.VAULT = root
-            # The harness caches one index for one vault; this test owns a new one.
-            server.state["index"] = None
-            server.state["changes"] += 1
             for name, data in files.items():
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 (root / name).write_bytes(data)
             requests = []
             self.requests = requests      # live: a test body can read what was sent so far
-            with ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as http:
-                worker = Thread(target=http.serve_forever, daemon=True)
-                worker.start()
-                try:
-                    with pw.sync_playwright() as driver:
-                        browser = driver.chromium.launch()
-                        page = browser.new_page(**{"viewport": {"width": 1400, "height": 800},
-                                                   **(page_options or {})})
+            with DevServer(root) as server:
+                self.server = server      # a test body may point open_vault elsewhere
+                with pw.sync_playwright() as driver:
+                    browser = driver.chromium.launch()
+                    page = browser.new_page(**{"viewport": {"width": 1400, "height": 800},
+                                               **(page_options or {})})
 
-                        def record(req):
-                            for cmd in watch:
-                                if req.url.endswith(f"/ipc/{cmd}"):
-                                    requests.append((cmd, req.post_data_json or {}))
+                    def record(req):
+                        for cmd in watch:
+                            if req.url.endswith(f"/ipc/{cmd}"):
+                                requests.append((cmd, req.post_data_json or {}))
 
-                        page.on("request", record)
-                        if before:
-                            before(page)
-                        page.goto(f"http://127.0.0.1:{http.server_port}/")
-                        page.click("#open-folder")
-                        body(page, root, pw.expect)
-                        browser.close()
-                finally:
-                    http.shutdown()
-                    worker.join()
+                    page.on("request", record)
+                    if before:
+                        before(page)
+                    page.goto(server.url)
+                    page.click("#open-folder")
+                    body(page, root, pw.expect)
+                    browser.close()
             return requests
 
     def act(self, page, action_id):

@@ -5,8 +5,8 @@
 // leaving while a transition is in flight. DOM-free on purpose: the same engine
 // runs in the webview, in the Node tests and in the dev harness.
 //
-// The contract with the backend (src-tauri/src/lib.rs, mirrored by
-// dev/ipc-harness/server.py):
+// The contract with the backend (src-tauri/src/lib.rs, whose commands the dev
+// server also runs for the browser tests):
 //   read  -> { content, revision, eol, final_newline }        note
 //           { doc, revision, read_only, problems }           canvas
 //   write -> { status: "saved" | "created" | "conflict" | "missing", revision,

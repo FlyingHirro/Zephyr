@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The P2.2 workflow benchmark: the six scenarios of the reliability roadmap
-(removed in 70f5ffb; see git history), run in Chromium against the dev IPC harness, plus the native Rust numbers.
+(removed in 70f5ffb; see git history), run in Chromium against the Rust dev server, plus the native Rust numbers.
 
     uv run --no-project --with playwright==1.65.2 python dev/bench/run.py
     uv run ... python dev/bench/run.py --sizes 1200 --runs 1 --edit-seconds 10   # quick look
@@ -8,8 +8,8 @@
 
 What it measures, and what it does not:
   * The page is the real frontend (src/) in Chromium, under the app's CSP. The
-    backend is the Python mirror of lib.rs, so backend times in the page numbers
-    are Python's. Request counts, stale renders and page-side times are what this
+    backend is the app's own commands on the dev server, a debug build, so backend
+    times in the page numbers are a debug build's. Request counts, stale renders and page-side times are what this
     half is for; they do not depend on the backend's speed.
   * --native also runs the ignored Rust test bench_vault_at_scale against the same
     generated vaults: index, metadata and search times and peak memory of the real
@@ -23,7 +23,6 @@ is the same bytes on every run. Results go to --out as JSON, with the machine,
 browser and fixture recorded beside the numbers, and a table is printed.
 """
 import argparse
-import importlib.util
 import json
 import os
 import platform
@@ -33,14 +32,13 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timezone
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[2]
-HARNESS = ROOT / "dev" / "ipc-harness" / "server.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests"))
+from devserver import DevServer  # noqa: E402
 import make_vault  # noqa: E402
 
 GRAPH = ("graph_seed", "graph_tick", "graph_stop")
@@ -70,11 +68,6 @@ PROBE = r"""
 """
 
 
-def load_harness():
-    spec = importlib.util.spec_from_file_location("zephyr_bench_harness", HARNESS)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def pct(values, p):
@@ -100,14 +93,9 @@ def machine():
 class Session:
     """One fresh Chromium page on one generated vault."""
 
-    def __init__(self, pw, harness, vault: Path, viewport=(1400, 860)):
-        self.harness, self.vault = harness, vault
-        harness.VAULT = vault
-        harness.state["index"] = None
-        harness.state["changes"] += 1
-        self.http = ThreadingHTTPServer(("127.0.0.1", 0), harness.Handler)
-        self.worker = Thread(target=self.http.serve_forever, daemon=True)
-        self.worker.start()
+    def __init__(self, pw, vault: Path, viewport=(1400, 860)):
+        self.vault = vault
+        self.server = DevServer(vault, timeout=120).__enter__()
         self.browser = pw.chromium.launch()
         self.page = self.browser.new_page(viewport={"width": viewport[0], "height": viewport[1]})
         self.page.add_init_script(PROBE)
@@ -117,8 +105,7 @@ class Session:
 
     def close(self):
         self.browser.close()
-        self.http.shutdown()
-        self.worker.join()
+        self.server.__exit__(None, None, None)
 
     def calls(self, reset=False):
         return self.page.evaluate(
@@ -144,7 +131,7 @@ def count(calls, *names):
 def scenario_open(s: Session, notes: int):
     page = s.page
     t0 = time.perf_counter()
-    page.goto(f"http://127.0.0.1:{s.http.server_port}/")
+    page.goto(s.server.url)
     page.click("#open-folder")
     if notes:
         page.wait_for_selector(".tree-name", timeout=120000)
@@ -328,7 +315,7 @@ def scenario_idle(s: Session, idle_seconds: float, cycles: int):
     }
 
 
-def run_size(pw, harness, notes, args, rng):
+def run_size(pw, notes, args, rng):
     images = 0 if notes == 0 else args.images
     with TemporaryDirectory(prefix=f"zephyr-bench-{notes}-") as folder:
         vault = Path(folder)
@@ -337,7 +324,7 @@ def run_size(pw, harness, notes, args, rng):
             # "Empty" is a fresh vault with the one note a new user writes first.
             (vault / "Welcome.md").write_text("# Welcome\n\nFirst note.\n", encoding="utf-8")
             made["notes"] = 1
-        s = Session(pw, harness, vault)
+        s = Session(pw, vault)
         try:
             out = {"fixture": made}
             out["open"] = scenario_open(s, made["notes"])
@@ -379,7 +366,7 @@ def median_of(runs, path):
 
 ROWS = [
     ("first editable note (ms)", ("open", "first_editable_ms")),
-    ("  of which index, harness (ms)", ("open", "backend_index_ms")),
+    ("  of which index, dev server (ms)", ("open", "backend_index_ms")),
     ("edit: input delay median (ms)", ("edit", "input_delay_ms", "median")),
     ("edit: input delay p95 (ms)", ("edit", "input_delay_ms", "p95")),
     ("edit: writes", ("edit", "writes")),
@@ -453,7 +440,6 @@ def main():
         return
 
     from playwright.sync_api import sync_playwright
-    harness = load_harness()
     sizes = [int(x) for x in args.sizes.split(",") if x.strip()]
     report = {
         "label": args.label,
@@ -463,7 +449,7 @@ def main():
         "dirty": bool(subprocess.run(["git", "status", "--porcelain", "src", "src-tauri/src", "dev"], cwd=ROOT,
                                      capture_output=True, text=True).stdout.strip()),
         "machine": machine(),
-        "mode": "Chromium (Playwright) + Python IPC harness; native = Rust release build",
+        "mode": "Chromium (Playwright) + Rust dev server (debug build); native = Rust release build",
         "settings": {k: v for k, v in vars(args).items() if k not in ("out", "compare")},
         "sizes": {},
     }
@@ -473,7 +459,7 @@ def main():
             for r in range(args.runs):
                 rng = random.Random(args.seed + r)
                 print(f"… {notes} notes, run {r + 1}/{args.runs}", file=sys.stderr, flush=True)
-                runs.append(run_size(pw, harness, notes, args, rng))
+                runs.append(run_size(pw, notes, args, rng))
             report["sizes"][str(notes)] = runs
     report["browser"] = next((run["browser"] for runs in report["sizes"].values() for run in runs), None)
     if args.out:

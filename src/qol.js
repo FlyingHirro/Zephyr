@@ -249,9 +249,9 @@ function completeLinks(query, notes, limit) {
 }
 
 // ---------- note identity and link resolution ----------
-// One rule, written three times on purpose: here, in crates/vault/src/index.rs (LinkTable) and in
-// the Python harness. tests/fixtures/link-resolution.json holds the cases all
-// three must agree on, so the preview, the Links panel, the graph, backlinks
+// One rule, written twice on purpose: here, for the page, and in
+// crates/vault/src/index.rs (LinkTable). tests/fixtures/link-resolution.json
+// holds the cases both must agree on, so the preview, the Links panel, the graph, backlinks
 // and the CLI never disagree about where a link goes.
 
 const NOTE_EXT = /\.md$/i;

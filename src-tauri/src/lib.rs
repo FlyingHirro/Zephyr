@@ -32,6 +32,8 @@ pub use zephyr_vault::*;
 mod attachments;
 mod canvas;
 mod commands;
+#[cfg(feature = "dev-server")]
+pub mod dev_server;
 mod files;
 mod graph;
 mod metadata;
