@@ -31,13 +31,15 @@ pub struct MetadataRow {
     pub done_tasks: usize,
 }
 
-/// The rows plus the scan they were derived from, so a rebuild of the index is
-/// the only thing that invalidates them.
+/// The rows plus the index they were derived from, so a new index is the only
+/// thing that invalidates them.
 #[derive(Debug, Clone, Serialize)]
 pub struct MetaCache {
     pub root: String,
+    /// The very index the rows came from. Its timestamps are not enough: two scans
+    /// can start in the same millisecond at the same generation.
     #[serde(skip)]
-    pub scan_started_ms: u64,
+    pub index: std::sync::Weak<VaultIndex>,
     /// The index generation these rows came from, so the page can tell a table
     /// built from an older index from the current one.
     pub generation: u64,
@@ -164,15 +166,15 @@ pub(crate) fn metadata_for(root: &Path, state: &AppState, force: bool) -> Result
     let index = index_for(root, &state.store, force)?;
     let hit = state.meta.lock().map_err(|e| e.to_string())?.clone();
     if !force
-        && hit.as_ref().is_some_and(|m| {
-            m.root == index.root && m.scan_started_ms == index.scan_started_ms && m.generation == index.generation
-        })
+        && hit
+            .as_ref()
+            .is_some_and(|m| m.root == index.root && std::sync::Weak::ptr_eq(&m.index, &Arc::downgrade(&index)))
     {
         return Ok(hit.expect("cached metadata"));
     }
     let cache = Arc::new(MetaCache {
         root: index.root.clone(),
-        scan_started_ms: index.scan_started_ms,
+        index: Arc::downgrade(&index),
         generation: index.generation,
         rows: build_metadata(root, &index),
     });
