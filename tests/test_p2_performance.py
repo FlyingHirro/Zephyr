@@ -1,7 +1,7 @@
-"""P2 checks, in a real browser against the dev IPC harness: work the user cannot
+"""P2 checks, in a real browser against the Rust dev server: work the user cannot
 see is not done, and the work they can see still is.
 
-The harness counts every command the page sends (harness_calls), so these checks
+The dev server counts every command the page sends (harness_calls), so these checks
 count requests rather than time anything: a count does not depend on how fast the
 machine running the suite is.
 
@@ -278,13 +278,13 @@ class GraphGenerationTest(GraphCalls, BrowserHarness):
             page.keyboard.press("Escape")                # close before it lands
             expect(page.locator("#graph-canvas")).to_be_hidden()
             page.wait_for_timeout(1500)                  # the seed lands after the stop
-            self.assertIsNone(self.server.state["graph"], "the backend kept a layout nobody can see")
+            self.assertFalse(self.server.state()["graph"], "the backend kept a layout nobody can see")
             expect(page.locator("#modal")).to_be_hidden()   # a refused late seed is not an error
             self.assertEqual(self.graph_calls(page)["graph_tick"], 0)
             # Opening it again works normally.
             page.keyboard.press("Control+g")
             self.ticks_settle(page)
-            self.assertIsNotNone(self.server.state["graph"])
+            self.assertTrue(self.server.state()["graph"])
             self.assertEqual(page.evaluate("document.getElementById('graph-canvas').graph.backend()"), "rust")
 
         self.run_page(LINKED, body)
@@ -481,8 +481,7 @@ class DatabaseStateTest(BrowserHarness):
             expect(page.locator(".table-sort .chip-btn.active")).to_contain_text("words")
             with TemporaryDirectory() as other:
                 (Path(other) / "OnlyInB.md").write_bytes(b"b\n")
-                self.server.VAULT = Path(other).resolve()
-                self.server.state["index"] = None
+                self.server.set_vault(Path(other).resolve())
                 page.click("#open-folder")
                 expect(page.locator(".tree-name", has_text="OnlyInB")).to_have_count(1)
                 page.keyboard.press("Control+Shift+v")

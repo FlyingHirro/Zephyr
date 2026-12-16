@@ -61,7 +61,7 @@ def main():
             return page.evaluate(js)
 
         # 1. The note owns the pane, not a strip at the bottom of it.
-        wrap, ed = box('#editor-wrapper'), box('#editor')
+        wrap, ed = box('#editor-wrapper'), box('#editor-host')
         check('the editor fills its pane',
               abs(ed['h'] - wrap['h']) < 2 and abs(ed['w'] - wrap['w']) < 2,
               f"editor {ed['w']:.0f}x{ed['h']:.0f} in a {wrap['w']:.0f}x{wrap['h']:.0f} pane")
@@ -103,12 +103,14 @@ def main():
             check(f'zen hides {sel}', not shown(sel))
         cont = box('#editor-container')
         check('zen keeps the pane in the middle column', cont['w'] > 1080, f"container {cont['w']:.0f}px")
-        pane, zen_ed = box('#editor-wrapper'), box('#editor')
+        pane, zen_ed = box('#editor-wrapper'), box('#editor-host')
         check('zen gives the note the whole window',
               zen_ed['w'] > pane['w'] - 2 and zen_ed['h'] > pane['h'] - 2,
               f"editor {zen_ed['w']:.0f}x{zen_ed['h']:.0f} of a {pane['w']:.0f}x{pane['h']:.0f} window")
-        pad = page.evaluate("() => parseFloat(getComputedStyle(document.getElementById('editor')).paddingLeft)")
-        check('zen keeps the text off the far wall', pad > 90, f"padding-left {pad:.0f}px")
+        # Where the text starts, past the margin and the fold gutter.
+        pad = page.evaluate("() => document.querySelector('#editor .cm-line').getBoundingClientRect().left"
+                            " - document.getElementById('editor-host').getBoundingClientRect().left")
+        check('zen keeps the text off the far wall', pad > 90, f"text starts {pad:.0f}px in")
         page.keyboard.press('Escape')
         page.wait_for_timeout(200)
         check('Esc brings the chrome back',
@@ -158,7 +160,7 @@ def main():
               box('#resize-sidebar')['x'] + 9 <= side + 12, f"divider at {box('#resize-sidebar')['x']:.0f}")
         gap = brand_gap()['gap']
         check('a narrow window keeps the brand off the buttons', gap >= 0, f"gap {gap:.0f}px")
-        narrow_ed, narrow_wrap = box('#editor')['w'], box('#editor-wrapper')['w']
+        narrow_ed, narrow_wrap = box('#editor-host')['w'], box('#editor-wrapper')['w']
         check('the note still fills the pane at 760px', abs(narrow_ed - narrow_wrap) < 2,
               f"{narrow_ed:.0f} vs {narrow_wrap:.0f}")
 
@@ -166,7 +168,7 @@ def main():
         page.set_viewport_size({'width': 1100, 'height': 720})
         page.keyboard.press('Control+e')      # split is in the "more" menu at this pane width
         page.wait_for_timeout(250)
-        pair = page.evaluate("() => { const e = document.getElementById('editor').getBoundingClientRect();"
+        pair = page.evaluate("() => { const e = document.getElementById('editor-host').getBoundingClientRect();"
                              " const p = document.getElementById('preview').getBoundingClientRect();"
                              " const w = document.getElementById('editor-wrapper').getBoundingClientRect();"
                              " return { left: e.width, right: p.width, wrap: w.width,"

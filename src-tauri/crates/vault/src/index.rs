@@ -1,6 +1,7 @@
 //! The vault index: scanning notes, parsing links, tags and tasks, resolving
 //! links, building the snapshot and deciding whether it is still fresh. Moved out
-//! of lib.rs unchanged (P2.3).
+//! of lib.rs (P2.3); a full build is a scan plus [`assemble`], and an update from
+//! the change log is in incremental.rs (P4.1).
 
 use crate::*;
 
@@ -12,26 +13,21 @@ pub fn stamp_files(paths: &[PathBuf]) -> Vec<FileStamp> {
     let mut handles = Vec::new();
     for group in paths.chunks(chunk) {
         let group = group.to_vec();
-        handles.push(thread::spawn(move || {
-            group
-                .iter()
-                .map(|p| {
-                    let len = p.metadata().map(|m| m.len()).unwrap_or(0);
-                    (p.to_string_lossy().to_string(), mtime_ms(p), len)
-                })
-                .collect::<Vec<_>>()
-        }));
+        handles.push(thread::spawn(move || group.iter().map(|p| stamp_of(p)).collect::<Vec<_>>()));
     }
     let mut out: Vec<FileStamp> = handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect();
     out.sort();
     out
 }
 
+/// One file's stamp: path, mtime in ms, length.
+pub fn stamp_of(path: &Path) -> FileStamp {
+    let len = path.metadata().map(|m| m.len()).unwrap_or(0);
+    (Arc::from(path.to_string_lossy().as_ref()), mtime_ms(path), len)
+}
+
 pub fn is_ignored(dir: &Path) -> bool {
-    dir
-        .file_name()
-        .map(|n| IGNORED_DIRS.contains(&n.to_string_lossy().as_ref()))
-        .unwrap_or(false)
+    dir.file_name().map(|n| IGNORED_DIRS.contains(&n.to_string_lossy().as_ref())).unwrap_or(false)
 }
 
 pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
@@ -41,38 +37,38 @@ pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
         .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
         .filter_map(|e| e.ok())
         .filter(|e| {
-            e.file_type().is_file()
-                && e
-                    .path()
-                    .extension()
-                    .map(|x| x.eq_ignore_ascii_case("md"))
-                    .unwrap_or(false)
+            e.file_type().is_file() && e.path().extension().map(|x| x.eq_ignore_ascii_case("md")).unwrap_or(false)
         })
         .map(|e| e.path().to_path_buf())
         .collect()
 }
 
+/// `[[Note]]`, `[[Note|alias]]` and `[[Note#Heading]]` in a note's prose (see
+/// [`prose_lines`]): never in code, never across a line break.
 pub fn extract_links(content: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cursor = 0usize;
-    while let Some(pos) = content[cursor..].find("[[") {
-        let start = cursor + pos + 2;
-        let Some(end) = content[start..].find("]]") else { break };
-        let raw = &content[start..start + end];
-        let name = raw.split(['|', '#']).next().unwrap_or("").trim();
-        if !name.is_empty() {
-            out.push(name.to_string());
+    for line in prose_lines(content) {
+        let text = line.text.as_ref();
+        let mut cursor = 0usize;
+        while let Some(pos) = text[cursor..].find("[[") {
+            let start = cursor + pos + 2;
+            let Some(end) = text[start..].find("]]") else { break };
+            let raw = &text[start..start + end];
+            let name = raw.split(['|', '#']).next().unwrap_or("").trim();
+            if !name.is_empty() {
+                out.push(name.to_string());
+            }
+            cursor = start + end + 2;
         }
-        cursor = start + end + 2;
     }
     out
 }
 
+/// ATX headings in a note's prose, as written (code spans in them included).
 pub fn extract_headings(content: &str) -> Vec<String> {
-    content
-        .lines()
+    prose_lines(content)
         .filter_map(|line| {
-            let trimmed = line.trim_start();
+            let trimmed = line.raw.trim_start();
             if !trimmed.starts_with('#') {
                 return None;
             }
@@ -113,86 +109,28 @@ pub fn split_frontmatter(content: &str) -> (Option<&str>, &str) {
 /// (`project/alpha`), or None when it is not a usable tag. Letters, digits,
 /// `_`, `-` and `/` only, and not all digits, so `#123` stays an issue number.
 pub fn normalize_tag(raw: &str) -> Option<String> {
-    let tag = raw
-        .trim()
-        .trim_matches(|c| c == '"' || c == '\'')
-        .trim_start_matches('#')
-        .trim_matches('/');
+    let tag = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim_start_matches('#').trim_matches('/');
     let valid = !tag.is_empty()
         && tag.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
         && !tag.chars().all(|c| c.is_ascii_digit() || c == '/');
     valid.then(|| tag.to_lowercase())
 }
 
-/// Tags from frontmatter, in the shapes notes actually use:
-/// `tags: a, b` · `tags: a b` · `tags: [a, "b"]` · a `- item` list on the
-/// following lines. `tag:` is accepted as a synonym. Not a YAML parser.
-pub fn frontmatter_tags(frontmatter: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut in_list = false;
-    for line in frontmatter.lines() {
-        if in_list {
-            let item = line.trim_start();
-            if let Some(rest) = item.strip_prefix('-') {
-                out.extend(normalize_tag(rest));
-                continue;
-            }
-            if item.is_empty() {
-                continue;
-            }
-            in_list = false;
-        }
-        // Top-level keys only: an indented `tags:` belongs to something else.
-        if line.starts_with([' ', '\t']) {
-            continue;
-        }
-        let Some((key, value)) = line.split_once(':') else { continue };
-        if !matches!(key.trim().to_lowercase().as_str(), "tags" | "tag") {
-            continue;
-        }
-        let value = value.trim();
-        if value.is_empty() {
-            in_list = true;
-            continue;
-        }
-        let value = value.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(value);
-        out.extend(value.split([',', ' ', '\t']).filter_map(normalize_tag));
-    }
-    out
-}
-
 /// Inline `#tags` in a note body. The same rule as the preview: the `#`
 /// starts the text or follows whitespace or `(`, so headings (`# Title`),
 /// URL fragments and `[[Note#Heading]]` are not tags. Fenced code blocks and
-/// inline code spans are skipped.
+/// inline code spans are skipped (see [`body_prose_lines`]).
 pub fn inline_tags(body: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut fence: Option<&str> = None;
-    for line in body.lines() {
-        let trimmed = line.trim_start();
-        if let Some(open) = fence {
-            if trimmed.starts_with(open) {
-                fence = None;
-            }
-            continue;
-        }
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fence = Some(&trimmed[..3]);
-            continue;
-        }
-        let mut in_code = false;
+    for line in body_prose_lines(body) {
         let mut prev: Option<char> = None;
-        let chars: Vec<char> = line.chars().collect();
+        let chars: Vec<char> = line.text.chars().collect();
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            if c == '`' {
-                in_code = !in_code;
-            } else if c == '#' && !in_code && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
-                let tag: String = chars[i + 1..]
-                    .iter()
-                    .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'))
-                    .collect();
+            if c == '#' && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
+                let tag: String =
+                    chars[i + 1..].iter().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')).collect();
                 if let Some(tag) = normalize_tag(&tag) {
                     out.push(tag);
                 }
@@ -214,9 +152,11 @@ pub fn extract_tags(content: &str) -> Vec<String> {
     tags
 }
 
+/// Task lines in a note's prose. `line` is the 1-based line in the whole note.
 pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem> {
     let mut out = Vec::new();
-    for (i, line) in content.lines().enumerate() {
+    for prose in prose_lines(content) {
+        let line = prose.raw;
         let indent = line.len() - line.trim_start().len();
         let body = line.trim_start();
         let rest = match body
@@ -241,7 +181,7 @@ pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem
         out.push(TaskItem {
             file: file.to_string(),
             file_name: file_name.to_string(),
-            line: i + 1,
+            line: prose.number,
             text,
             done,
             indent,
@@ -268,37 +208,59 @@ pub fn extract_due(text: &str) -> Option<String> {
     valid_date(&token)
 }
 
-/// `2026-12-11` and nothing else: four digits, two, two.
+/// `2026-12-11` and nothing else: four digits, two, two, and a day that exists
+/// on the calendar (no `2026-02-30`, no `2025-02-29`, no year zero).
 pub fn valid_date(raw: &str) -> Option<String> {
     let parts: Vec<&str> = raw.split('-').collect();
     let shape = parts.len() == 3
         && parts[0].len() == 4
         && parts[1].len() == 2
         && parts[2].len() == 2
-        && parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
-    shape.then(|| raw.to_string())
+        && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit()));
+    if !shape {
+        return None;
+    }
+    let num = |p: &str| p.parse::<u32>().ok();
+    let (year, month, day) = (num(parts[0])?, num(parts[1])?, num(parts[2])?);
+    (year >= 1 && (1..=days_in_month(year, month)).contains(&day)).then(|| raw.to_string())
 }
 
-pub fn scan_note(path: &Path) -> Option<(NoteMeta, Vec<TaskItem>)> {
+/// Days in a month of the proleptic Gregorian calendar; 0 for a month that is not one.
+pub fn days_in_month(year: u32, month: u32) -> u32 {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Everything the index keeps of one note, from one read. None when it cannot be
+/// read as text.
+pub fn scan_note(path: &Path) -> Option<NoteMeta> {
     let content = fs::read_to_string(path).ok()?;
     let name = path.file_name()?.to_string_lossy().to_string();
-    let meta = NoteMeta {
-        path: path.to_string_lossy().to_string(),
-        name: name.clone(),
+    let path = path.to_string_lossy().to_string();
+    let tasks = extract_tasks(&content, &path, &name).into_iter().map(Arc::new).collect();
+    Some(NoteMeta {
         size: content.len(),
-        mtime_ms: mtime_ms(path),
+        mtime_ms: mtime_ms(Path::new(&path)),
         words: content.split_whitespace().count(),
         links: extract_links(&content),
         headings: extract_headings(&content),
         tags: extract_tags(&content),
-    };
-    let tasks = extract_tasks(&content, &meta.path, &name);
-    Some((meta, tasks))
+        frontmatter: split_frontmatter(&content).0.map(str::to_string),
+        tasks,
+        path,
+        name,
+    })
 }
 
 /// A note's identity: its vault-relative path with `/` separators, the one
 /// recognised extension dropped, case folded. A dot anywhere else belongs to the
-/// title ("Release 1.2"). Same rule as `noteKey` in qol.js and the Python harness.
+/// title ("Release 1.2"). Same rule as `noteKey` in qol.js.
 pub fn note_key(rel: &str) -> String {
     let s = rel.replace('\\', "/");
     let s = s.trim_start_matches('/');
@@ -329,10 +291,7 @@ pub fn link_key(ident: &str) -> String {
 pub fn rel_of(root: &Path, path: &str) -> String {
     match Path::new(path).strip_prefix(root) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-        Err(_) => Path::new(path)
-            .file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default(),
+        Err(_) => Path::new(path).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default(),
     }
 }
 
@@ -344,6 +303,7 @@ pub struct Resolution {
     pub candidates: Vec<String>,
 }
 
+#[derive(Default)]
 pub struct LinkEntry {
     pub path: String,
     pub key: String,
@@ -354,6 +314,7 @@ pub struct LinkEntry {
 /// (graph edges, backlinks, `get_backlinks`, the CLI) resolves through it, and
 /// tests/fixtures/link-resolution.json pins its answers to the page's and the
 /// harness's.
+#[derive(Default)]
 pub struct LinkTable {
     entries: Vec<LinkEntry>,
     by_key: HashMap<String, usize>,
@@ -393,38 +354,94 @@ impl LinkTable {
         }
     }
 
-    pub fn resolve(&self, ident: &str) -> Resolution {
+    /// The entries a link could mean, in candidate order; only the first when
+    /// `first_only`, which is all the index needs.
+    fn hits(&self, ident: &str, first_only: bool) -> Vec<usize> {
         let raw = ident.trim();
-        if let Some(&i) = self.by_path.get(&raw.to_lowercase()) {
-            return self.answer(&[i]);
+        // Only a path can be a note's whole path.
+        if raw.contains(['/', '\\']) {
+            if let Some(&i) = self.by_path.get(&raw.to_lowercase()) {
+                return vec![i];
+            }
         }
         let key = link_key(raw);
         if key.is_empty() {
-            return self.answer(&[]);
+            return Vec::new();
         }
         if let Some(&i) = self.by_key.get(&key) {
-            return self.answer(&[i]);
+            return vec![i];
         }
         // A bare name matches any note with that name; a partial path matches the
         // end of a note path at a folder boundary.
+        let take = if first_only { 1 } else { usize::MAX };
         if !key.contains('/') {
-            return self.answer(self.by_stem.get(&key).map(Vec::as_slice).unwrap_or(&[]));
+            return self.by_stem.get(&key).map(|all| all.iter().take(take).copied().collect()).unwrap_or_default();
         }
+        // Only a note with the same last name can end with this path, so look
+        // among those: the same answer, in the same order, as walking every note.
         let tail = format!("/{key}");
-        let hits: Vec<usize> = (0..self.entries.len()).filter(|&i| self.entries[i].key.ends_with(&tail)).collect();
-        self.answer(&hits)
+        let stem = key.rsplit('/').next().unwrap_or("");
+        let same_name = self.by_stem.get(stem).map(Vec::as_slice).unwrap_or(&[]);
+        same_name.iter().copied().filter(|&i| self.entries[i].key.ends_with(&tail)).take(take).collect()
+    }
+
+    pub fn resolve(&self, ident: &str) -> Resolution {
+        self.answer(&self.hits(ident, false))
+    }
+
+    /// Where a link goes, without the candidate list: `resolve(ident).path`.
+    pub fn target(&self, ident: &str) -> Option<&str> {
+        self.hits(ident, true).first().map(|&i| self.entries[i].path.as_str())
+    }
+}
+
+/// A note's links as the index counts them: the notes they reach (each once,
+/// never the note itself) and the names that reach none (each once), sorted.
+pub fn link_targets<'a>(table: &'a LinkTable, meta: &'a NoteMeta) -> (Vec<&'a str>, Vec<&'a str>) {
+    let mut targets = Vec::new();
+    let mut ghosts = Vec::new();
+    for link in &meta.links {
+        match table.target(link) {
+            Some(target) if target == meta.path => {}
+            Some(target) => targets.push(target),
+            None => ghosts.push(link.as_str()),
+        }
+    }
+    targets.sort_unstable();
+    targets.dedup();
+    ghosts.sort_unstable();
+    ghosts.dedup();
+    (targets, ghosts)
+}
+
+/// The graph edge between two linked notes, `a < b`: from the one that links,
+/// `a` when both do.
+pub fn edge_of(a: &str, b: &str, a_links_b: bool) -> GraphEdge {
+    if a_links_b {
+        GraphEdge { from: a.to_string(), to: b.to_string() }
+    } else {
+        GraphEdge { from: b.to_string(), to: a.to_string() }
+    }
+}
+
+/// An edge's place in `edges`: its two paths, lesser first.
+pub fn edge_key(edge: &GraphEdge) -> (&str, &str) {
+    if edge.from <= edge.to {
+        (&edge.from, &edge.to)
+    } else {
+        (&edge.to, &edge.from)
     }
 }
 
 /// Resolve a note identifier (absolute path, vault-relative path, or bare name,
 /// with or without `.md`) to the indexed file's absolute path.
-pub fn resolve_note(index: &VaultIndex, root: &Path, ident: &str) -> Option<String> {
-    LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).path
+pub fn resolve_note(index: &VaultIndex, _root: &Path, ident: &str) -> Option<String> {
+    index.links.target(ident).map(str::to_string)
 }
 
 /// Every note a bare name or path could mean, for a caller that must not guess.
-pub fn note_candidates(index: &VaultIndex, root: &Path, ident: &str) -> Vec<String> {
-    LinkTable::new(root, index.files.iter().map(|f| f.path.as_str())).resolve(ident).candidates
+pub fn note_candidates(index: &VaultIndex, _root: &Path, ident: &str) -> Vec<String> {
+    index.links.resolve(ident).candidates
 }
 
 pub fn build_index(root: &Path) -> VaultIndex {
@@ -439,20 +456,14 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
     // different stamp (or an mtime at or after the scan start) on the next probe.
     let snapshot = stamp_files(&paths);
 
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let chunk = paths.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
     for group in paths.chunks(chunk) {
         let group = group.to_vec();
         handles.push(thread::spawn(move || {
-            group
-                .iter()
-                .filter_map(|p| scan_note(p.as_path()))
-                .collect::<Vec<_>>()
+            group.iter().filter_map(|p| scan_note(p.as_path())).map(Arc::new).collect::<Vec<_>>()
         }));
     }
     let mut scanned = Vec::new();
@@ -461,128 +472,172 @@ pub fn build_index_at(root: &Path, generation: u64) -> VaultIndex {
             scanned.extend(part);
         }
     }
-    scanned.sort_by_key(|a| a.0.name.to_lowercase());
+    let base = Base { snapshot, scan_started_ms, late_stamps: HashMap::new() };
+    assemble(root, scanned, base, generation, started)
+}
 
+/// What an index knows about the disk apart from the notes' contents: the probe's
+/// stamps and when each was taken.
+pub struct Base {
+    pub snapshot: Vec<FileStamp>,
+    pub scan_started_ms: u64,
+    pub late_stamps: HashMap<String, u64>,
+}
+
+/// The index of these notes. Every list comes out in one canonical order, which
+/// depends only on the notes and never on the order they were read in, so an
+/// index updated in place (incremental.rs) can be checked against a fresh build.
+pub fn assemble(
+    root: &Path,
+    mut files: Vec<Arc<NoteMeta>>,
+    base: Base,
+    generation: u64,
+    started: Instant,
+) -> VaultIndex {
+    files.sort_by_cached_key(|m| (m.name.to_lowercase(), m.path.clone()));
     // Wiki-link resolution goes through the same table as the page and the CLI.
-    let table = LinkTable::new(root, scanned.iter().map(|(m, _)| m.path.as_str()));
+    let table = LinkTable::new(root, files.iter().map(|m| m.path.as_str()));
+    let rank: HashMap<String, usize> = files.iter().enumerate().map(|(i, m)| (m.path.clone(), i)).collect();
 
-    let mut nodes: Vec<GraphNode> = scanned
-        .iter()
-        .map(|(m, _)| GraphNode {
-            id: m.path.clone(),
-            name: m.name.trim_end_matches(".md").to_string(),
-            degree: 0,
-            resolved: true,
-        })
-        .collect();
-    let mut degree: HashMap<String, usize> = HashMap::new();
-    let mut edges = Vec::new();
-    let mut backlinks: HashMap<String, Vec<String>> = HashMap::new();
-    let mut unresolved: HashMap<String, usize> = HashMap::new();
     // A graph edge is a relation between two notes, not a tally of mentions. One
     // note that says [[Beta]] three times is three links in the text but one line
     // in the graph, one spring in the layout and one neighbour in the degree: the
     // old per-mention count multiplied forces, which is what crushed the layout in
     // a large vault (see tests/fixtures/graph-edges.json).
-    let mut seen_pairs: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut seen_back: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    let mut seen_ghost: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-
-    for (meta, _) in &scanned {
+    //
+    // Notes are numbered by their place in `files` here, and each distinct link
+    // text is resolved once: a vault says [[Index]] thousands of times.
+    let mut resolved: HashMap<&str, Option<usize>> = HashMap::new();
+    // Each note's place in path order: edges are listed by their paths, and two
+    // numbers compare faster than two long paths.
+    let mut path_order: Vec<usize> = (0..files.len()).collect();
+    path_order.sort_unstable_by(|&a, &b| files[a].path.cmp(&files[b].path));
+    let mut by_path = vec![0usize; files.len()];
+    for (place, &i) in path_order.iter().enumerate() {
+        by_path[i] = place;
+    }
+    // (lesser path's place, greater path's place, whether the lesser one links)
+    let mut links: Vec<(usize, usize, bool)> = Vec::new();
+    let mut sources: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
+    // A ghost counts the notes that ask for it, not the mentions.
+    let mut unresolved: HashMap<&str, usize> = HashMap::new();
+    let mut targets: Vec<usize> = Vec::new();
+    let mut ghosts: Vec<&str> = Vec::new();
+    for (from, meta) in files.iter().enumerate() {
+        targets.clear();
+        ghosts.clear();
         for link in &meta.links {
-            let target = table.resolve(link).path;
-            match target.as_ref() {
-                Some(target) => {
-                    if target == &meta.path {
-                        continue;
-                    }
-                    if seen_back.insert((target.clone(), meta.path.clone())) {
-                        backlinks
-                            .entry(target.clone())
-                            .or_default()
-                            .push(meta.path.clone());
-                    }
-                    let pair = if meta.path < *target {
-                        (meta.path.clone(), target.clone())
-                    } else {
-                        (target.clone(), meta.path.clone())
-                    };
-                    if seen_pairs.insert(pair) {
-                        edges.push(GraphEdge {
-                            from: meta.path.clone(),
-                            to: target.clone(),
-                        });
-                        *degree.entry(meta.path.clone()).or_insert(0) += 1;
-                        *degree.entry(target.clone()).or_insert(0) += 1;
-                    }
-                }
-                None => {
-                    if seen_ghost.insert((link.clone(), meta.path.clone())) {
-                        *unresolved.entry(link.clone()).or_insert(0) += 1;
-                    }
-                }
+            let hit = *resolved
+                .entry(link.as_str())
+                .or_insert_with(|| table.target(link).and_then(|path| rank.get(path).copied()));
+            match hit {
+                Some(to) if to == from => {}
+                Some(to) => targets.push(to),
+                None => ghosts.push(link.as_str()),
             }
         }
+        targets.sort_unstable();
+        targets.dedup();
+        ghosts.sort_unstable();
+        ghosts.dedup();
+        for &to in &targets {
+            sources[to].push(from);
+            let (f, t) = (by_path[from], by_path[to]);
+            links.push(if f < t { (f, t, true) } else { (t, f, false) });
+        }
+        for &ghost in &ghosts {
+            *unresolved.entry(ghost).or_insert(0) += 1;
+        }
     }
+    // One edge per pair, however many ways round it is linked.
+    links.sort_unstable();
+    let mut pairs: Vec<(usize, usize, bool)> = Vec::with_capacity(links.len());
+    for (a, b, fwd) in links {
+        match pairs.last_mut() {
+            Some(last) if (last.0, last.1) == (a, b) => last.2 |= fwd,
+            _ => pairs.push((a, b, fwd)),
+        }
+    }
+    let mut degree = vec![0usize; files.len()];
+    let edges: Vec<Arc<GraphEdge>> = pairs
+        .into_iter()
+        .map(|(a, b, fwd)| {
+            let (a, b) = (path_order[a], path_order[b]);
+            degree[a] += 1;
+            degree[b] += 1;
+            Arc::new(edge_of(&files[a].path, &files[b].path, fwd))
+        })
+        .collect();
+    let backlinks: HashMap<Arc<str>, Arc<Vec<String>>> = sources
+        .into_iter()
+        .enumerate()
+        .filter(|(_, from)| !from.is_empty())
+        .map(|(to, from)| {
+            let list = from.into_iter().map(|i| files[i].path.clone()).collect();
+            (Arc::from(files[to].path.as_str()), Arc::new(list))
+        })
+        .collect();
 
-    for (name, count) in unresolved.clone() {
-        nodes.push(GraphNode {
-            id: format!("u:{name}"),
-            name,
-            degree: count,
-            resolved: false,
-        });
-    }
     // Only the notes that exist get a neighbour count. A ghost's degree is how many
     // notes ask for it, which is what makes a much-requested ghost a bigger node.
-    for node in nodes.iter_mut().filter(|node| node.resolved) {
-        node.degree = degree.get(&node.id).copied().unwrap_or(0);
-    }
+    let mut nodes: Vec<Arc<GraphNode>> =
+        files.iter().zip(&degree).map(|(m, &degree)| Arc::new(note_node(m, degree))).collect();
+    let mut ghosts: Vec<(&str, usize)> = unresolved.into_iter().collect();
+    ghosts.sort_unstable();
+    let unresolved_count = ghosts.len();
+    nodes.extend(ghosts.into_iter().map(|(name, count)| Arc::new(ghost_node(name, count))));
 
-    let tasks: Vec<TaskItem> = scanned.iter().flat_map(|(_, t)| t.clone()).collect();
+    let tasks: Vec<Arc<TaskItem>> = files.iter().flat_map(|m| m.tasks.iter().cloned()).collect();
     let mut tag_counts: HashMap<&str, usize> = HashMap::new();
-    for (meta, _) in &scanned {
+    for meta in &files {
         for tag in &meta.tags {
             *tag_counts.entry(tag.as_str()).or_insert(0) += 1;
         }
     }
-    let mut tags: Vec<TagCount> = tag_counts
-        .into_iter()
-        .map(|(tag, count)| TagCount { tag: tag.to_string(), count })
-        .collect();
-    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
-    let tag_total = tags.len();
-    let notes = scanned.len();
-    let words = scanned.iter().map(|(m, _)| m.words).sum();
-    let bytes = scanned.iter().map(|(m, _)| m.size).sum();
-    let edge_count = edges.len();
-    let task_count = tasks.len();
-    let done_tasks = tasks.iter().filter(|t| t.done).count();
-
+    let tags = sorted_tags(tag_counts.into_iter().map(|(tag, count)| (tag.to_string(), count)));
+    let stats = VaultStats {
+        tags: tags.len(),
+        notes: files.len(),
+        words: files.iter().map(|m| m.words).sum(),
+        bytes: files.iter().map(|m| m.size).sum(),
+        edges: edges.len(),
+        unresolved: unresolved_count,
+        tasks: tasks.len(),
+        done_tasks: tasks.iter().filter(|t| t.done).count(),
+        rebuild_ms: started.elapsed().as_millis() as u64,
+    };
     VaultIndex {
         root: root.to_string_lossy().to_string(),
         generated_ms: now_ms(),
-        scan_started_ms,
+        scan_started_ms: base.scan_started_ms,
         generation,
-        snapshot,
-        files: scanned.iter().map(|(m, _)| m.clone()).collect(),
+        snapshot: base.snapshot,
+        late_stamps: base.late_stamps,
+        links: Arc::new(table),
+        rank: Arc::new(rank),
+        files,
         nodes,
         edges,
         backlinks,
         tasks,
-        stats: VaultStats {
-            tags: tag_total,
-            notes,
-            words,
-            bytes,
-            edges: edge_count,
-            unresolved: unresolved.len(),
-            tasks: task_count,
-            done_tasks,
-            rebuild_ms: started.elapsed().as_millis() as u64,
-        },
+        stats,
         tags,
     }
+}
+
+pub fn note_node(meta: &NoteMeta, degree: usize) -> GraphNode {
+    GraphNode { id: meta.path.clone(), name: meta.name.trim_end_matches(".md").to_string(), degree, resolved: true }
+}
+
+pub fn ghost_node(name: &str, count: usize) -> GraphNode {
+    GraphNode { id: format!("u:{name}"), name: name.to_string(), degree: count, resolved: false }
+}
+
+/// Tag counts, busiest first, then by tag.
+pub fn sorted_tags(counts: impl Iterator<Item = (String, usize)>) -> Vec<TagCount> {
+    let mut tags: Vec<TagCount> = counts.filter(|(_, c)| *c > 0).map(|(tag, count)| TagCount { tag, count }).collect();
+    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+    tags
 }
 
 /// Cheap freshness probe: stat-only walk, no file contents read. Fresh means the
@@ -595,33 +650,59 @@ pub fn is_fresh(root: &Path, cached: &VaultIndex) -> bool {
         return false;
     }
     let now = stamp_files(&collect_md_files(root));
-    now == cached.snapshot && now.iter().all(|(_, mtime, _)| *mtime < cached.scan_started_ms)
+    now == cached.snapshot
+        && now
+            .iter()
+            .all(|(path, mtime, _)| *mtime < *cached.late_stamps.get(&**path).unwrap_or(&cached.scan_started_ms))
 }
 
 pub fn index_for(root: &Path, state: &Store, force: bool) -> Result<Arc<VaultIndex>, String> {
-    // Read before the scan: a change that arrives while the scan runs moves the
-    // counter past this value, so the index it produces is already stale and the
-    // next request builds again. Nothing is ever "cleared".
-    let generation = state.changes.load(Ordering::SeqCst);
-    {
-        let cache = state.cache.lock().map_err(|e| e.to_string())?;
-        if let Some(hit) = cache.as_ref() {
-            if !force && hit.generation == generation && is_fresh(root, hit) {
-                // Arc clone: bump the refcount, do not copy the vault.
-                return Ok(hit.clone());
+    let hit = state.cache.lock().map_err(|e| e.to_string())?.clone();
+    if let Some(hit) = hit.filter(|hit| !force && hit.root == root.to_string_lossy()) {
+        match state.changes.since(hit.generation) {
+            // Arc clone: bump the refcount, do not copy the vault.
+            Since::Same if is_fresh(root, &hit) => return Ok(hit),
+            Since::Same | Since::Unknown(_) => {}
+            Since::Paths(generation, paths) => {
+                if let Some(next) = apply_changes(&hit, root, &paths, generation) {
+                    // With a watcher on this folder the log holds every change, and
+                    // the update is exact. Without one, something outside Zephyr may
+                    // have changed too, so the stat walk still has to agree.
+                    let watched = state
+                        .watched
+                        .lock()
+                        .map_err(|e| e.to_string())?
+                        .as_ref()
+                        .is_some_and(|(folder, since)| folder.as_path() == root && hit.scan_started_ms > *since);
+                    if watched || is_fresh(root, &next) {
+                        return store_index(state, next);
+                    }
+                }
             }
         }
     }
-    let index = Arc::new(build_index_at(root, generation));
-    keep_newest(&mut *state.cache.lock().map_err(|e| e.to_string())?, index.clone());
+    // Read before the scan: a change that arrives while the scan runs moves the
+    // counter past this value, so the index it produces is already stale and the
+    // next request builds again. Nothing is ever "cleared".
+    let generation = state.changes.current();
+    store_index(state, build_index_at(root, generation))
+}
+
+/// Cache a new index (unless a newer one got there first) and drop the change
+/// log entries it has taken in.
+fn store_index(state: &Store, index: VaultIndex) -> Result<Arc<VaultIndex>, String> {
+    let index = Arc::new(index);
+    let mut slot = state.cache.lock().map_err(|e| e.to_string())?;
+    keep_newest(&mut slot, index.clone());
+    if let Some(held) = slot.as_ref() {
+        state.changes.prune(held.generation);
+    }
     Ok(index)
 }
 
 /// Two builds may race: an older one finishing last must not replace a newer one.
 pub fn keep_newest(slot: &mut Option<Arc<VaultIndex>>, index: Arc<VaultIndex>) {
-    let newer_held = slot
-        .as_ref()
-        .is_some_and(|held| held.root == index.root && held.generation > index.generation);
+    let newer_held = slot.as_ref().is_some_and(|held| held.root == index.root && held.generation > index.generation);
     if !newer_held {
         *slot = Some(index);
     }

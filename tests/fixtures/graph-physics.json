@@ -1,5 +1,5 @@
 {
-  "why": "One copy of the graph layout rules. lib.rs sim_step, dev/ipc-harness/server.py sim_step and src/graph.js step() all read these numbers, and every one of them must pass the same crowding cases. Today's layout failed all three: 3,533 overlapping note pairs in the 300-node case.",
+  "why": "One copy of the graph layout rules. The Rust layout (src-tauri/src/graph.rs sim_step) and the page's fallback (src/graph.js step()) both read these numbers, and both must pass the same crowding cases. The layout before this file failed them all: 3,533 overlapping note pairs in the 300-node case.",
   "constants": {
     "GRAPH_CELL": 200,
     "GRAPH_REPULSION_RANGE2": 40000,

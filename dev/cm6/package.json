@@ -1,0 +1,19 @@
+{
+  "name": "zephyr-cm6-bundle",
+  "private": true,
+  "description": "Builds src/vendor/cm6.js: the CodeMirror 6 pieces the editor uses, as one static ES module. The app itself has no build step; run this only to update CodeMirror.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.3",
+    "@lezer/highlight": "1.2.5",
+    "@lezer/markdown": "1.8.3",
+    "esbuild": "0.28.2"
+  }
+}

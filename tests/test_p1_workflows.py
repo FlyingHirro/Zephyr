@@ -1,4 +1,4 @@
-"""The P1 workflow checks, in a real browser against the dev IPC harness.
+"""The P1 workflow checks, in a real browser against the Rust dev server.
 
 Each class is one "Done when" line of the P1 roadmap (the reliability roadmap,
 removed in 70f5ffb; see git history). Shares the throwaway-vault harness of tests/test_note_switch.py. Needs playwright plus Chromium.
@@ -28,7 +28,7 @@ class LinkResolutionTest(BrowserHarness):
 
     def open_hub_preview(self, page, expect):
         self.jump(page, "Hub")
-        expect(self.editor(page)).to_have_value(self.FILES["Hub.md"].decode())
+        self.expect_text(page, self.FILES["Hub.md"].decode())
         page.click("#toggle-preview")
         expect(page.locator("#preview .wikilink")).to_have_count(5)
 
@@ -65,7 +65,7 @@ class RenameTest(BrowserHarness):
     def test_a_dotted_title_stays_a_note(self):
         def body(page, root, expect):
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("alpha body\n")
+            self.expect_text(page, "alpha body\n")
             self.act(page, "rename-file")
             page.fill("#rename-input", "Release 1.2")
             page.press("#rename-input", "Enter")
@@ -77,7 +77,7 @@ class RenameTest(BrowserHarness):
             # Reopening from the tree reads the same bytes back.
             self.jump(page, "Beta")
             self.jump(page, "Release 1.2")
-            expect(self.editor(page)).to_have_value("alpha body\n")
+            self.expect_text(page, "alpha body\n")
 
         self.run_page({"Alpha.md": b"alpha body\n", "Beta.md": b"[[Alpha]]\n"}, body)
 
@@ -96,8 +96,8 @@ class RenameTest(BrowserHarness):
 
 class ExternalChangeTest(BrowserHarness):
     """P1.2: outside renames, swaps and late answers converge on the real file set
-    without a restart. The harness has no watcher, so this is the fallback poll
-    finding them; Rust's watcher only makes it sooner."""
+    without a restart. The dev server's watcher has no event channel to the page,
+    so this is the fallback poll finding them; in the app the watcher makes it sooner."""
 
     def tree(self, page):
         return sorted(t.strip() for t in page.locator(".tree-name").all_inner_texts())
@@ -150,14 +150,14 @@ class ExternalChangeTest(BrowserHarness):
             # refreshed after every save), then the user switches to vault B before
             # it arrives.
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("a\n")
+            self.expect_text(page, "a\n")
             page.evaluate("(a) => window.__TAURI__.core.invoke('harness_delay', a)",
                           {"ms": 1500, "commands": ["vault_index", "list_canvas"], "roots": [str(root)]})
             page.fill("#editor", "a, edited\n")
             page.clock.run_for(1000)             # the autosave lands
             expect(self.badge(page)).to_contain_text("Saved")
             page.clock.run_for(1000)             # the index refresh for vault A is asked for
-            self.server.VAULT = other
+            self.server.set_vault(other)
             page.click("#open-folder")
             expect(page.locator(".tree-name", has_text="OnlyInB")).to_have_count(1)
             page.wait_for_timeout(2500)          # A's late answer has arrived by now
@@ -216,7 +216,7 @@ class DatabaseViewTest(BrowserHarness):
             page.keyboard.type("beta")
             page.locator(".table-row:not(.head)").first.click()
             expect(self.editor(page)).to_be_visible()
-            expect(self.editor(page)).to_have_value("---\nrank: 2\n---\nbeta body\n")
+            self.expect_text(page, "---\nrank: 2\n---\nbeta body\n")
             expect(page.locator("#table-view")).to_be_hidden()
             page.click("#toggle-table")
             expect(page.locator(".table-filter")).to_have_value("beta")
@@ -295,6 +295,10 @@ class BoardDateTest(BrowserHarness):
             page.click("#toggle-board")
             # The board's own label names the local day, not the UTC one.
             expect(page.locator(".board-bar")).to_contain_text(today)
+            # The date shows once, in the card's footer, not again in its text.
+            card = page.locator(".board-card", has_text="Tomorrow")
+            expect(card.locator(".board-card-text")).to_have_text("Tomorrow")
+            expect(card.locator(".board-due")).to_have_text(f"\U0001F4C5 {tomorrow}")
             # Dropping "Tomorrow" back into Upcoming changes nothing.
             self.drag(page, "Tomorrow", "upcoming")
             page.wait_for_timeout(400)
@@ -495,6 +499,63 @@ class WideBoardTest(BrowserHarness):
             expect(page.locator("#sidebar")).to_be_visible()
 
         self.run_page({"Tasks.md": b"- [ ] one\n"}, body)
+
+
+class EditorShortcutTest(BrowserHarness):
+    """A Ctrl+Shift shortcut pressed in the editor acts once. The editor's own
+    key handler and the page's both knew the letter, so each acted: bold wrapped
+    twice, zen toggled on and straight back off, the theme skipped one."""
+
+    def test_a_shortcut_in_the_editor_acts_once(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "word")
+            page.click("#editor")
+            page.keyboard.press("Control+a")
+            page.keyboard.press("Control+Shift+b")
+            self.expect_text(page, "**word**")
+            seen["theme"] = page.evaluate("document.documentElement.className")
+            page.keyboard.press("Control+Shift+t")                  # dark -> void, not past it
+            seen["theme after"] = page.evaluate("document.documentElement.className")
+            page.keyboard.press("Control+Shift+z")
+            seen["zen"] = page.evaluate("document.body.classList.contains('zen')")
+
+        self.run_page({"Alpha.md": b"word"}, body)
+        self.assertEqual((seen["theme"], seen["theme after"]), ("", "void"))
+        self.assertTrue(seen["zen"], "zen toggled twice: on and back off")
+
+
+class PreviewTaskListTest(BrowserHarness):
+    """A task in the preview shows its box, not a list bullet beside the box,
+    and its words start where a plain item's words do."""
+
+    MEASURE = """() => {
+        const textLeft = (li) => {
+            const node = [...li.childNodes].find((n) => n.nodeType === 3 && n.textContent.trim());
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            return range.getBoundingClientRect().left;
+        };
+        const task = document.querySelector('#preview li[data-line]');
+        const plain = document.querySelector('#preview li:not([data-line])');
+        return { bullet: getComputedStyle(task).listStyleType,
+                 task: textLeft(task), plain: textLeft(plain) };
+    }"""
+
+    def test_a_task_item_has_a_box_and_no_bullet(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "List")
+            page.click("#toggle-preview")
+            expect(page.locator("#preview li[data-line] .task-box")).to_have_count(2)
+            seen.update(page.evaluate(self.MEASURE))
+
+        self.run_page({"List.md": b"- [ ] open task\n- [x] done task\n- plain item\n"}, body)
+        self.assertEqual(seen["bullet"], "none")
+        self.assertAlmostEqual(seen["task"], seen["plain"], delta=2, msg=seen)
 
 
 if __name__ == "__main__":

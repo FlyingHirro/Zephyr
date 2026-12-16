@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, tests)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy (the dev server, feature dev-server)
+        run: cargo clippy --workspace --all-targets --features dev-server --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  vault:
+    # The shared vault crate and zephyr-cli need no WebView, so they are checked on
+    # every desktop platform: path handling and atomic replace differ on Windows.
+    name: Vault crate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: cargo test -p zephyr-vault --locked
+
+  e2e:
+    name: Frontend, dev server and Chromium suites
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      # The browser suites run against the Rust dev server (src-tauri/src/dev_server.rs):
+      # the app's own commands on Tauri's mock runtime.
+      - name: System libraries for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: dev-server
+      - name: Build the dev server
+        working-directory: src-tauri
+        run: cargo build --features dev-server --bin zephyr-dev-server --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # One pinned TypeScript for both this step and tests/test_typecheck.py: the
+      # runner's own tsc on PATH is another version and reads the JSDoc differently.
+      - name: Type check (JSDoc, jsconfig.json)
+        run: |
+          npm install --no-save --prefix "$RUNNER_TEMP/typescript" typescript@6.0.2
+          echo "TSC=$RUNNER_TEMP/typescript/node_modules/.bin/tsc" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/typescript/node_modules/.bin/tsc" --noEmit -p jsconfig.json
+      - name: Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest playwright
+          python -m playwright install --with-deps chromium
+      - name: pytest (Node suites, dev server IPC, Chromium regressions, manifests)
+        run: python -m pytest tests -q
+        env:
+          ZEPHYR_DEV_SERVER: src-tauri/target/debug/zephyr-dev-server
+      - name: Layout check
+        run: python dev/layout-check.py
