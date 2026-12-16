@@ -64,6 +64,12 @@ class TextRulesTest(unittest.TestCase):
         self.assertIn('"eol": "crlf" if b"\\r\\n" in data else "lf"', source)
         self.assertIn('"final_newline": data.endswith(b"\\n")', source)
 
+    def test_dates(self):
+        for case in FIXTURE["dates"]:
+            want = case["raw"] if case["valid"] else None
+            self.assertEqual(self.h.valid_date(case["raw"]), want, case)
+            self.assertEqual(self.h.extract_due(f"call \N{CALENDAR} {case['raw']} soon"), want, case)
+
     def test_prose(self):
         h = self.h
         for case in FIXTURE["prose"]:

@@ -83,6 +83,12 @@ fn shared_text_rules_hold() {
     let strings = |v: &serde_json::Value| -> Vec<String> {
         v.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
     };
+    for c in f["dates"].as_array().unwrap() {
+        let raw = c["raw"].as_str().unwrap();
+        let want = c["valid"].as_bool().unwrap().then(|| raw.to_string());
+        assert_eq!(valid_date(raw), want, "valid_date({raw:?})");
+        assert_eq!(extract_due(&format!("call 📅 {raw} soon")), want, "due date of {raw:?}");
+    }
     for c in f["prose"].as_array().unwrap() {
         let content = c["content"].as_str().unwrap();
         let why = c["why"].as_str().unwrap();

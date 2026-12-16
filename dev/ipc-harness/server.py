@@ -701,12 +701,21 @@ def extract_due(text: str):
     return valid_date("".join(chars[start:i]))
 
 
+def days_in_month(year: int, month: int) -> int:
+    leap = (year % 4 == 0 and year % 100 != 0) or year % 400 == 0
+    if month == 2:
+        return 29 if leap else 28
+    return {1: 31, 3: 31, 4: 30, 5: 31, 6: 30, 7: 31, 8: 31, 9: 30, 10: 31, 11: 30, 12: 31}.get(month, 0)
+
+
 def valid_date(raw: str):
+    """Mirror of vault valid_date: YYYY-MM-DD and a day that exists."""
     parts = raw.split("-")
-    if len(parts) == 3 and len(parts[0]) == 4 and len(parts[1]) == 2 and len(parts[2]) == 2 \
-            and all(p and all(c.isdigit() for c in p) for p in parts):
-        return raw
-    return None
+    if not (len(parts) == 3 and len(parts[0]) == 4 and len(parts[1]) == 2 and len(parts[2]) == 2
+            and all(c in "0123456789" for p in parts for c in p)):
+        return None
+    year, month, day = (int(p) for p in parts)
+    return raw if year >= 1 and 1 <= day <= days_in_month(year, month) else None
 
 
 def has_checkbox(line: str) -> bool:
