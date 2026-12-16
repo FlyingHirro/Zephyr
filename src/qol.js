@@ -274,20 +274,72 @@ function linkKey(ident) {
     return s.replace(NOTE_EXT, '').toLowerCase();
 }
 
-// The link targets in a note, as written: [[Note]], [[Note#Heading]],
-// [[Note|alias]] and [[Note#Heading|alias]] all name "Note".
+// A line with its inline code spans blanked out, one mask character per
+// character: a run of N backticks opens a span that closes at the next run of
+// exactly N, and a run with no partner is literal. Same rule as
+// mask_code_spans in crates/vault/src/prose.rs.
+function maskCodeSpans(line) {
+    if (!line.includes('`')) return line;
+    const runAt = (i) => { let n = 0; while (line[i + n] === '`') n++; return n; };
+    let out = '';
+    let i = 0;
+    while (i < line.length) {
+        if (line[i] !== '`') { out += line[i++]; continue; }
+        const open = runAt(i);
+        let j = i + open;
+        let end = -1;
+        while (j < line.length) {
+            if (line[j] !== '`') { j++; continue; }
+            const run = runAt(j);
+            if (run === open) { end = j + run; break; }
+            j += run;
+        }
+        if (end < 0) { out += line.slice(i, i + open); i += open; continue; }
+        out += '\u001a'.repeat(end - i);
+        i = end;
+    }
+    return out;
+}
+
+// The prose of a note, line by line, code spans masked: what links are read
+// from. Frontmatter and fenced code are not prose. Same walk as prose_lines in
+// crates/vault/src/prose.rs (split_frontmatter in index.rs for the top).
+function proseLines(text) {
+    const src = String(text || '').replace(/^\ufeff/, '');
+    const lines = src.split('\n').map((l) => l.replace(/\r$/, ''));
+    let i = 0;
+    if (/^---\r?\n/.test(src)) {
+        const close = lines.findIndex((l, k) => k > 0 && /^(---|\.\.\.)$/.test(l.trimEnd()));
+        if (close > 0) i = close + 1;
+    }
+    const out = [];
+    let fence = null;
+    for (; i < lines.length; i++) {
+        const line = lines[i];
+        if (fence) { if (fenceCloses(line, fence)) fence = null; continue; }
+        fence = fenceOpen(line);
+        if (fence) continue;
+        out.push(maskCodeSpans(line));
+    }
+    return out;
+}
+
+// The link targets in a note's prose, as written: [[Note]], [[Note#Heading]],
+// [[Note|alias]] and [[Note#Heading|alias]] all name "Note". Links inside
+// code or frontmatter are not links (extract_links in index.rs agrees).
 function wikiLinks(text) {
     const out = [];
-    const src = String(text || '');
-    let cursor = 0;
-    for (;;) {
-        const open = src.indexOf('[[', cursor);
-        if (open < 0) break;
-        const close = src.indexOf(']]', open + 2);
-        if (close < 0) break;
-        const name = src.slice(open + 2, close).split(/[|#]/)[0].trim();
-        if (name) out.push(name);
-        cursor = close + 2;
+    for (const src of proseLines(text)) {
+        let cursor = 0;
+        for (;;) {
+            const open = src.indexOf('[[', cursor);
+            if (open < 0) break;
+            const close = src.indexOf(']]', open + 2);
+            if (close < 0) break;
+            const name = src.slice(open + 2, close).split(/[|#]/)[0].trim();
+            if (name) out.push(name);
+            cursor = close + 2;
+        }
     }
     return out;
 }
