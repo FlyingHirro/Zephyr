@@ -1,5 +1,5 @@
 {
-  "about": "One vault, one set of links, one expected answer. Rust (lib.rs), the Python harness and the page (qol.js) are each tested against this file, so a link resolves the same way in the preview, the Links panel, the graph, backlinks and the CLI.",
+  "about": "One vault, one set of links, one expected answer. Rust (the vault crate) and the page (qol.js) are each tested against this file, so a link resolves the same way in the preview, the Links panel, the graph, backlinks and the CLI.",
   "files": [
     "Alpha.md",
     "Gamma.md",

@@ -2,7 +2,7 @@
 // exactly as the backend sent it (a conflict is a result, not an error), and a
 // failure always arrives as an IpcError carrying the backend's own words and the
 // command that failed, whether the bridge rejected with a string (Tauri) or an
-// Error (the dev harness).
+// Error (the dev server's stub).
 // Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,8 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/core/ipc.js', import.meta.url)), 'utf8');
 globalThis.window = globalThis;
-new Function(src)();
-const { create, IpcError, errorText } = globalThis.ZephyrIpc;
+const { create, IpcError, errorText } = await import(new URL('../src/core/ipc.js', import.meta.url));
 
 const bridge = (impl) => ({ core: { invoke: impl } });
 
@@ -51,7 +50,7 @@ test('a string rejection (Tauri) becomes an IpcError with the backend text', asy
     });
 });
 
-test('an Error rejection (the harness) reads exactly the same', async () => {
+test('an Error rejection (the dev server stub) reads exactly the same', async () => {
     const invoke = create(bridge(async () => { throw new Error('Refused: /x is outside the open vault'); }));
     await assert.rejects(invoke('read_asset', { path: '/x' }), (e) => {
         assert.equal(`${e}`, 'Refused: /x is outside the open vault');

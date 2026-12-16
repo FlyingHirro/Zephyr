@@ -3,10 +3,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 globalThis.window = {};
-// qol.js loads first: markdown.js borrows ZephyrQol.slug for heading anchors.
-await import(new URL('../src/qol.js', import.meta.url));
-await import(new URL('../src/markdown.js', import.meta.url));
-const M = globalThis.window.ZephyrMarkdown;
+// markdown.js imports qol.js itself (Q.slug for heading anchors).
+const M = await import(new URL('../src/markdown.js', import.meta.url));
 
 function check(label, condition, detail) {
   test(label, () => { assert.ok(condition, detail ? `${label} -> ${detail}` : label); });
@@ -146,6 +144,7 @@ check('kanban embed renders a board', boardHtml.includes('embed-board') && board
 check('kanban has all five columns', (boardHtml.match(/class="board-col/g) || []).length === 5, String((boardHtml.match(/class="board-col/g) || []).length));
 check('kanban cards keep their text', boardHtml.includes('ship the table') && boardHtml.includes('write the parser'));
 check('kanban shows the due date', boardHtml.includes('2099-05-06'));
+check('kanban shows the due date once', boardHtml.split('2099-05-06').length - 1 === 1, boardHtml);
 check('kanban marks a finished card', boardHtml.includes('board-card done'));
 check('kanban counts each column', /class="board-count">\d+</.test(boardHtml), boardHtml.slice(0, 200));
 check('an undated line is still a card', boardHtml.includes('plain line'));
@@ -156,8 +155,67 @@ check('calendar renders month grids', calHtml.includes('embed-cal') && calHtml.i
 check('calendar shows both months', calHtml.includes('data-month="2099-05"') && calHtml.includes('data-month="2099-11"'));
 check('calendar marks the days that have a task', calHtml.includes('cal-has') && calHtml.includes('thing') && calHtml.includes('other'));
 check('calendar drops undated tasks', !calHtml.includes('no date'));
+check('a day cell does not repeat its own date', !calHtml.includes('2099-05-06</span>') && calHtml.includes('>thing</span>'), calHtml);
 check('calendar marks finished tasks', calHtml.includes('cal-task done'));
 check('calendar fills a whole month of day cells', (calHtml.match(/class="cal-day( cal-\w+)?"/g) || []).length >= 42, String((calHtml.match(/class="cal-day/g) || []).length));
 check('calendar escapes task text', !M.parse('```calendar\n- [ ] <b>bold</b> 📅 2099-05-06\n```').includes('<b>'));
 
 
+
+// tests/fixtures/frontmatter.json: the preview's chips read frontmatter as the
+// table (Rust, YAML) does. Valid YAML as YAML, anything else folded by line.
+{
+  const { readFileSync } = await import('node:fs');
+  const fixture = JSON.parse(readFileSync(new URL('./fixtures/frontmatter.json', import.meta.url), 'utf8'));
+  for (const c of fixture.cases) {
+    test(`frontmatter: ${c.why}`, () => {
+      const fm = M.readFrontmatter(c.frontmatter);
+      assert.equal(fm.yaml, c.yaml, 'read as YAML?');
+      assert.deepEqual(M.frontmatterFields(fm), c.fields);
+      assert.deepEqual([...new Set(M.frontmatterTags(fm))].sort(), c.tags);
+      // And the chips the preview draws say the same.
+      const html = M.parse(`---\n${c.frontmatter}---\nbody`);
+      for (const tag of c.tags) assert.ok(html.includes(`data-tag="${tag}"`), `chip for ${tag}: ${html}`);
+    });
+  }
+}
+
+// tests/fixtures/notes/Project plan.md: a note shaped like real ones, with
+// multiline YAML, a table, nested lists with tasks, a fence inside a fence, a
+// callout, raw HTML and links with titles. The index reads the same note
+// (crates/vault/src/tests.rs).
+{
+  const { readFileSync } = await import('node:fs');
+  const note = readFileSync(new URL('./fixtures/notes/Project plan.md', import.meta.url), 'utf8');
+  const html = M.parse(note);
+  const lineOf = (text) => note.split('\n').findIndex((l) => l.includes(text)) + 1;
+  const between = (from, to) => html.slice(html.indexOf(from), html.indexOf(to, html.indexOf(from)));
+
+  check('complex: a fence inside a longer fence stays code',
+    html.includes('<pre><code class="lang-markdown">') && !html.includes('data-note="Not a link"')
+      && !html.includes('data-tag="not-a-tag"') && html.includes('const s = &quot;[[Not a link]]&quot;; // #not-a-tag'), html);
+  check('complex: a task inside a fence is not a task', !/data-line="\d+"><span class="task-box "><\/span>not a task/.test(html));
+  check('complex: table alignment from the delimiter row',
+    html.includes('<th style="text-align:left">Area</th><th style="text-align:center">Owner</th><th style="text-align:right">Notes</th>'), html);
+  check('complex: a pipe in code or escaped does not split a cell',
+    /<tr><td[^>]*>Index<\/td><td[^>]*>Ada<\/td><td[^>]*>uses <code>a\|b<\/code> and \| pipes<\/td><\/tr>/.test(html), html);
+  check('complex: a nested list stays inside its item',
+    /<ol><li>Design<ul>/.test(html) && /Review with .*?<ol><li>nested ordered<\/li><li>second<\/li><\/ol><\/li><\/ul><\/li><li>Build/.test(html), html);
+  check('complex: a nested task reports its own line',
+    html.includes(`data-line="${lineOf('Draft [[RFC 12]]')}"`) && html.includes(`data-line="${lineOf('Review with')}"`), html);
+  check('complex: a paragraph indented under an item belongs to it',
+    /<li>Build<ul>.*?Ship.*?<\/ul><p>A paragraph that belongs to item 2.<\/p><\/li><\/ol>/.test(between('<li>Build', '</ol>') + '</ol>'), between('<li>Build', '</ol>'));
+  check('complex: a link title is a title, not part of the address',
+    html.includes('<a href="https://example.com" title="Title">ok</a>'), html);
+  check('complex: a dropped javascript: link leaves its label and nothing else',
+    html.includes(' and bad and ') && !html.includes('javascript'), html);
+  check('complex: raw HTML is shown, never run', html.includes('&lt;script&gt;alert(1)&lt;/script&gt;') && !html.includes('<script'));
+}
+check('table: an unclosed backtick does not swallow the row',
+  /<td>a `b<\/td><td>c<\/td>/.test(M.parse('| x | y |\n|---|---|\n| a `b | c |')), M.parse('| x | y |\n|---|---|\n| a `b | c |'));
+check('a block inside an item or a quote is never frontmatter',
+  !M.parse('- item\n  ---\n  a: b\n  ---\n').includes('class="frontmatter"')
+    && !M.parse('> ---\n> a: b\n> ---\n').includes('class="frontmatter"'),
+  M.parse('> ---\n> a: b\n> ---\n'));
+check('items that drift by a space or two stay one list',
+  M.parse('- a\n - b\n  - c\n - d\n') === '<ul><li>a</li><li>b</li><li>c</li><li>d</li></ul>', M.parse('- a\n - b\n  - c\n - d\n'));

@@ -6,13 +6,12 @@ use super::*;
 use std::path::PathBuf;
 
 fn temp_vault(tag: &str) -> PathBuf {
-let dir = std::env::temp_dir().join(format!("zephyr-vault-test-{tag}-{}-{}", now_ms(), std::process::id()));
-fs::create_dir_all(&dir).unwrap();
-dir
+    let dir = std::env::temp_dir().join(format!("zephyr-vault-test-{tag}-{}-{}", now_ms(), std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
-/// tests/fixtures/link-resolution.json: the same answers the page (qol.js) and
-/// the Python harness give.
+/// tests/fixtures/link-resolution.json: the same answers the page (qol.js) gives.
 #[test]
 fn links_resolve_like_the_page_and_the_harness() {
     let fixture: serde_json::Value =
@@ -26,12 +25,14 @@ fn links_resolve_like_the_page_and_the_harness() {
         let got = table.resolve(link);
         let want = case["path"].as_str().map(abs);
         assert_eq!(got.path, want, "link {link:?}: {}", case["why"]);
-        let candidates: Vec<String> = case["candidates"].as_array().unwrap().iter().map(|c| abs(c.as_str().unwrap())).collect();
+        let candidates: Vec<String> =
+            case["candidates"].as_array().unwrap().iter().map(|c| abs(c.as_str().unwrap())).collect();
         assert_eq!(got.candidates, candidates, "candidates for {link:?}");
     }
     assert_eq!(table.resolve(&abs("Projects/Gamma.md")).path, Some(abs("Projects/Gamma.md")));
     for case in fixture["extract"].as_array().unwrap() {
-        let want: Vec<String> = case["links"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+        let want: Vec<String> =
+            case["links"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
         assert_eq!(extract_links(case["text"].as_str().unwrap()), want, "{}", case["text"]);
     }
 }
@@ -80,8 +81,31 @@ fn shared_text_rules_hold() {
         let got = line_body(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize);
         assert_eq!(got, opt(&c["expect"]), "line {} of {:?}", c["line"], c["content"]);
     }
+    let strings = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+    };
+    for c in f["dates"].as_array().unwrap() {
+        let raw = c["raw"].as_str().unwrap();
+        let want = c["valid"].as_bool().unwrap().then(|| raw.to_string());
+        assert_eq!(valid_date(raw), want, "valid_date({raw:?})");
+        assert_eq!(extract_due(&format!("call 📅 {raw} soon")), want, "due date of {raw:?}");
+    }
+    for c in f["prose"].as_array().unwrap() {
+        let content = c["content"].as_str().unwrap();
+        let why = c["why"].as_str().unwrap();
+        assert_eq!(extract_headings(content), strings(&c["headings"]), "headings: {why}");
+        assert_eq!(extract_links(content), strings(&c["links"]), "links: {why}");
+        assert_eq!(extract_tags(content), strings(&c["tags"]), "tags: {why}");
+        let lines: Vec<u64> = extract_tasks(content, "n.md", "n.md").iter().map(|t| t.line as u64).collect();
+        let want: Vec<u64> = c["task_lines"].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).collect();
+        assert_eq!(lines, want, "task lines: {why}");
+    }
     for c in f["splice"].as_array().unwrap() {
-        let got = splice_line(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize, c["body"].as_str().unwrap());
+        let got = splice_line(
+            c["content"].as_str().unwrap(),
+            c["line"].as_u64().unwrap() as usize,
+            c["body"].as_str().unwrap(),
+        );
         assert_eq!(got, opt(&c["expect"]), "splice line {} of {:?}", c["line"], c["content"]);
     }
 }
@@ -112,7 +136,8 @@ fn the_cli_finds_notes_like_the_app_resolves_links() {
         if link.trim().is_empty() {
             continue; // the CLI refuses an empty name as bad usage, before any lookup
         }
-        let candidates: Vec<&str> = case["candidates"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+        let candidates: Vec<&str> =
+            case["candidates"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
         let got = get(link);
         match candidates.as_slice() {
             [] => {
@@ -147,7 +172,7 @@ fn an_injected_failure_preserves_the_old_bytes() {
         fs::write(&path, "old bytes\n").unwrap();
         let store = Store::default();
         let before = revision_of(b"old bytes\n");
-        let changes = store.changes.load(Ordering::SeqCst);
+        let changes = store.changes.current();
 
         storage::FAIL_AT.with(|f| f.set(Some(step)));
         let out = save_locked(&root, &store, &path, "new draft\n", Some(&before));
@@ -164,7 +189,7 @@ fn an_injected_failure_preserves_the_old_bytes() {
         assert!(left.is_empty(), "{step}: temporary files left behind: {left:?}");
         let kept = journal_read_at(&root, &path).unwrap().expect(step);
         assert_eq!(kept.content, "new draft\n", "{step}: the draft is journaled");
-        assert_eq!(store.changes.load(Ordering::SeqCst), changes, "{step}: a failed write is not a change");
+        assert_eq!(store.changes.current(), changes, "{step}: a failed write is not a change");
 
         let retry = save_locked(&root, &store, &path, "new draft\n", Some(&before)).unwrap();
         assert_eq!(retry.status, "saved", "{step}");
@@ -201,14 +226,19 @@ fn graph_edges_are_relations_not_mention_counts() {
     }
     let index = build_index(&root);
     // The index speaks in absolute paths; the fixture names notes by file.
-    let base = |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let base =
+        |p: &str| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
 
     let mut pairs: Vec<(String, String)> = index
         .edges
         .iter()
         .map(|e| {
             let (from, to) = (base(&e.from), base(&e.to));
-            if from < to { (from, to) } else { (to, from) }
+            if from < to {
+                (from, to)
+            } else {
+                (to, from)
+            }
         })
         .collect();
     pairs.sort();
@@ -219,7 +249,11 @@ fn graph_edges_are_relations_not_mention_counts() {
         .map(|e| {
             let a = e[0].as_str().unwrap().to_string();
             let b = e[1].as_str().unwrap().to_string();
-            if a < b { (a, b) } else { (b, a) }
+            if a < b {
+                (a, b)
+            } else {
+                (b, a)
+            }
         })
         .collect();
     want.sort();
@@ -232,14 +266,10 @@ fn graph_edges_are_relations_not_mention_counts() {
     }
     for (target, sources) in fixture["expect"]["backlinks"].as_object().unwrap() {
         let key = root.join(target).to_string_lossy().to_string();
-        let mut got: Vec<String> = index.backlinks.get(&key).unwrap().iter().map(|p| base(p)).collect();
+        let mut got: Vec<String> = index.backlinks.get(key.as_str()).unwrap().iter().map(|p| base(p)).collect();
         got.sort();
-        let mut want: Vec<String> = sources
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s.as_str().unwrap().to_string())
-            .collect();
+        let mut want: Vec<String> =
+            sources.as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
         want.sort();
         assert_eq!(got, want, "backlinks of {target} name the same note twice");
     }
@@ -250,5 +280,220 @@ fn graph_edges_are_relations_not_mention_counts() {
         assert!(!ghost.resolved, "{name} should be an unresolved node");
         assert_eq!(ghost.degree, count.as_u64().unwrap() as usize, "ghost {name} counted per mention");
     }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// Everything the page sees of an index, minus the fields that differ between
+/// two builds of the same vault by design (when, how long, against which count).
+fn canonical(index: &VaultIndex) -> serde_json::Value {
+    let mut v = serde_json::to_value(index).unwrap();
+    let obj = v.as_object_mut().unwrap();
+    obj.remove("generated_ms");
+    obj.remove("generation");
+    obj["stats"].as_object_mut().unwrap().remove("rebuild_ms");
+    v
+}
+
+/// A small deterministic generator, so a failing sequence can be replayed.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[(self.next() % items.len() as u64) as usize]
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.next() % 100 < percent
+    }
+}
+
+const NAMES: [&str; 9] = [
+    "Alpha.md",
+    "Beta.md",
+    "Gamma.md",
+    "sub/Gamma.md",
+    "sub/Delta.md",
+    "Echo.md",
+    "deep/x/Foxtrot.md",
+    "Gamma 2.md",
+    "sub/Alpha.md",
+];
+
+fn random_note(rng: &mut Rng) -> String {
+    let links = [
+        "Alpha",
+        "Beta",
+        "Gamma",
+        "sub/Gamma",
+        "Delta",
+        "Echo",
+        "Foxtrot",
+        "Missing",
+        "missing",
+        "Nowhere",
+        "x/Foxtrot",
+        "Alpha.md",
+    ];
+    let tags = ["#one", "#two", "#Two", "#three/sub", "#123"];
+    let mut out = String::new();
+    if rng.chance(40) {
+        out.push_str(&format!("---\ntags: [{}, four]\nstatus: draft\n---\n", rng.pick(&["five", "one", "six"])));
+    }
+    let lines = 1 + rng.next() % 6;
+    for _ in 0..lines {
+        match rng.next() % 5 {
+            0 => out.push_str(&format!("See [[{}]] and [[{}|alias]].\n", rng.pick(&links), rng.pick(&links))),
+            1 => out.push_str(&format!("- [{}] task {} {}\n", rng.pick(&[" ", "x"]), rng.next() % 9, rng.pick(&tags))),
+            2 => out.push_str(&format!("# Heading {}\n", rng.next() % 4)),
+            3 => out.push_str(&format!("words {} {}\n", rng.pick(&tags), rng.next() % 100)),
+            _ => out.push_str(&format!("[[{}#Part]] `[[Code]]`\n", rng.pick(&links))),
+        }
+    }
+    out
+}
+
+fn write_note(root: &Path, rel: &str, text: &str) -> PathBuf {
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// P4.1: an index updated in place from the paths that changed is the index a full
+/// scan builds — files, graph, backlinks, ghosts, tasks, tags and stats alike — and
+/// it stays fresh to the probe. Edits, creates, deletes, renames, files that are
+/// not notes and files in ignored folders, in random order.
+#[test]
+fn an_incremental_update_equals_a_full_build() {
+    let root = temp_vault("incremental");
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    for rel in &NAMES[..6] {
+        write_note(&root, rel, &random_note(&mut rng));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut index = build_index_at(&root, 0);
+    let mut generation = 0;
+    for step in 0..400 {
+        let mut changed = Vec::new();
+        let ops = 1 + rng.next() % 3;
+        for _ in 0..ops {
+            let rel = *rng.pick(&NAMES);
+            let path = root.join(rel);
+            match rng.next() % 10 {
+                0..=4 => changed.push(write_note(&root, rel, &random_note(&mut rng))),
+                5 | 6 => {
+                    if path.exists() {
+                        fs::remove_file(&path).unwrap();
+                    }
+                    changed.push(path);
+                }
+                7 => {
+                    let to = root.join(rng.pick(&NAMES));
+                    if path.exists() && !to.exists() {
+                        fs::create_dir_all(to.parent().unwrap()).unwrap();
+                        fs::rename(&path, &to).unwrap();
+                    }
+                    changed.push(path);
+                    changed.push(to);
+                }
+                8 => changed.push(write_note(&root, ".trash/Old.md", &random_note(&mut rng))),
+                _ => changed.push(write_note(&root, &format!("{}.canvas", rel), "{}")),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        generation += 1;
+        index = apply_changes(&index, &root, &changed, generation).unwrap_or_else(|| panic!("step {step}: no update"));
+        let full = build_index_at(&root, generation);
+        assert_eq!(canonical(&index), canonical(&full), "step {step}: {changed:?}");
+        assert_eq!(index.snapshot, full.snapshot, "step {step}: snapshot");
+        assert!(is_fresh(&root, &index), "step {step}: the updated index is fresh");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// tests/fixtures/frontmatter.json: frontmatter read as YAML where it is YAML (the
+/// expected values come from an independent YAML parser), folded by line where
+/// it is not, and the same as the preview's chips (markdown.js) in both cases.
+#[test]
+fn frontmatter_reads_like_yaml_and_the_preview() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/frontmatter.json")).unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let why = case["why"].as_str().unwrap();
+        let text = case["frontmatter"].as_str().unwrap();
+        let fm = read_frontmatter(text);
+        assert_eq!(fm.yaml, case["yaml"].as_bool().unwrap(), "{why}: read as YAML?");
+        let want: Vec<(String, String)> = case["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| (f[0].as_str().unwrap().to_string(), f[1].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(fm.fields(), want, "{why}");
+        let mut tags = frontmatter_tags(text);
+        tags.sort();
+        tags.dedup();
+        let want: Vec<String> =
+            case["tags"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_string()).collect();
+        assert_eq!(tags, want, "{why}: tags");
+    }
+}
+
+/// An alias is never expanded: a "billion laughs" block costs nothing, and the
+/// alias reads as empty.
+#[test]
+fn frontmatter_aliases_are_not_expanded() {
+    let mut bomb = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+    for (i, name) in "bcdefghij".chars().enumerate() {
+        let prev = (b'a' + i as u8) as char;
+        bomb.push_str(&format!("{name}: &{name} [*{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}, *{prev}]\n"));
+    }
+    let started = Instant::now();
+    let fm = read_frontmatter(&bomb);
+    assert!(fm.yaml);
+    assert!(started.elapsed().as_millis() < 500, "an alias was expanded");
+    assert_eq!(fm.fields()[1], ("b".to_string(), String::new()));
+}
+
+/// tests/fixtures/notes/Project plan.md, a note shaped like real ones, as the
+/// index reads it: links, headings, tasks and tags from prose only (never from
+/// the fence inside a fence, or a code span), nested tasks at their own lines,
+/// and its multiline YAML as fields.
+#[test]
+fn a_complex_note_indexes_like_it_reads() {
+    let note = include_str!("../../../../tests/fixtures/notes/Project plan.md");
+    let root = temp_vault("complex-note");
+    let path = root.join("Project plan.md");
+    fs::write(&path, note).unwrap();
+    let meta = scan_note(&path).unwrap();
+    assert_eq!(meta.links, vec!["Grace", "Specs", "RFC 12", "Callout Link"]);
+    assert_eq!(meta.headings, vec!["Q3 plan", "Tasks"]);
+    assert_eq!(meta.tags, vec!["project", "search", "team/search"]);
+    let line_of = |text: &str| note.lines().position(|l| l.contains(text)).unwrap() + 1;
+    let tasks: Vec<(usize, &str, bool, Option<&str>)> =
+        meta.tasks.iter().map(|t| (t.line, t.text.as_str(), t.done, t.due.as_deref())).collect();
+    assert_eq!(
+        tasks,
+        vec![
+            (line_of("Draft [[RFC 12]]"), "Draft [[RFC 12]] 📅 2026-07-01", false, Some("2026-07-01")),
+            (line_of("Review with"), "Review with #team/search", true, None),
+            (line_of("- [ ] Ship"), "Ship", false, None),
+        ]
+    );
+    let fm = read_frontmatter(meta.frontmatter.as_deref().unwrap());
+    assert!(fm.yaml);
+    assert_eq!(
+        fm.fields(),
+        vec![
+            ("title".to_string(), "Q3 plan: search rewrite".to_string()),
+            ("status".to_string(), "active".to_string()),
+            ("owners".to_string(), "Ada, Grace".to_string()),
+            ("summary".to_string(), "Replace the search backend.\nKeep the API stable.".to_string()),
+        ]
+    );
     fs::remove_dir_all(&root).ok();
 }

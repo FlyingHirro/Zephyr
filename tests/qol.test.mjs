@@ -7,8 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
 globalThis.window = {};
-new Function(src)();
-const Q = globalThis.window.ZephyrQol;
+const Q = await import(new URL('../src/qol.js', import.meta.url));
 
 // The condition is evaluated where the check is written, so a probe that mutates
 // state between checks keeps its meaning when node:test runs the bodies later.
@@ -46,6 +45,26 @@ const heads = Q.outline(doc);
 check('frontmatter is skipped', heads[0].text === 'Top' && heads[0].line === 5, JSON.stringify(heads[0]));
 check('code fences are skipped', heads.length === 3 && !heads.some(h => h.text === 'not a heading'), JSON.stringify(heads));
 check('levels and ids', heads[1].level === 2 && heads[1].id === 'second' && heads[2].line === 12, JSON.stringify(heads[2]));
+// The outline reads prose the way the vault crate's index does: the shared cases
+// in tests/fixtures/text-rules.json ("prose") give the same headings here.
+const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
+for (const c of textRules.prose) {
+    const got = Q.outline(c.content).map((h) => h.text);
+    check(`outline skips code and frontmatter like the index: ${c.why}`,
+        JSON.stringify(got) === JSON.stringify(c.headings), JSON.stringify(got));
+    // The Links panel reads links the way extract_links does.
+    const links = Q.wikiLinks(c.content);
+    check(`wiki-links skip code and frontmatter like the index: ${c.why}`,
+        JSON.stringify(links) === JSON.stringify(c.links), JSON.stringify(links));
+}
+{
+    const note = readFileSync(fileURLToPath(new URL('./fixtures/notes/Project plan.md', import.meta.url)), 'utf8');
+    const links = Q.wikiLinks(note);
+    check('the complex note links where the index says it does',
+        JSON.stringify(links) === JSON.stringify(['Grace', 'Specs', 'RFC 12', 'Callout Link']), JSON.stringify(links));
+}
+check('outline line numbers count the fenced lines it skipped',
+    Q.outline('~~~\n# no\n~~~\n# yes').map((h) => h.line).join() === '4');
 check('outline caps its length', Q.outline('# a\n'.repeat(300), 50).length === 50);
 
 // ---------- fuzzy matching ----------
@@ -57,6 +76,26 @@ check('subsequence still matches', sub && sub.marks.length === 3, JSON.stringify
 check('impossible query is null', Q.fuzzy('zzz', 'Alpha Project') === null);
 check('empty query matches everything', Q.fuzzy('', 'anything').score === 1);
 check('prefix beats a late direct hit', Q.fuzzy('note', 'note one').score > Q.fuzzy('note', 'the note').score);
+
+// ---------- the editor's minimal change ----------
+// `editor.value = text` becomes one undoable edit: the span that differs.
+{
+    const apply = (a, c) => a.slice(0, c.from) + c.insert + a.slice(c.to);
+    const cases = [
+        ['', ''], ['', 'abc'], ['abc', ''], ['abc', 'abc'], ['- milk', '- milk\n- '],
+        ['one two three', 'one TWO three'], ['aaaa', 'aa'], ['aa', 'aaaa'], ['abcabc', 'abc'],
+        ['x**word**y', 'xwordy'], ['\u{1F600}a', '\u{1F601}a'], ['a\u{1F600}', 'a\u{1F601}'],
+    ];
+    for (const [a, b] of cases) {
+        const c = Q.textChange(a, b);
+        check(`textChange ${JSON.stringify(a)} -> ${JSON.stringify(b)} rebuilds the new text`, apply(a, c) === b, JSON.stringify(c));
+    }
+    const c = Q.textChange('one two three', 'one TWO three');
+    check('textChange touches only what differs', c.from === 4 && c.to === 7 && c.insert === 'TWO', JSON.stringify(c));
+    check('textChange of equal texts is empty', (({ from, to, insert }) => from === to && insert === '')(Q.textChange('same', 'same')));
+    const pair = Q.textChange('\u{1F600}', '\u{1F601}');
+    check('textChange never splits a surrogate pair', pair.from === 0 && pair.to === 2, JSON.stringify(pair));
+}
 
 // ---------- find and replace ----------
 
@@ -93,7 +132,6 @@ check('caretPosition clamps past the end', Q.caretPosition(text, 999).line === 3
 check('lineOffset walks to the requested line', Q.lineOffset(text, 3) === 11 && Q.lineOffset(text, 1) === 0);
 check('lineOffset past the last line is the end', Q.lineOffset(text, 9) === 16, String(Q.lineOffset(text, 9)));
 check('selectionWords counts the selection', Q.selectionWords(' three words here ') === 3);
-check('scrollTopForLine keeps the line in view', Q.scrollTopForLine(40, 20, 500, 26) > 0 && Q.scrollTopForLine(1, 20, 500, 26) === 0);
 
 const bolded = Q.wrap('say hi', 4, 6, '**', '**');
 check('wrap marks the selection', bolded.text === 'say **hi**', bolded.text);
@@ -317,14 +355,32 @@ check('folder colours and suggestions default to on',
 // ---------- the wiring must match the markup it drives ----------
 
 const html = readFileSync(fileURLToPath(new URL('../src/index.html', import.meta.url)), 'utf8');
-const appSrc = readFileSync(fileURLToPath(new URL('../src/app.js', import.meta.url)), 'utf8');
+// The app is src/main.js plus the modules under src/app/; the checks below read
+// them as one text, the way they once read the single app.js.
+const appDir = fileURLToPath(new URL('../src/app/', import.meta.url));
+const appModules = readdirSync(appDir).filter((f) => f.endsWith('.js')).sort();
+const mainSrc = readFileSync(fileURLToPath(new URL('../src/main.js', import.meta.url)), 'utf8');
+const appSrc = [mainSrc, ...appModules.map((f) => readFileSync(appDir + f, 'utf8'))].join('\n');
 const css = readFileSync(fileURLToPath(new URL('../src/style.css', import.meta.url)), 'utf8');
 
 const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const reached = [...new Set([...appSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
 const missing = reached.filter((id) => !ids.has(id));
-check('every id app.js reaches for exists in index.html', missing.length === 0, missing.join(' '));
-check('index.html loads qol.js before app.js', html.includes('qol.js') && html.indexOf('qol.js') < html.indexOf('app.js'));
+check('every id the app reaches for exists in index.html', missing.length === 0, missing.join(' '));
+check('index.html loads one ES module and nothing else',
+    (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="main.js"></script>'));
+check('the app imports qol.js as a module', /^import \* as Q from '\.\.\/qol\.js';$/m.test(appSrc));
+check('main.js imports every module under src/app/',
+    appModules.every((f) => mainSrc.includes(`from './app/${f}';`)), appModules.join(' '));
+for (const f of appModules) {
+    const mod = readFileSync(appDir + f, 'utf8');
+    // Wiring runs from main.js, after every module has loaded: a module's own top
+    // level only declares, so a cycle between modules can never meet a binding
+    // that is not initialised yet.
+    const loose = mod.split('\n').filter((line) => /^[a-zA-Z$_][\w$.]*(\(|\.addEventListener|\.onclick\s*=)/.test(line)
+        && !/^(import|export|function|async function|const|let|var)\b/.test(line));
+    check(`src/app/${f} only declares at its top level`, loose.length === 0, loose.join(' | '));
+}
 for (const cls of ['suggest', 'suggest-item', 'result-line', 'result-ln', 'task-jump', 'zen', 'light']) {
     check(`style.css styles .${cls}`, css.includes('.' + cls), `.${cls}`);
 }
@@ -486,11 +542,11 @@ const canvasSrc = readFileSync(fileURLToPath(new URL('../src/canvas.js', import.
 // set is dead weight: the override silently keeps the dark default instead.
 const themeKeysRead = (src) => new Set([...src.matchAll(/\btheme\.([A-Za-z]+)\b/g)].map(m => m[1]));
 
-// Body of a top-level function in app.js, by brace matching. Enough to assert
+// Body of a top-level function in the app, by brace matching. Enough to assert
 // what a function does without running it.
 function fnBody(src, name) {
     const at = src.indexOf(`function ${name}`);
-    assert.ok(at >= 0, `app.js has no function ${name}`);
+    assert.ok(at >= 0, `the app has no function ${name}`);
     const open = src.indexOf('{', at);
     let depth = 0;
     for (let j = open; j < src.length; j++) {
@@ -661,7 +717,7 @@ test('the note fills the pane instead of dropping into an implicit grid row', ()
     assert.ok(/#editor-wrapper \{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(css));
     // Without an explicit cell the editor auto-places into a second row: a strip at
     // the bottom of the pane, with the find bar and the chips floating over blank space.
-    assert.ok(/#editor \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the editor has no grid-area');
+    assert.ok(/#editor-host \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the editor has no grid-area');
     assert.ok(/#preview \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the preview has no grid-area');
     assert.ok(/#editor-wrapper\.split #preview \{[^}]*grid-area:\s*1 \/ 2/.test(css), 'split needs the preview in the second column');
     assert.ok(/#editor-wrapper\.split \{[^}]*grid-template-columns:\s*1fr 1fr/.test(css));
@@ -678,7 +734,8 @@ test('zen really strips the chrome', () => {
     const zen = fnBody(appSrc, 'toggleZen');
     assert.ok(zen.includes('prefs.zen = !prefs.zen') && zen.includes('applyChrome()'), 'toggleZen must flip the pref and repaint');
     assert.ok(/if \(prefs\.zen\) \{ toggleZen\(\); return; \}/.test(appSrc), 'Esc should leave zen');
-    assert.ok(/body\.zen #editor \{[^}]*padding: 40px max\(/.test(css), 'a wide zen window stretches the text to a wall');
+    assert.ok(/body\.zen #editor-host \{[^}]*--pad-x: max\(34px, calc\(\(100% - 860px\) \/ 2\)\)/.test(css),
+        'a wide zen window stretches the text to a wall');
 });
 
 test('Ctrl+Shift+Z reaches zen, like the button promises', () => {
@@ -882,6 +939,14 @@ test('dueDate reads the calendar token', () => {
     assert.equal(Q.dueDate('broken 📅 2026-13'), '');
 });
 
+test('taskLabel drops the date a card already shows on its own', () => {
+    assert.equal(Q.taskLabel('ship it 📅 2026-12-11'), 'ship it');
+    assert.equal(Q.taskLabel('call 📅 2026-12-11 after lunch'), 'call after lunch');
+    assert.equal(Q.taskLabel('no date here'), 'no date here');
+    // An invalid date is shown nowhere else, so it stays in the text.
+    assert.equal(Q.taskLabel('broken 📅 2026-13'), 'broken 📅 2026-13');
+});
+
 test('daySlice covers the week ahead, inclusive', () => {
     assert.ok(Q.daySlice('2026-12-18', KANBAN_DAY, 7));
     assert.ok(!Q.daySlice('2026-12-19', KANBAN_DAY, 7));
@@ -895,7 +960,7 @@ test('KANBAN_COLUMNS carries a tone for each column', () => {
 });
 
 // ---------- link resolution: the shared fixture ----------
-// The same cases run against lib.rs and the Python harness.
+// The same cases run against lib.rs (the vault crate's own test).
 
 const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/link-resolution.json', import.meta.url)), 'utf8'));
 {
@@ -904,7 +969,7 @@ const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/li
   const table = Q.linkTable(linkFixture.files.map(abs), (p) => p.slice(root.length + 1));
   for (const c of linkFixture.resolve) {
     const got = table.resolve(c.link);
-    test(`link ${JSON.stringify(c.link)} resolves like lib.rs and the harness`, () => {
+    test(`link ${JSON.stringify(c.link)} resolves like lib.rs`, () => {
       assert.equal(got.path, c.path === null ? null : abs(c.path), c.why || '');
       assert.deepEqual(got.candidates, c.candidates.map(abs));
     });

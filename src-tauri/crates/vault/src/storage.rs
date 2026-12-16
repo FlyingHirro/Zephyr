@@ -23,8 +23,7 @@ pub fn revision_of(bytes: &[u8]) -> String {
 
 pub fn read_content_at(path: &Path) -> Result<FileContent, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let content = String::from_utf8(bytes.clone())
-        .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
+    let content = String::from_utf8(bytes.clone()).map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
     Ok(FileContent {
         content,
         revision: revision_of(&bytes),
@@ -37,7 +36,9 @@ pub fn read_content_at(path: &Path) -> Result<FileContent, String> {
 
 pub fn disk_state_at(path: &Path) -> DiskState {
     match fs::read(path) {
-        Ok(bytes) => DiskState { exists: true, revision: revision_of(&bytes), bytes: bytes.len(), mtime_ms: mtime_ms(path) },
+        Ok(bytes) => {
+            DiskState { exists: true, revision: revision_of(&bytes), bytes: bytes.len(), mtime_ms: mtime_ms(path) }
+        }
         Err(_) => DiskState { exists: false, revision: String::new(), bytes: 0, mtime_ms: 0 },
     }
 }
@@ -61,7 +62,12 @@ pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
         // the user had are never simply gone.
         let backup = target
             .parent()
-            .map(|p| p.join(format!(".zephyr-old-{}", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default())))
+            .map(|p| {
+                p.join(format!(
+                    ".zephyr-old-{}",
+                    target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+                ))
+            })
             .ok_or_else(|| "No parent directory".to_string())?;
         fs::rename(target, &backup).map_err(|e| format!("could not move {} aside: {e}", target.display()))?;
         if let Err(e) = fs::rename(tmp, target) {
@@ -99,8 +105,8 @@ fn fault(_step: &'static str) -> Result<(), String> {
 /// checked again while the write gate is held, then the temp replaces it.
 pub fn write_via_temp(target: &Path, tmp: &Path, bytes: &[u8], expected: Option<&str>) -> Result<(), String> {
     fault("create")?;
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut file =
+        fs::OpenOptions::new().write(true).create_new(true).open(tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     #[cfg(unix)]
     if let Ok(mode) = target.metadata().map(|m| m.permissions()) {
         file.set_permissions(mode).map_err(|e| e.to_string())?;
@@ -149,7 +155,9 @@ pub fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 pub fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
-    let Some(file) = journal_path(vault, target) else { return Ok(()); };
+    let Some(file) = journal_path(vault, target) else {
+        return Ok(());
+    };
     if content.len() > JOURNAL_MAX_BYTES {
         return Err(format!("the draft is {} bytes (max {JOURNAL_MAX_BYTES}), too big to journal", content.len()));
     }
@@ -157,7 +165,12 @@ pub fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) 
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let entry = JournalEntry { path: target.to_string_lossy().to_string(), message: message.to_string(), saved_ms: now_ms(), content: content.to_string() };
+    let entry = JournalEntry {
+        path: target.to_string_lossy().to_string(),
+        message: message.to_string(),
+        saved_ms: now_ms(),
+        content: content.to_string(),
+    };
     let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
     // Write beside it and move in, like every other write: a half-written journal
     // entry is a recovery copy nobody can read.
@@ -178,7 +191,9 @@ pub fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) 
 }
 
 pub fn journal_read_at(vault: &Path, target: &Path) -> Result<Option<JournalEntry>, String> {
-    let Some(file) = journal_path(vault, target) else { return Ok(None); };
+    let Some(file) = journal_path(vault, target) else {
+        return Ok(None);
+    };
     if !file.exists() {
         return Ok(None);
     }
@@ -215,7 +230,13 @@ pub fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
 
 /// Save `content` over `path`. The caller must already hold `state.gate`; the
 /// version check, the temp write and the replace happen under that one lock.
-pub fn save_locked(vault: &Path, state: &Store, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
+pub fn save_locked(
+    vault: &Path,
+    state: &Store,
+    path: &Path,
+    content: &str,
+    expected: Option<&str>,
+) -> Result<WriteOutcome, String> {
     let bytes = content.as_bytes();
     let mine = revision_of(bytes);
     let disk = match fs::read(path) {
@@ -232,7 +253,10 @@ pub fn save_locked(vault: &Path, state: &Store, path: &Path, content: &str, expe
                 revision: mine,
                 disk_revision: None,
                 disk_content: None,
-                message: Some(format!("There is no file at {} anymore. Zephyr did not create one. {note}", path.display())),
+                message: Some(format!(
+                    "There is no file at {} anymore. Zephyr did not create one. {note}",
+                    path.display()
+                )),
                 bytes: bytes.len(),
                 mtime_ms: 0,
             });
@@ -248,7 +272,15 @@ pub fn save_locked(vault: &Path, state: &Store, path: &Path, content: &str, expe
     }
     if disk == bytes {
         journal_clear(vault, path);
-        return Ok(WriteOutcome { status: "saved".to_string(), revision: disk_rev.clone(), disk_revision: Some(disk_rev), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) });
+        return Ok(WriteOutcome {
+            status: "saved".to_string(),
+            revision: disk_rev.clone(),
+            disk_revision: Some(disk_rev),
+            disk_content: None,
+            message: None,
+            bytes: bytes.len(),
+            mtime_ms: mtime_ms(path),
+        });
     }
     let parent = path.parent().ok_or_else(|| "No parent directory".to_string())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -265,8 +297,16 @@ pub fn save_locked(vault: &Path, state: &Store, path: &Path, content: &str, expe
         });
     }
     journal_clear(vault, path);
-    mark_changed(&state.changes);
-    Ok(WriteOutcome { status: "saved".to_string(), revision: mine.clone(), disk_revision: Some(mine), disk_content: None, message: None, bytes: bytes.len(), mtime_ms: mtime_ms(path) })
+    mark_path_changed(&state.changes, path);
+    Ok(WriteOutcome {
+        status: "saved".to_string(),
+        revision: mine.clone(),
+        disk_revision: Some(mine),
+        disk_content: None,
+        message: None,
+        bytes: bytes.len(),
+        mtime_ms: mtime_ms(path),
+    })
 }
 
 pub fn save_at(state: &Store, path: &Path, content: &str, expected: Option<&str>) -> Result<WriteOutcome, String> {
@@ -288,7 +328,7 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
         .map_err(|e| format!("{} already exists or could not be created: {e}", path.display()))?;
     file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
     file.sync_all().map_err(|e| e.to_string())?;
-    mark_changed(&state.changes);
+    mark_path_changed(&state.changes, path);
     Ok(WriteOutcome {
         status: "created".to_string(),
         revision: revision_of(text.as_bytes()),
@@ -301,23 +341,57 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
 }
 
 /// The vault's trash folder: a deleted file is moved there rather than removed,
-/// and the index skips it, so one careless click is not a data loss.
+/// and the index skips it, so one careless click is not a data loss. The file
+/// keeps the folder it was deleted from (`Projects/Alpha.md` goes to
+/// `.trash/Projects/Alpha.md`), the way `.zephyr-journal/` mirrors the vault,
+/// so two notes with the same name in different folders stay told apart. A name
+/// already in the trash is never overwritten: the newcomer becomes `Alpha.md~2`.
 pub fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .ok_or_else(|| "No file name".to_string())?;
-    let dir = vault.join(".trash");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let mut target = dir.join(&name);
-    let mut n = 2;
-    while target.exists() {
-        if n > 100 {
-            return Err(format!("too many files already named {name} in .trash"));
-        }
-        target = dir.join(format!("{name}~{n}"));
-        n += 1;
+    let rel = path.strip_prefix(vault).map_err(|_| format!("{} is not inside the vault", path.display()))?;
+    if rel.components().next().is_some_and(|c| c.as_os_str() == TRASH_DIR) {
+        return Err(format!("{} is already in the trash", path.display()));
     }
-    fs::rename(path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(target)
+    let name = rel.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| "No file name".to_string())?;
+    let dir = match rel.parent() {
+        Some(parent) => vault.join(TRASH_DIR).join(parent),
+        None => vault.join(TRASH_DIR),
+    };
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for n in 1..=100 {
+        let target = if n == 1 { dir.join(&name) } else { dir.join(format!("{name}~{n}")) };
+        match move_no_clobber(path, &target) {
+            Ok(()) => return Ok(target),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    Err(format!("too many files already named {name} in {}", dir.display()))
+}
+
+/// Move a file to `to` only if nothing is there, decided by the filesystem in
+/// one step rather than by an `exists()` check a moment earlier: a hard link
+/// fails with `AlreadyExists` on an occupied name, and the original is removed
+/// only once the link is in place. Where hard links are not available (another
+/// volume, FAT, some network shares) it falls back to a checked rename.
+pub fn move_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+    let taken = || std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} exists", to.display()));
+    let meta = fs::symlink_metadata(from)?;
+    if meta.is_file() {
+        match fs::hard_link(from, to) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(from) {
+                    // Leave things as they were rather than with two names.
+                    let _ = fs::remove_file(to);
+                    return Err(e);
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Err(taken());
+    }
+    fs::rename(from, to)
 }

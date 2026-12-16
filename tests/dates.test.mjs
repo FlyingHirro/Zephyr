@@ -10,8 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
 globalThis.window = {};
-new Function(src)();
-const Q = globalThis.window.ZephyrQol;
+const Q = await import(new URL('../src/qol.js', import.meta.url));
 
 function inZone(tz, fn) {
   const before = process.env.TZ;
@@ -85,3 +84,13 @@ test('a card dropped back into its own column changes nothing', () => {
 test('a column the board does not have changes nothing', () => {
   assert.equal(Q.boardMove(task('Ship'), 'someday', DAY), null);
 });
+
+// tests/fixtures/text-rules.json ("dates"): a due date is a real calendar day, the
+// same rule the vault crate's valid_date applies, so an embed board and the hub
+// never disagree about 2026-02-30.
+const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
+for (const c of textRules.dates) {
+  test(`dueDate reads ${JSON.stringify(c.raw)} as ${c.valid ? 'a date' : 'no date'}`, () => {
+    assert.equal(Q.dueDate(`call \u{1F4C5} ${c.raw} soon`), c.valid ? c.raw : '');
+  });
+}

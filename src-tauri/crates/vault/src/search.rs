@@ -22,10 +22,7 @@ pub fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> 
     }
     let needle = query.to_lowercase();
     let files = collect_md_files(root);
-    let workers = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(1, 8);
+    let workers = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
     let chunk = files.len().div_ceil(workers).max(1);
 
     let mut handles = Vec::new();
@@ -44,27 +41,16 @@ pub fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> 
                     if line.to_lowercase().contains(&needle) {
                         score += 1;
                         if matches.len() < MAX_MATCHES_PER_FILE {
-                            matches.push(Match {
-                                line: i + 1,
-                                text: line.trim().chars().take(160).collect(),
-                            });
+                            matches.push(Match { line: i + 1, text: line.trim().chars().take(160).collect() });
                         }
                     }
                 }
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 if name.to_lowercase().contains(&needle) {
                     score += 20;
                 }
                 if score > 0 {
-                    hits.push(SearchResult {
-                        file: path.to_string_lossy().to_string(),
-                        name,
-                        score,
-                        matches,
-                    });
+                    hits.push(SearchResult { file: path.to_string_lossy().to_string(), name, score, matches });
                 }
             }
             hits

@@ -18,15 +18,23 @@ use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
+pub mod changes;
 pub mod cli;
+pub mod frontmatter;
+pub mod incremental;
 pub mod index;
+pub mod prose;
 pub mod search;
 pub mod storage;
 pub mod tasks;
 #[cfg(test)]
 mod tests;
 
+pub use changes::*;
+pub use frontmatter::*;
+pub use incremental::*;
 pub use index::*;
+pub use prose::*;
 pub use search::*;
 pub use storage::*;
 pub use tasks::*;
@@ -43,12 +51,18 @@ pub struct Store {
     // Shared, not copied: a warm hit hands out the same index instead of deep-cloning
     // 1200 notes, their links and the backlink maps on every refresh.
     pub cache: Mutex<Option<Arc<VaultIndex>>>,
-    /// The vault's change counter. Every Zephyr write, rename, delete and every
-    /// watcher event moves it; an index remembers the value it was built against,
-    /// so a change that lands during a scan is never cleared by that scan finishing.
-    /// Shared with the watcher's callback, which bumps it the moment a change
-    /// arrives instead of after the debounce.
-    pub changes: Arc<AtomicU64>,
+    /// The vault's change counter and the paths behind it (see changes.rs). Every
+    /// Zephyr write, rename, delete and every watcher event moves it; an index
+    /// remembers the value it was built against, so a change that lands during a
+    /// scan is never cleared by that scan finishing, and the next request applies
+    /// just the paths logged since. Shared with the watcher's callback, which logs
+    /// a change the moment it arrives instead of after the debounce.
+    pub changes: Arc<Changes>,
+    /// The folder a watcher feeds the change log from, and when (ms) it started.
+    /// Only for an index scanned after that is the log known to hold every
+    /// change since, so an update from it is trusted without a stat walk; without
+    /// a watcher (zephyr-cli) the walk still runs.
+    pub watched: Mutex<Option<(PathBuf, u64)>>,
     /// Every Zephyr write goes through this gate, so two saves of one file cannot
     /// interleave and a version check cannot be undercut by a concurrent write.
     pub gate: Mutex<()>,
@@ -60,8 +74,10 @@ pub struct Store {
 // .zephyr-journal holds drafts Zephyr could not write (see save_locked). None of
 // these are vault content, so the index and the file tree skip them.
 pub const JOURNAL_DIR: &str = ".zephyr-journal";
+/// Deleted files, in the folders they were deleted from (see storage::move_to_trash).
+pub const TRASH_DIR: &str = ".trash";
 
-pub const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", ".trash", ".attachments", JOURNAL_DIR];
+pub const IGNORED_DIRS: [&str; 6] = ["node_modules", ".git", ".obsidian", TRASH_DIR, ".attachments", JOURNAL_DIR];
 
 pub const MAX_SEARCH_FILES: usize = 60;
 
@@ -78,7 +94,7 @@ pub const MAX_CONFLICT_PREVIEW: usize = 200_000;
 
 pub const CONFLICT: &str = "conflict";
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 pub struct NoteMeta {
     pub path: String,
     pub name: String,
@@ -90,10 +106,18 @@ pub struct NoteMeta {
     pub headings: Vec<String>,
     /// Lowercased, sorted, deduplicated: frontmatter `tags:` plus inline #tags.
     pub tags: Vec<String>,
+    /// The YAML block, kept from the one read the index makes, so the metadata
+    /// table does not read the vault a second time. Backend-only.
+    #[serde(skip)]
+    pub frontmatter: Option<String>,
+    /// This note's tasks; the index's `tasks` is these, note after note.
+    #[serde(skip)]
+    pub tasks: Vec<Arc<TaskItem>>,
 }
 
 /// A file as the freshness probe sees it: path, mtime in ms, length in bytes.
-pub type FileStamp = (String, u64, u64);
+/// The path is shared: an incremental update copies the snapshot, not its paths.
+pub type FileStamp = (Arc<str>, u64, u64);
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct TagCount {
@@ -158,12 +182,28 @@ pub struct VaultIndex {
     /// mtime, or a delete plus a create that keeps the count, still changes it.
     #[serde(skip)]
     pub snapshot: Vec<FileStamp>,
-    pub files: Vec<NoteMeta>,
-    pub nodes: Vec<GraphNode>,
-    pub edges: Vec<GraphEdge>,
-    /// target file path -> files that link to it
-    pub backlinks: HashMap<String, Vec<String>>,
-    pub tasks: Vec<TaskItem>,
+    /// Notes read again after the scan (an incremental update): each one's own
+    /// "scan began" time, which the probe uses for it in place of `scan_started_ms`.
+    #[serde(skip)]
+    pub late_stamps: HashMap<String, u64>,
+    /// The link table the graph and the backlinks were resolved with.
+    #[serde(skip)]
+    pub links: Arc<LinkTable>,
+    /// Note path -> its position in `files` (and among the resolved `nodes`).
+    #[serde(skip)]
+    pub rank: Arc<HashMap<String, usize>>,
+    // Shared pieces: an incremental update copies the index's spine and replaces
+    // the few entries that changed, instead of deep-copying ten thousand notes.
+    /// Sorted by lowercased name, then path.
+    pub files: Vec<Arc<NoteMeta>>,
+    /// The notes, in `files` order, then unresolved link targets by name.
+    pub nodes: Vec<Arc<GraphNode>>,
+    /// One per linked pair, sorted by the pair's paths; `from` is the note that
+    /// links (the lesser path when both do).
+    pub edges: Vec<Arc<GraphEdge>>,
+    /// target file path -> files that link to it, in `files` order
+    pub backlinks: HashMap<Arc<str>, Arc<Vec<String>>>,
+    pub tasks: Vec<Arc<TaskItem>>,
     /// Every tag in the vault, busiest first.
     pub tags: Vec<TagCount>,
     pub stats: VaultStats,
@@ -226,9 +266,15 @@ pub struct JournalEntry {
     pub content: String,
 }
 
-/// Something in the vault changed: any cached index is now suspect.
-pub fn mark_changed(changes: &AtomicU64) {
-    changes.fetch_add(1, Ordering::SeqCst);
+/// Something in the vault changed, nobody knows where: the next index is a full scan.
+pub fn mark_changed(changes: &Changes) {
+    changes.unknown();
+}
+
+/// This path changed (written, created, deleted, renamed from or to): the next
+/// index reads it again and keeps the rest.
+pub fn mark_path_changed(changes: &Changes, path: &Path) {
+    changes.path(path);
 }
 
 pub fn outside_vault(path: &Path) -> String {
@@ -258,10 +304,7 @@ pub fn inside_vault(vault: &Path, path: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 pub fn mtime_ms(path: &Path) -> u64 {

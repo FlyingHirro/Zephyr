@@ -1,40 +1,28 @@
-"""Regression tests for the dev IPC harness (dev/ipc-harness/server.py).
+"""The backend commands over HTTP, through the Rust dev server (src-tauri/src/dev_server.rs).
 
-The harness serves src/ plus a window.__TAURI__ stub whose invoke() calls are
-POSTed to /ipc/<command> (percent-encoded, like the stub does) and answered by a
-Python mirror of src-tauri/src/lib.rs. These tests drive that HTTP surface over
+The server serves src/ plus a window.__TAURI__ stub whose invoke() calls are
+POSTed to /ipc/<command> (percent-encoded, like the stub does) and answered by
+the app's own command handlers on Tauri's mock runtime. These tests drive that HTTP surface over
 loopback with a request timeout, so a handler deadlock fails loudly instead of
 hanging the suite.
 """
 import base64
-import importlib.util
 import json
 import os
 import tempfile
-import threading
 import time
 import unittest
-import urllib.error
 import urllib.request
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
 
+from devserver import DevServerCase
+
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS = ROOT / "dev" / "ipc-harness" / "server.py"
-REQUEST_TIMEOUT = 3.0
 
 
-def load_harness():
-    spec = importlib.util.spec_from_file_location("zephyr_ipc_harness", HARNESS)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-class HarnessIPCTest(unittest.TestCase):
+class HarnessIPCTest(DevServerCase):
     def setUp(self):
-        self.harness = load_harness()
         self.vault = Path(tempfile.mkdtemp(prefix="zephyr-vault-"))
         (self.vault / "Alpha.md").write_text(
             "# Alpha\n\nSee [[Beta]] and [[Ghost]].\n\n- [ ] buy milk\n- [x] ship it\n",
@@ -42,37 +30,14 @@ class HarnessIPCTest(unittest.TestCase):
         (self.vault / "Beta.md").write_text(
             "# Beta\n\nBack to [[Alpha|the first note]].\n",
             encoding="utf-8")
-        self.harness.VAULT = self.vault
         # The freshness probe counts a file stamped in the same millisecond as the
         # scan as stale (same rule as lib.rs), so the fixtures must be clearly
         # older than any scan this test makes.
         old = time.time() - 1.0
         for path in self.vault.iterdir():
             os.utime(path, (old, old))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.harness.Handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.cleanup)
+        self.serve(self.vault)
 
-    def cleanup(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=REQUEST_TIMEOUT)
-
-    def invoke(self, cmd, args=None):
-        url = f"http://127.0.0.1:{self.port}/ipc/{quote(cmd)}"
-        request = urllib.request.Request(
-            url, method="POST",
-            data=json.dumps(args or {}).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            self.fail(f"{cmd} returned HTTP {exc.code}")
-        except Exception as exc:
-            self.fail(f"{cmd} did not answer within {REQUEST_TIMEOUT}s: {exc!r}")
 
     def test_vault_index_collects_frontmatter_and_inline_tags(self):
         (self.vault / "Gamma.md").write_text(
@@ -243,6 +208,18 @@ class HarnessIPCTest(unittest.TestCase):
         index = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
         self.assertEqual(index["stats"]["notes"], 1)
 
+    def test_delete_keeps_the_folder_inside_the_trash(self):
+        (self.vault / "Projects").mkdir()
+        nested = self.vault / "Projects" / "Beta.md"
+        nested.write_text("nested beta\n", encoding="utf-8")
+        trash = Path(self.invoke("delete_file", {"path": str(nested)})["result"])
+        self.assertEqual(trash, self.vault / ".trash" / "Projects" / "Beta.md")
+        self.assertEqual(trash.read_text(encoding="utf-8"), "nested beta\n")
+        # The root Beta.md lands beside it, not on top of it.
+        root_trash = Path(self.invoke("delete_file", {"path": str(self.vault / "Beta.md")})["result"])
+        self.assertEqual(root_trash, self.vault / ".trash" / "Beta.md")
+        self.assertEqual(trash.read_text(encoding="utf-8"), "nested beta\n")
+
     def test_close_window_is_a_command_the_page_can_ask_for(self):
         self.assertTrue(self.invoke("close_window")["ok"])
 
@@ -287,7 +264,7 @@ class HarnessIPCTest(unittest.TestCase):
     def test_unknown_command_is_reported_as_a_rejection(self):
         result = self.invoke("no_such_command")
         self.assertFalse(result["ok"])
-        self.assertIn("Unknown command", result["error"])
+        self.assertIn("Command no_such_command not found", result["error"])
 
     def test_list_canvas_finds_canvas_files_without_touching_the_note_index(self):
         (self.vault / "Board.canvas").write_text(
@@ -377,7 +354,7 @@ class HarnessIPCTest(unittest.TestCase):
         self.assertIn("not a canvas file", self.invoke("read_canvas", {"path": str(junk)})["error"])
 
         huge = self.vault / "huge.canvas"
-        huge.write_text(json.dumps({"nodes": [], "junk": "x" * (self.harness.MAX_CANVAS_BYTES + 1)}),
+        huge.write_text(json.dumps({"nodes": [], "junk": "x" * (self.limits["max_canvas_bytes"] + 1)}),
                         encoding="utf-8")
         self.assertIn("too large", self.invoke("read_canvas", {"path": str(huge)})["error"])
 
@@ -402,19 +379,6 @@ class HarnessIPCTest(unittest.TestCase):
         self.assertIn("cannot become a canvas", cross["error"])
         self.assertTrue((self.vault / "Release 1.2.md").is_file())
 
-    def test_links_resolve_like_lib_rs_and_the_page(self):
-        """tests/fixtures/link-resolution.json: the same cases lib.rs and qol.js run."""
-        fixture = json.loads((ROOT / "tests" / "fixtures" / "link-resolution.json").read_text(encoding="utf-8"))
-        root = Path("/vault")
-        table = self.harness.LinkTable(root, [str(root / f) for f in fixture["files"]])
-        for case in fixture["resolve"]:
-            got = table.resolve(case["link"])
-            want = None if case["path"] is None else str(root / case["path"])
-            self.assertEqual(got["path"], want, f"{case['link']!r}: {case.get('why', '')}")
-            self.assertEqual(got["candidates"], [str(root / c) for c in case["candidates"]], case["link"])
-        for case in fixture["extract"]:
-            self.assertEqual(self.harness.extract_links(case["text"]), case["links"], case["text"])
-
     def test_an_outside_rename_that_keeps_the_mtime_is_seen(self):
         root = str(self.vault)
         first = self.invoke("vault_index", {"root": root})["result"]
@@ -433,38 +397,28 @@ class HarnessIPCTest(unittest.TestCase):
         names = sorted(f["name"] for f in self.invoke("vault_index", {"root": root})["result"]["files"])
         self.assertEqual(names, ["Beta.md", "Gamma.md"])
 
-    def test_a_change_during_a_scan_is_not_cleared_by_it(self):
-        h = self.harness
-        stale = h.build_index(self.vault, h.state["changes"])
-        h.mark_changed()                       # lands while that scan "runs"
-        h.state["index"] = stale
-        fresh = h.index_for(self.vault, False)
-        self.assertIsNot(fresh, stale)
-        self.assertEqual(fresh["generation"], stale["generation"] + 1)
-        self.assertIs(h.index_for(self.vault, False), fresh)
-
     def test_index_html_serves_the_tauri_stub(self):
         with urllib.request.urlopen(
-            f"http://127.0.0.1:{self.port}/index.html", timeout=REQUEST_TIMEOUT) as response:
+            f"http://127.0.0.1:{self.port}/index.html", timeout=self.REQUEST_TIMEOUT) as response:
             html = response.read().decode("utf-8")
         self.assertIn("harness-stub.js", html)
 
     def test_index_html_carries_the_app_csp(self):
         url = f"http://127.0.0.1:{self.port}/index.html"
-        with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT) as response:
+        with urllib.request.urlopen(url, timeout=self.REQUEST_TIMEOUT) as response:
             csp = response.headers.get("Content-Security-Policy", "")
         self.assertIn("script-src 'self'", csp)
         self.assertIn("object-src 'none'", csp)
 
     def test_stub_decodes_percent_encoded_command_names(self):
         # A plugin-style name reaches the server as plugin%3Adialog%7Copen and
-        # must be decoded back. The page no longer has the dialog permission
-        # (open_vault replaced it), so it is reported as unknown — by name.
+        # must be decoded back. The page has no dialog permission (open_vault
+        # replaced it), so Tauri's own check refuses it — by name.
         encoded = quote("plugin:dialog|open")
         self.assertEqual(encoded, "plugin%3Adialog%7Copen")
         result = self.invoke("plugin:dialog|open")
         self.assertFalse(result["ok"])
-        self.assertIn("Unknown command: plugin:dialog|open", result["error"])
+        self.assertIn("dialog.open not allowed", result["error"])
 
     def test_file_commands_refuse_paths_outside_the_vault(self):
         outside = Path(tempfile.mkdtemp(prefix="zephyr-outside-"))
@@ -495,12 +449,11 @@ class HarnessIPCTest(unittest.TestCase):
             self.assertFalse(self.invoke("open_external", {"url": url})["ok"], url)
 
 
-class FeatureIPCTest(unittest.TestCase):
+class FeatureIPCTest(DevServerCase):
     """The commands added for the database view, the Kanban hub, pasted attachments
     and the graph layout. Same ceilings, same errors, same shape as lib.rs."""
 
     def setUp(self):
-        self.harness = load_harness()
         self.vault = Path(tempfile.mkdtemp(prefix="zephyr-features-"))
         (self.vault / "Alpha.md").write_text(
             "---\nstatus: doing\nowner: hiro\ntags:\n  - Work\n---\n"
@@ -513,29 +466,8 @@ class FeatureIPCTest(unittest.TestCase):
         for path in self.vault.rglob("*"):
             if path.is_file():
                 os.utime(path, (old, old))
-        self.harness.VAULT = self.vault
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.harness.Handler)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.cleanup)
+        self.serve(self.vault)
 
-    def cleanup(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=REQUEST_TIMEOUT)
-
-    def invoke(self, cmd, args=None):
-        url = f"http://127.0.0.1:{self.port}/ipc/{quote(cmd)}"
-        request = urllib.request.Request(
-            url, method="POST",
-            data=json.dumps(args or {}).encode("utf-8"),
-            headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except Exception as exc:
-            self.fail(f"{cmd} did not answer within {REQUEST_TIMEOUT}s: {exc!r}")
 
     def test_metadata_rows_carry_frontmatter_folders_and_tasks(self):
         rows = self.invoke("get_folder_metadata", {"root": str(self.vault), "force": True})["result"]["rows"]
@@ -649,10 +581,11 @@ class FeatureIPCTest(unittest.TestCase):
         # A second paste in the same second must not overwrite the first.
         second = self.invoke("save_attachment", {"note": note, "name": "screenshot.png",
                                                 "data": base64.b64encode(png).decode("ascii")})
-        self.assertEqual(second["result"]["path"], str(stored) + "-1")
+        self.assertEqual(Path(second["result"]["path"]), stored.with_name(stored.stem + "-1.png"))
+        self.assertEqual(stored.read_bytes(), png)
         # Attachments are not notes: they stay out of the tree and the index.
         names = {entry["name"] for entry in self.invoke("list_dir", {"dir": str(self.vault)})["result"]}
-        self.assertNotIn(self.harness.ATTACHMENT_DIR, names)
+        self.assertNotIn(self.limits["attachment_dir"], names)
 
     def test_attachment_limits_and_rejections(self):
         empty = self.invoke("save_attachment", {"note": str(self.vault / "Alpha.md"),
@@ -664,7 +597,7 @@ class FeatureIPCTest(unittest.TestCase):
         self.assertFalse(junk["ok"])
         self.assertIn("Not base64", junk["error"])
         huge = self.invoke("save_attachment", {"note": str(self.vault / "Alpha.md"),
-                                              "data": base64.b64encode(b"x" * (self.harness.MAX_ATTACHMENT_BYTES + 1)).decode("ascii")})
+                                              "data": base64.b64encode(b"x" * (self.limits["max_attachment_bytes"] + 1)).decode("ascii")})
         self.assertFalse(huge["ok"])
         self.assertIn("max", huge["error"])
         outside = self.invoke("save_attachment", {"note": "/tmp/elsewhere.md",
@@ -682,7 +615,7 @@ class FeatureIPCTest(unittest.TestCase):
         self.assertEqual(asset["result"]["mime"], "image/png")
         self.assertEqual(base64.b64decode(asset["result"]["data"]), png)
         big = self.vault / ".attachments" / "big.bin"
-        big.write_bytes(b"z" * (self.harness.MAX_ASSET_BYTES + 1))
+        big.write_bytes(b"z" * (self.limits["max_asset_bytes"] + 1))
         refused = self.invoke("read_asset", {"path": str(big)})
         self.assertFalse(refused["ok"])
         self.assertIn("max", refused["error"])
@@ -718,10 +651,10 @@ class FeatureIPCTest(unittest.TestCase):
         self.assertNotEqual(short["result"]["positions"][0], 1.0)
 
     def test_graph_seed_bounds_mirror_lib_rs(self):
-        too_many = self.invoke("graph_seed", {"nodes": [f"n{i}" for i in range(self.harness.MAX_GRAPH_NODES + 1)],
+        too_many = self.invoke("graph_seed", {"nodes": [f"n{i}" for i in range(self.limits["max_graph_nodes"] + 1)],
                                        "edges": []})
         self.assertFalse(too_many["ok"])
-        self.assertIn(str(self.harness.MAX_GRAPH_NODES), too_many["error"])
+        self.assertIn(str(self.limits["max_graph_nodes"]), too_many["error"])
         odd_edge = self.invoke("graph_seed", {"nodes": ["a", "b"], "edges": [0, 1, 1]})
         # lib.rs walks edges in pairs and drops the lone trailing index.
         self.assertTrue(odd_edge["ok"])
@@ -744,7 +677,7 @@ class FeatureIPCTest(unittest.TestCase):
     def test_watch_vault_is_a_no_op_for_the_same_root(self):
         first = self.invoke("watch_vault", {"root": str(self.vault)})
         self.assertTrue(first["ok"])
-        self.assertEqual(self.harness.state["watched"], str(self.vault))
+        self.assertEqual(self.server.state()["watched"], str(self.vault))
         self.assertTrue(self.invoke("watch_vault", {"root": str(self.vault)})["ok"])
         outside = self.invoke("watch_vault", {"root": "/tmp"})
         self.assertFalse(outside["ok"])

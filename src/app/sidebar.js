@@ -1,0 +1,542 @@
+// Zephyr — The vault: opening it, re-indexing, the file tree, navigation, create/rename/delete and search.
+import * as Q from '../qol.js';
+import * as docs from '../core/documents.js';
+import { $, canvasNameBtn, canvasNameInput, drawingCanvas, editor, fileTitle, findBar, invoke, renameInput, results,
+    searchInput, tree } from './dom.js';
+import { LIST_PAGE, prefs, S, state, store } from './state.js';
+import { transport } from './ipc.js';
+import { applyChrome, restoreSession, saveSession } from './layout.js';
+import { ask, baseName, confirmBox, el, fail, icon, joinVault, modalChoice, notice, relPath } from './modals.js';
+import { checkDisk, lockEditor, navigation, refreshSaveBadge, resolveConflict, scrollEditorToLine, setDiskBadge,
+    settleEverything, updateCaret, updateEditorStats, writeDocument } from './editor.js';
+import { applyView, assetUrls, renderLinks, renderPreview } from './preview.js';
+import { board, database, ensureDrawing, invalidateMeta, renderBoard, renderGraph, renderTable } from './views.js';
+import { renderOutline, renderTags, renderTasks } from './tabs.js';
+import { hideSuggestions, runFind } from './editing.js';
+import { renderSettings, settingsOpen } from './settings.js';
+import { quiet } from './events.js';
+
+// A comparator per sort mode. "recent" ranks every path once, up front: the
+// comparator used to read pins and recents out of localStorage on every
+// comparison, some 130,000 JSON parses to sort a 10,000-note tree.
+function treeSorter(mode, pinned) {
+    const byName = (a, b) => a.name.localeCompare(b.name);
+    if (mode === 'mtime') return (a, b) => (b.mtime_ms || 0) - (a.mtime_ms || 0) || byName(a, b);
+    if (mode === 'words') return (a, b) => (b.words || 0) - (a.words || 0) || byName(a, b);
+    if (mode === 'recent') {
+        const order = new Map(Q.recentPaths(store, state.root).map((p, i) => [p, i]));
+        const rank = (path) => (pinned.has(path) ? -1 : order.has(path) ? order.get(path) : 1000);
+        return (a, b) => rank(a.path) - rank(b.path) || byName(a, b);
+    }
+    return byName;
+}
+
+// ---------- vault ----------
+
+async function pickVault() {
+    // Unsaved work is resolved before the backend changes the active vault,
+    // so a draft can never be aimed at the new vault's matching path.
+    if (!(await settleEverything('Opening a different vault'))) return;
+    let chosen = null;
+    try {
+        // The backend shows the picker and remembers the folder: every
+        // file command is then confined to it.
+        chosen = await invoke('open_vault');
+    } catch (e) {
+      fail('Could not open the folder picker: ' + (e && e.message ? e.message : e));
+        return;
+    }
+    if (!chosen) return;
+    // Everything that belonged to the old vault is dropped at once: sessions,
+    // believed revisions, pending timers and caches.
+    navigation.cancel();
+    docs.closeAll();
+    clearTimeout(S.searchTimer); clearTimeout(S.previewTimer);
+    clearTimeout(S.indexTimer); clearTimeout(S.outlineTimer); clearTimeout(S.metaTimer);
+    state.root = chosen;
+    state.file = null;
+    state.canvas = null;
+    state.view = 'edit';
+    state.prevView = 'edit';
+    state.index = null;
+    state.canvases = [];
+    database.reset();              // a new vault gets a fresh try, even after a failure
+    state.tagFilter = null;
+    state.tasksShown = LIST_PAGE;
+    board.reset();
+    S.graphTag = null;
+    S.keptDrafts = [];
+    assetUrls.clear();
+    editor.load('');
+    editor.readOnly = false;
+    fileTitle.textContent = '—';
+    refreshSaveBadge();
+    applyView();
+    await refresh(true);
+    await restoreSession();
+}
+
+// One refresh at a time. A request that arrives while one is running is not
+// dropped and not run in parallel: it marks one more pass, which starts when the
+// current one ends, so a change that landed mid-scan is always picked up and
+// a burst of watcher events costs two scans, not twenty.
+let refreshing = null, refreshAgain = false, refreshForce = false;
+function refresh(force) {
+    refreshForce = refreshForce || !!force;
+    if (refreshing) { refreshAgain = true; return refreshing; }
+    refreshing = (async () => {
+        try {
+            do {
+                refreshAgain = false;
+                const forced = refreshForce;
+                refreshForce = false;
+                await refreshOnce(forced);
+            } while (refreshAgain && state.root);
+        } finally {
+            refreshing = null;
+        }
+    })();
+    return refreshing;
+}
+
+async function refreshOnce(force) {
+    const root = state.root;
+    if (!root) return;
+    let index, canvases;
+    try {
+        index = await invoke('vault_index', { root, force: !!force });
+        // Canvas files sit beside the notes but are not part of the .md index.
+        canvases = await invoke('list_canvas', { root }).catch(() => []);
+    } catch (e) {
+        if (state.root === root) fail(e);
+        return;
+    }
+    // A reply for a vault that is no longer open must not populate this one.
+    if (state.root !== root) return;
+    // A new index means the table rows and the board are out of date too, even
+    // with no note open: they are views over the index, not over the editor.
+    const rebuilt = !state.index || state.index.generation !== index.generation
+        || state.index.generated_ms !== index.generated_ms;
+    state.index = index;
+    state.canvases = canvases;
+    if (rebuilt) invalidateMeta();
+    // The Rust watcher starts here and is idempotent per vault, so a
+    // re-open costs nothing. It is what makes vault-changed real.
+    invoke('watch_vault', { root }).catch(() => {});
+    renderStats();
+    renderTree();
+    renderLinks();
+    renderTasks();
+    renderTags();
+    renderGraph();
+    updateEditorStats();
+    assetUrls.clear();          // a note's images may have changed on disk
+    if (state.view === 'table') renderTable();
+    if (state.view === 'board') renderBoard();
+}
+
+function renderStats() {
+    const s = state.index && state.index.stats;
+    const vaultStats = $('vault-stats');
+    if (!s) { vaultStats.textContent = 'No vault open'; $('stat-index').textContent = ''; return; }
+    vaultStats.textContent = `${s.notes} notes · ${s.words} words · ${s.tasks - s.done_tasks}/${s.tasks} tasks · ${s.tags} tags`;
+    $('stat-index').textContent = `${s.edges} links · ${s.unresolved} unresolved · index ${s.rebuild_ms}ms`;
+}
+
+// One row factory for notes and canvases, so the sort, the pin dot and the
+// word count stay identical in both halves of the tree.
+// path → its row in the tree, so moving the highlight does not redraw the tree.
+let treeRows = new Map();
+function treeRow(f, canvas, pinned) {
+    const row = el('div', 'tree-item' + (canvas ? ' canvas' : '') + (f.path === state.file ? ' active' : ''));
+    treeRows.set(f.path, row);
+    row.appendChild(icon(canvas ? 'i-canvas' : 'i-pencil'));
+    row.appendChild(el('span', 'tree-name', baseName(f.name)));
+    if (!canvas) row.appendChild(el('span', 'tree-count', `${f.words}w`));
+    if (pinned.has(f.path)) row.appendChild(el('span', 'tree-count pin', '●'));
+    row.title = canvas
+        ? f.path
+        : `${f.path}\n${f.words} words · ${f.tags.length ? f.tags.join(' ') : 'no tags'}`;
+    row.onclick = () => navigate(f.path);
+    return row;
+}
+
+function folderOf(path) {
+    const rel = relPath(path);
+    const slash = rel.lastIndexOf('/');
+    return slash === -1 ? '' : rel.slice(0, slash);
+}
+
+function renderTree() {
+    tree.textContent = '';
+    treeRows = new Map();
+    if (!state.index) return;
+    const pinned = Q.pins(store, state.root);
+    const sort = treeSorter(prefs.treeSort, pinned);
+    const collapsed = new Set(prefs.collapsed);
+    // The same colour the graph will use, so a folder is recognisable in both places.
+    const chosen = Q.folderColors(store, state.root);
+    const folders = new Map();
+    for (const f of state.index.files) {
+        const dir = folderOf(f.path);
+        if (!folders.has(dir)) folders.set(dir, []);
+        folders.get(dir).push(f);
+    }
+    for (const dir of [...folders.keys()].sort()) {
+        const items = folders.get(dir).sort(sort);
+        if (dir) {
+            const head = el('div', 'tree-dir' + (collapsed.has(dir) ? ' collapsed' : ''));
+            head.appendChild(el('span', 'tree-caret', collapsed.has(dir) ? '▸' : '▾'));
+            if (prefs.graphFolderColors) {
+                const dot = el('span', 'folder-dot');
+                dot.style.background = Q.folderColorFor(dir, chosen, prefs.paletteSeed);
+                dot.title = 'Graph colour for this folder — pick it in Settings';
+                head.appendChild(dot);
+            }
+            head.appendChild(el('span', undefined, dir.replace(/\//g, ' / ')));
+            head.appendChild(el('span', 'tree-count', String(items.length)));
+            head.title = collapsed.has(dir) ? 'Expand this folder' : 'Collapse this folder';
+            head.onclick = () => {
+                const i = prefs.collapsed.indexOf(dir);
+                if (i >= 0) prefs.collapsed.splice(i, 1); else prefs.collapsed.push(dir);
+                Q.savePrefs(store, prefs);
+                renderTree();
+            };
+            tree.appendChild(head);
+        }
+        if (collapsed.has(dir)) continue;
+        for (const f of items) tree.appendChild(treeRow(f, false, pinned));
+    }
+    if (state.canvases.length) {
+        tree.appendChild(el('div', 'tree-dir', 'Canvas'));
+        for (const c of [...state.canvases].sort(sort)) tree.appendChild(treeRow(c, true, pinned));
+    }
+    const anyCollapsed = [...folders.keys()].some(d => d && collapsed.has(d));
+    $('tree-collapse').classList.toggle('active', anyCollapsed);
+}
+
+// Opening a note only moves the highlight, unless the tree is ordered by what
+// was opened last: then the order itself changed.
+function markTreeActive() {
+    if (prefs.treeSort === 'recent') { renderTree(); return; }
+    for (const row of tree.querySelectorAll('.tree-item.active')) row.classList.remove('active');
+    const row = treeRows.get(state.file);
+    if (row) row.classList.add('active');
+}
+
+// ---------- navigation ----------
+// One path decides the destination, resolves what is being left, reads the new
+// document and renders it. Every caller — tree, links, search, switcher, graph,
+// table, board, task jumps, session restore — goes through here.
+async function navigate(path) {
+    if (!path) { fail('Nothing to open.'); return false; }
+    if (!state.root) { fail('Open a vault folder first (Ctrl+O).'); return false; }
+    const landed = await navigation.open(path, state.file);
+    if (!landed) return false;
+    const { type, read } = landed;
+    const session = docs.open(path, type === 'canvas' ? read.doc : read.content,
+        type === 'canvas'
+            ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
+            : { type: 'note', revision: read.revision, eol: read.eol, final_newline: read.final_newline });
+    applyDocument(path, session);
+    return true;
+}
+
+function applyDocument(path, session) {
+    state.file = path;
+    state.canvas = session.type === 'canvas' ? session.content : null;
+    fileTitle.textContent = baseName(path);
+    canvasNameBtn.textContent = baseName(path);
+    document.title = 'Zephyr — ' + baseName(path);
+    if (session.type === 'canvas') {
+        editor.load('');
+        const view = ensureDrawing();
+        view.setData(session.content);
+        view.setReadOnly(session.readOnly);
+        view.setSnap(prefs.canvasSnap);
+        view.resize();
+        state.view = state.view === 'graph' ? 'edit' : state.view;
+    } else {
+        editor.load(session.content);
+    }
+    setDiskBadge(false);
+    refreshSaveBadge();
+    Q.pushRecent(store, state.root, path);
+    applyView();
+    markTreeActive();
+    renderLinks();
+    renderTasks();
+    renderTags();
+    renderOutline();
+    renderGraph();
+    updateEditorStats();
+    updateCaret();
+    applyChrome();
+    hideSuggestions();
+    if (!findBar.classList.contains('hidden')) runFind();
+    if (state.view !== 'edit' && session.type === 'note') renderPreview();
+    saveSession();
+}
+
+// ---------- tree sorting and folding ----------
+
+const TREE_ORDER = ['name', 'mtime', 'words', 'recent'];
+function cycleTreeSort() {
+    prefs.treeSort = TREE_ORDER[(TREE_ORDER.indexOf(prefs.treeSort) + 1) % TREE_ORDER.length];
+    Q.savePrefs(store, prefs);
+    renderTree();
+    if (settingsOpen()) renderSettings();
+}
+
+// ---------- create / rename / delete ----------
+
+async function createNote(name, content) {
+    if (!state.root) { fail('Open a vault first (Ctrl+O).'); return; }
+    const path = joinVault(name || '');
+    if (!path) { fail('That name is not usable.'); return; }
+    try {
+        await invoke('create_file', { path, content: content || '' });
+        await refresh(true);
+        await navigate(path);
+    } catch (e) { fail(e); }
+}
+
+async function newNoteFlow() {
+    const name = await ask('New note', 'Untitled');
+    if (name === null) return;
+    await createNote(name, `# ${name.trim()}\n\n`);
+}
+
+function startRename() {
+    if (!state.file) { fail('No note open.'); return; }
+    renameInput.value = baseName(state.file);
+    renameInput.classList.remove('hidden');
+    fileTitle.classList.add('hidden');
+    renameInput.focus();
+    renameInput.select();
+}
+
+async function commitRename() {
+    renameInput.classList.add('hidden');
+    fileTitle.classList.remove('hidden');
+    await renameCurrent(renameInput.value);
+}
+
+// One rename path for the header (Ctrl+R, double-click the title) and the
+// canvas view's own name chip. It is a transaction: the buffer is frozen while the
+// save lands, and the counters are checked afterwards. One completed save is not
+// proof the document is safe to rename - bytes typed during that save are newer, and
+// renaming then would move a file the editor no longer holds.
+async function renameCurrent(raw) {
+    const name = String(raw || '').trim();
+    if (!name || !state.file || name === baseName(state.file)) return;
+    const session = docs.current(state.file);
+    if (!session) return;
+    // The backend keeps the document's own extension: "Release 1.2" stays a note,
+    // and typing ".canvas" on a note is refused instead of converting it.
+    const oldPath = state.file;
+    const inbound = (state.index && state.index.backlinks[oldPath]) || [];
+    lockEditor(true);
+    try {
+        docs.clearFlush(session);
+        if (session.dirty || session.state !== 'clean') {
+            const result = await writeDocument(session);
+            if (result.status !== 'saved' && result.status !== 'clean') {
+                fail('Nothing was renamed until the conflict is resolved.');
+                await resolveConflict(session);
+                return;
+            }
+        }
+        const settled = docs.current(session.path);
+        if (!settled || settled !== session || settled.dirty || settled.edits !== settled.savedEdits) {
+            fail('You changed this note while the save was landing — nothing was renamed.');
+            refreshSaveBadge();
+            return;
+        }
+        const path = await invoke('rename_note', { path: state.file, newName: name });
+        docs.close(session.path);
+        state.file = null;
+        state.canvas = null;
+        // Recents, pins and the remembered session follow the file; the asset
+        // cache is keyed by the note's folder, which a rename keeps.
+        Q.renamePath(store, state.root, oldPath, path);
+        await refresh(true);
+        await navigate(path);
+        // Inbound links are left as written: rewriting other notes is a separate,
+        // previewed operation, not a side effect of renaming this one.
+        const now = (state.index && state.index.backlinks[path]) || [];
+        const still = inbound.filter((p) => p !== oldPath && !now.includes(p));
+        if (still.length) notice(`${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`);
+    } catch (e) { fail(e); }
+    finally { lockEditor(false); }
+}
+
+function startCanvasRename() {
+    if (!state.canvas || !state.file) return;
+    canvasNameInput.value = baseName(state.file);
+    canvasNameBtn.classList.add('hidden');
+    canvasNameInput.classList.remove('hidden');
+    canvasNameInput.focus();
+    canvasNameInput.select();
+}
+
+async function commitCanvasRename(keep) {
+    if (canvasNameInput.classList.contains('hidden')) return;
+    canvasNameInput.classList.add('hidden');
+    canvasNameBtn.classList.remove('hidden');
+    if (keep) await renameCurrent(canvasNameInput.value);
+    if (drawingCanvas && !drawingCanvas.classList.contains('hidden')) drawingCanvas.focus();
+}
+
+async function deleteFlow() {
+    if (!state.file) { fail('Nothing open.'); return; }
+    const session = docs.current(state.file);
+    const unresolved = session && (session.dirty || session.state !== 'clean');
+    if (unresolved) {
+        // Trash only holds what was on disk. Say so and let the user pick where the
+        // draft goes, instead of promising that nothing is lost.
+        const action = await modalChoice('Move to trash', el('div', undefined,
+            `“${baseName(state.file)}” has unsaved changes. Moving it to .trash moves only the bytes on disk; the draft needs a decision.`),
+            [
+                { kind: 'save', label: 'Save it, then move' },
+                { kind: 'journal', label: 'Keep the draft in .zephyr-journal/, then move', danger: true },
+                { kind: 'cancel', label: 'Cancel' },
+            ]);
+        if (!action || action.kind === 'cancel') return;
+        if (action.kind === 'save') {
+            // Trash only moves what is on disk: save the selected document and check
+            // the counters before moving it, so a newer keystroke is not left behind.
+            const settled = docs.current(state.file);
+            if (!settled) return;
+            docs.clearFlush(settled);
+            const result = await writeDocument(settled, { lock: true });
+            if (result.status !== 'saved' && result.status !== 'clean') {
+                fail('Nothing was moved until the save resolved.');
+                await resolveConflict(settled);
+                return;
+            }
+            if (settled.dirty || settled.edits !== settled.savedEdits) {
+                fail('You typed while the save was landing — nothing was moved.');
+                return;
+            }
+        } else {
+            const kept = await docs.journalDraft(session, transport,
+                'draft kept when the file was moved to the trash');
+            if (kept.status !== 'journaled') {
+                fail(`${kept.message || 'The draft could not be journaled'} — nothing was moved.`);
+                return;
+            }
+        }
+    } else {
+        const ok = await confirmBox('Move to trash',
+            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+        if (!ok) return;
+    }
+    const current = docs.current(state.file);
+    if (current) docs.clearFlush(current);
+    try {
+        const trash = await invoke('delete_file', { path: state.file });
+        if (session) docs.close(session.path);
+        state.file = null;
+        state.canvas = null;
+        editor.load('');
+        fileTitle.textContent = '—';
+        refreshSaveBadge();
+        setDiskBadge(false);
+        state.view = state.view === 'graph' ? 'edit' : state.view;
+        assetUrls.clear();
+        await refresh(true);
+        applyView();
+        renderLinks();
+        notice(`moved to ${relPath(trash)}`);
+    } catch (e) { fail(e); }
+}
+
+// ---------- search ----------
+
+// Searches overlap when the typing pauses past the debounce: each reply is
+// drawn only if it is for the latest search, in the vault still open, and the
+// box still says what it was asked for. A slow "zep" arriving after a fast
+// "zephyr" used to replace the newer results.
+let searchSeq = 0;
+async function runSearch(term) {
+    const seq = ++searchSeq;
+    if (!state.root || !term.trim()) {
+        results.classList.add('hidden');
+        tree.classList.remove('hidden');
+        return;
+    }
+    const root = state.root;
+    try {
+        const hits = await invoke('search_files', { root, query: term });
+        if (seq !== searchSeq || root !== state.root || searchInput.value !== term) return;
+        results.textContent = '';
+        tree.classList.add('hidden');
+        results.classList.remove('hidden');
+        if (!hits.length) { results.appendChild(el('div', 'empty-note', 'No matches')); return; }
+        for (const hit of hits) {
+            const item = el('div', 'result-item');
+            const head = el('div', 'result-file');
+            head.appendChild(el('span', undefined, baseName(hit.file)));
+            head.appendChild(el('span', 'result-score', String(hit.score)));
+            item.appendChild(head);
+            // Every matching line, numbered: clicking lands the editor on that
+            // line instead of the top of the file.
+            const shown = Q.matchLines(hit, term, 3);
+            if (!shown.length) {
+                const line = el('div', 'result-line');
+                line.textContent = hit.name;
+                item.appendChild(line);
+            }
+            for (const m of shown) {
+                const line = el('div', 'result-line');
+                line.appendChild(el('span', 'result-ln', String(m.line)));
+                if (m.idx >= 0) {
+                    line.appendChild(document.createTextNode(m.text.slice(0, m.idx)));
+                    line.appendChild(el('b', undefined, m.text.slice(m.idx, m.idx + term.length)));
+                    line.appendChild(document.createTextNode(m.text.slice(m.idx + term.length)));
+                } else {
+                    line.appendChild(document.createTextNode(m.text));
+                }
+                line.onclick = (ev) => {
+                    ev.stopPropagation();
+                    navigate(hit.file).then((ok) => { if (ok) scrollEditorToLine(m.line, true); });
+                };
+                item.appendChild(line);
+            }
+            item.onclick = () => navigate(hit.file);
+            results.appendChild(item);
+        }
+    } catch (e) { if (seq === searchSeq) fail(e); }
+}
+// Watcher events and the fallback poll both ask for the same thing: look at the
+// disk again. A request made while a dialog is open is kept, not dropped, and
+// runs once the dialog closes.
+let syncPending = false;
+function requestSync() {
+    syncPending = true;
+    runPendingSync();
+}
+function runPendingSync() {
+    if (!syncPending || !state.root || !quiet()) return;
+    syncPending = false;
+    refresh(false).catch(() => {});
+    checkDisk().catch(() => {});
+}
+
+// Wiring that touches the page, run by main.js once every module has loaded.
+function init() {
+    $('tree-collapse').onclick = () => {
+        const dirs = state.index
+            ? [...new Set(state.index.files.map(f => folderOf(f.path)).filter(Boolean))]
+            : [];
+        prefs.collapsed = prefs.collapsed.length ? [] : dirs;
+        Q.savePrefs(store, prefs);
+        renderTree();
+    };
+}
+
+export { treeSorter, pickVault, refreshing, refreshAgain, refreshForce, refresh, refreshOnce, renderStats, treeRows,
+    treeRow, folderOf, renderTree, markTreeActive, navigate, applyDocument, TREE_ORDER, cycleTreeSort, createNote,
+    newNoteFlow, startRename, commitRename, renameCurrent, startCanvasRename, commitCanvasRename, deleteFlow,
+    searchSeq, runSearch, syncPending, requestSync, runPendingSync, init };

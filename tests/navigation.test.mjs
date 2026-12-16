@@ -9,9 +9,8 @@ import { fileURLToPath } from 'node:url';
 
 const load = (rel) => readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 globalThis.window = globalThis;
-new Function(load('../src/core/documents.js'))();
-new Function(load('../src/core/navigation.js'))();
-const docs = globalThis.documents;
+const docs = await import(new URL('../src/core/documents.js', import.meta.url));
+const Navigation = await import(new URL('../src/core/navigation.js', import.meta.url));
 const rev = (text) => docs.revisionOf(text);
 
 // A disk like lib.rs: guarded writes; `failWrites` makes writes fail the way a
@@ -43,7 +42,7 @@ function disk(files) {
 function harness(d, answers = {}) {
     const seen = { asked: [], resolved: [], discarded: [], locks: [], readFailed: [], opened: 0 };
     const transport = { read: (req) => d.read(req.path), write: (req) => d.write(req) };
-    const nav = globalThis.ZephyrNavigation.create({
+    const nav = Navigation.create({
         docs,
         read: (path) => d.read(path),
         write: (session) => docs.save(session, transport),

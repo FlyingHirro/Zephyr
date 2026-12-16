@@ -1,0 +1,298 @@
+{
+  "about": "Frontmatter as the table (Rust, crates/vault/src/frontmatter.rs) and the preview's chips (src/markdown.js) read it. Valid YAML is read as YAML: every expected value here was computed by an independent YAML parser (PyYAML, scalars as written). A block that is not YAML falls back to folding lines under the key above them. Display: a value as text, a list joined with ', ', a map as 'key: value' pairs, null and ~ as empty, trailing line breaks dropped. Tags: from tags:/tag:, a string split on commas and spaces, list items whole.",
+  "cases": [
+    {
+      "why": "a colon inside a value (no space after it) and an inline comment",
+      "frontmatter": "url: https://example.com/a:b\nstatus: done # finished early\n",
+      "yaml": true,
+      "fields": [
+        [
+          "url",
+          "https://example.com/a:b"
+        ],
+        [
+          "status",
+          "done"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "double and single quotes, with escapes",
+      "frontmatter": "title: \"Plan: Q3 \\\"draft\\\"\"\nalt: 'it''s'\n",
+      "yaml": true,
+      "fields": [
+        [
+          "title",
+          "Plan: Q3 \"draft\""
+        ],
+        [
+          "alt",
+          "it's"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "a literal block keeps its line breaks",
+      "frontmatter": "summary: |\n  line one\n  line two\nnext: x\n",
+      "yaml": true,
+      "fields": [
+        [
+          "summary",
+          "line one\nline two"
+        ],
+        [
+          "next",
+          "x"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "a folded block joins lines, a blank line is a break",
+      "frontmatter": "desc: >\n  folded\n  text\n\n  para\n",
+      "yaml": true,
+      "fields": [
+        [
+          "desc",
+          "folded text\npara"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "block chomping indicators",
+      "frontmatter": "keep: |+\n  kept\n\nstrip: >-\n  stripped\n  too\n",
+      "yaml": true,
+      "fields": [
+        [
+          "keep",
+          "kept"
+        ],
+        [
+          "strip",
+          "stripped too"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "block lists, indented or not, with a comment",
+      "frontmatter": "tags:\n  - Work\n  - \"idea\" # quoted\nowners:\n- Ada\n- Grace\n",
+      "yaml": true,
+      "fields": [
+        [
+          "owners",
+          "Ada, Grace"
+        ]
+      ],
+      "tags": [
+        "idea",
+        "work"
+      ]
+    },
+    {
+      "why": "a flow list over two lines; an all-digit tag is not a tag",
+      "frontmatter": "tags: [alpha,\n  \"beta\", 2024]\naliases: [One, Two]\n",
+      "yaml": true,
+      "fields": [
+        [
+          "aliases",
+          "One, Two"
+        ]
+      ],
+      "tags": [
+        "alpha",
+        "beta"
+      ]
+    },
+    {
+      "why": "a nested map",
+      "frontmatter": "author:\n  name: Ada\n  role: lead\n",
+      "yaml": true,
+      "fields": [
+        [
+          "author",
+          "name: Ada, role: lead"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "empty and null values",
+      "frontmatter": "due:\nnone: ~\nalso: null\n",
+      "yaml": true,
+      "fields": [
+        [
+          "due",
+          ""
+        ],
+        [
+          "none",
+          ""
+        ],
+        [
+          "also",
+          ""
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "comment lines and blank lines",
+      "frontmatter": "# a comment\nstatus: open\n\n# another\n",
+      "yaml": true,
+      "fields": [
+        [
+          "status",
+          "open"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "a plain value over two lines",
+      "frontmatter": "note: this is\n  continued\n",
+      "yaml": true,
+      "fields": [
+        [
+          "note",
+          "this is continued"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "a tag string with a comment",
+      "frontmatter": "tags: a, b # not a tag\n",
+      "yaml": true,
+      "fields": [],
+      "tags": [
+        "a",
+        "b"
+      ]
+    },
+    {
+      "why": "tag is a synonym of tags, any case",
+      "frontmatter": "Tag: solo\n",
+      "yaml": true,
+      "fields": [],
+      "tags": [
+        "solo"
+      ]
+    },
+    {
+      "why": "scalars stay as written",
+      "frontmatter": "count: 007\ndone: yes\nratio: 1.50\n",
+      "yaml": true,
+      "fields": [
+        [
+          "count",
+          "007"
+        ],
+        [
+          "done",
+          "yes"
+        ],
+        [
+          "ratio",
+          "1.50"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "keys with spaces, and unicode",
+      "frontmatter": "Due date: 2026-01-01\ntítulo: café ☕\n",
+      "yaml": true,
+      "fields": [
+        [
+          "Due date",
+          "2026-01-01"
+        ],
+        [
+          "título",
+          "café ☕"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "CRLF line endings",
+      "frontmatter": "title: Windows\r\ntags: [crlf]\r\n",
+      "yaml": true,
+      "fields": [
+        [
+          "title",
+          "Windows"
+        ]
+      ],
+      "tags": [
+        "crlf"
+      ]
+    },
+    {
+      "why": "tags: #a #b is a YAML comment, but it is what the writer meant: read as tags",
+      "frontmatter": "tags: #deep #Work\nstatus: x\n",
+      "yaml": true,
+      "fields": [
+        [
+          "status",
+          "x"
+        ]
+      ],
+      "tags": [
+        "deep",
+        "work"
+      ]
+    },
+    {
+      "why": "not YAML: ': ' inside a plain value (real notes do this); lines fold, comments and all",
+      "frontmatter": "title: Re: Weekly sync\nstatus: done # finished early\ntags: [one, Two]\n",
+      "yaml": false,
+      "fields": [
+        [
+          "title",
+          "Re: Weekly sync"
+        ],
+        [
+          "status",
+          "done # finished early"
+        ]
+      ],
+      "tags": [
+        "one",
+        "two"
+      ]
+    },
+    {
+      "why": "not YAML: text after a closed quote, so the line folding applies",
+      "frontmatter": "note: \"long\"\n  continues here\n",
+      "yaml": false,
+      "fields": [
+        [
+          "note",
+          "\"long\", continues here"
+        ]
+      ],
+      "tags": []
+    },
+    {
+      "why": "not YAML: an unclosed flow list",
+      "frontmatter": "key: [unclosed\nother: x\n",
+      "yaml": false,
+      "fields": [
+        [
+          "key",
+          "[unclosed"
+        ],
+        [
+          "other",
+          "x"
+        ]
+      ],
+      "tags": []
+    }
+  ]
+}

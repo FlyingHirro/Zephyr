@@ -1,12 +1,12 @@
-"""Round-three regressions from the P0 review, in a real browser against the dev harness.
+"""Round-three regressions from the P0 review, in a real browser against the Rust dev server.
 
 The reviewer reproduced these with artificial delays and filesystem failures, and every
 one of them was a silent data-loss window: an outside reload arriving after a keystroke,
 a rename that moved an older version, the disk badge overwriting with no revision,
 autosave that quietly stopped, a failed navigation that left an editor with no document
 behind it, a failed save that locked the editor forever, and a trash move that called a
-function the refactor had removed. The harness answers like lib.rs and can delay or fail
-named commands, so these checks drive the real frontend under its real CSP.
+function the refactor had removed. The dev server runs lib.rs's own commands and can delay or
+fail named ones, so these checks drive the real frontend under its real CSP.
 
 Run: python tests/test_p0_round3.py   (or: python -m unittest discover -s tests)
 """
@@ -35,7 +35,7 @@ class LateReloadTest(BrowserHarness):
             page.on("pageerror", lambda e: errors.append(str(e)))
             page.keyboard.press("Control+Shift+m")   # manual save: nothing writes on its own
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("local A")
+            self.expect_text(page, "local A")
             # The file changes outside Zephyr, and the probe plus the re-read arrive late.
             (root / "Alpha.md").write_bytes(b"outside B")
             self.invoke(page, "harness_delay", {"ms": 800, "commands": ["file_state", "read_file"]})
@@ -44,7 +44,7 @@ class LateReloadTest(BrowserHarness):
             page.fill("#editor", "local A plus my typing")
             expect(self.badge(page)).to_have_text("Unsaved…")
             page.wait_for_timeout(1600)         # the outside version finally lands
-            expect(self.editor(page)).to_have_value("local A plus my typing")
+            self.expect_text(page, "local A plus my typing")
             expect(self.badge(page)).to_have_text("changed outside — resolve")
             seen["disk"] = (root / "Alpha.md").read_bytes()
             seen["errors"] = errors
@@ -83,7 +83,7 @@ class RenameTransactionTest(BrowserHarness):
             expect(self.editor(page)).not_to_be_editable()
             page.wait_for_timeout(2000)
             expect(self.editor(page)).to_be_editable()
-            expect(self.editor(page)).to_have_value("draft before the rename")
+            self.expect_text(page, "draft before the rename")
             seen["renamed"] = (root / "Gamma.md").read_bytes() if (root / "Gamma.md").exists() else None
             seen["old"] = (root / "Alpha.md").exists()
             seen["errors"] = errors
@@ -128,7 +128,7 @@ class BadgeConflictTest(BrowserHarness):
             page.locator("#modal-extra button", has_text="Overwrite the disk").click()
             page.wait_for_timeout(400)
             seen["after_second"] = (root / "Alpha.md").read_bytes()
-            expect(self.editor(page)).to_have_value("my draft")
+            self.expect_text(page, "my draft")
 
         requests = self.run_page({"Alpha.md": b"A"}, body, watch=("write_file",))
         self.assertEqual(seen["after_first"], b"outside C",
@@ -158,7 +158,7 @@ class AutosaveResumeTest(BrowserHarness):
             page.fill("#editor", "abcdef")      # typed while that write is still running
             page.wait_for_timeout(3200)         # long enough for the rescheduled save
             seen["disk"] = (root / "Alpha.md").read_bytes()
-            expect(self.editor(page)).to_have_value("abcdef")
+            self.expect_text(page, "abcdef")
             expect(self.badge(page)).to_have_text(re.compile("^Saved"))
             self.invoke(page, "harness_delay", {"ms": 0})
 
@@ -194,7 +194,7 @@ class FailedNavigationTest(BrowserHarness):
             expect(page.locator("#modal-title")).to_have_text("Zephyr")
             page.click("#modal-cancel")
             page.wait_for_timeout(400)
-            expect(self.editor(page)).to_have_value("old A")
+            self.expect_text(page, "old A")
             expect(self.editor(page)).to_be_editable()
             expect(self.badge(page)).to_have_text("Opened")
             page.fill("#editor", "typed A then more")
@@ -290,9 +290,9 @@ class TaskToggleStateTest(BrowserHarness):
             page.wait_for_selector(".task-row")
             # The row's centre sits over the "line N" chip, so the checkbox is clicked.
             page.locator(".task-row .task-box").click()
-            expect(self.editor(page)).to_have_value("# Alpha\n\n- [x] buy milk\n")
+            self.expect_text(page, "# Alpha\n\n- [x] buy milk\n")
             page.locator(".task-row .task-box").click()
-            expect(self.editor(page)).to_have_value("# Alpha\n\n- [ ] buy milk\n")
+            self.expect_text(page, "# Alpha\n\n- [ ] buy milk\n")
             page.keyboard.press("Control+s")
             page.wait_for_timeout(500)
             seen["disk"] = (root / "Alpha.md").read_bytes()
