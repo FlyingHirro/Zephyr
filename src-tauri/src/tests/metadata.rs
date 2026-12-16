@@ -71,3 +71,27 @@ fn metadata_view_reads_a_large_vault_in_one_go() {
     assert!(Arc::ptr_eq(&cache, &metadata_for(&root, &state, false).unwrap()));
     fs::remove_dir_all(&root).ok();
 }
+
+/// Two scans can start in the same millisecond at the same generation (a write
+/// with no watcher, then two quick requests). The rows belong to the index they
+/// were made from, not to its timestamps: a different index is different rows.
+#[test]
+fn metadata_rows_follow_their_index_not_its_timestamps() {
+    let root = temp_vault("meta-identity");
+    write(&root.join("Journal.md"), "---\nstatus: done\n---\nBody\n");
+    let state = AppState::default();
+    let before = metadata_for(&root, &state, false).unwrap();
+    let held = index_for(&root, &state.store, false).unwrap();
+    write(&root.join("Journal.md"), "---\nstatus: open\n---\nBody\n");
+    // A rebuild that happens to carry the same scan start and generation.
+    // Written "before" that scan, so the probe finds it fresh.
+    let past = UNIX_EPOCH + std::time::Duration::from_millis(held.scan_started_ms - 1000);
+    fs::File::options().write(true).open(root.join("Journal.md")).unwrap().set_modified(past).unwrap();
+    let mut same_stamps = build_index_at(&root, held.generation);
+    same_stamps.scan_started_ms = held.scan_started_ms;
+    *state.store.cache.lock().unwrap() = Some(Arc::new(same_stamps));
+    let after = metadata_for(&root, &state, false).unwrap();
+    assert_eq!(after.rows[0].fields[0].value, "open", "rows from the old index were handed out");
+    assert!(!Arc::ptr_eq(&before, &after));
+    fs::remove_dir_all(&root).ok();
+}

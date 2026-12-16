@@ -121,7 +121,7 @@ pub fn get_folder_metadata(
     };
     Ok(Arc::new(MetaCache {
         root: cache.root.clone(),
-        scan_started_ms: cache.scan_started_ms,
+        index: cache.index.clone(),
         generation: cache.generation,
         rows: rows_in_folder(&cache.rows, want),
     }))
