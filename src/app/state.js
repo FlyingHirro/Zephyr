@@ -1,8 +1,20 @@
 // Zephyr — Shared state: the app state object, preferences, and the mutable values (S) several modules reassign.
 import * as Q from '../qol.js';
 
-// Values more than one module reassigns. An ES module cannot assign another
-// module's binding, so these live on one object that every module shares.
+/** @typedef {import('../core/ipc.js').VaultIndex} VaultIndex */
+/** @typedef {import('../core/ipc.js').CanvasDoc} CanvasDoc */
+/** @typedef {import('../core/ipc.js').CanvasEntry} CanvasEntry */
+/** @typedef {'edit'|'preview'|'split'|'graph'|'table'|'board'} View */
+
+/**
+ * Values more than one module reassigns. An ES module cannot assign another
+ * module's binding, so these live on one object that every module shares.
+ * @type {{
+ *   appliedView: View|null, searchTimer: any, previewTimer: any, indexTimer: any, outlineTimer: any,
+ *   metaTimer: any, graph: any, drawing: any, keptDrafts: object[], closing: boolean,
+ *   graphTag: string|null, colorPick: number, switcherSel: number, templateSel: number,
+ * }}
+ */
 const S = {
     appliedView: null,
     // Per-document pending writes and their timers belong to the save engine
@@ -22,6 +34,23 @@ const S = {
     templateSel: 0,
 };
 
+/**
+ * What the page is showing. One object, mutated in place by every module.
+ * @typedef {object} AppState
+ * @property {string|null} root       the open vault folder
+ * @property {string|null} file       the open note or canvas
+ * @property {string} content         the open note's text as last loaded or saved
+ * @property {View} view
+ * @property {View} prevView          what Ctrl+G / Esc returns to
+ * @property {string} tab             the right panel's tab
+ * @property {VaultIndex|null} index
+ * @property {CanvasDoc|null} canvas  while a .canvas file is open
+ * @property {CanvasEntry[]} canvases
+ * @property {string|null} tagFilter
+ * @property {number} tasksShown
+ * @property {boolean} panelPeek
+ */
+/** @type {AppState} */
 const state = {
     root: null,
     file: null,

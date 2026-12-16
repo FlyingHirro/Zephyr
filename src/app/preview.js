@@ -2,7 +2,7 @@
 import * as Q from '../qol.js';
 import * as Markdown from '../markdown.js';
 import * as docs from '../core/documents.js';
-import { $, boardView, canvasHint, canvasName, drawingCanvas, editor, emptyState, graphCanvas, graphHint, graphTip,
+import { $, button, boardView, canvasHint, canvasName, drawingCanvas, editor, emptyState, graphCanvas, graphHint, graphTip,
     invoke, paneToolbar, preview, tableView, TAURI, wrapper } from './dom.js';
 import { prefs, S, state } from './state.js';
 import { saveSession } from './layout.js';
@@ -19,13 +19,13 @@ function renderPreview() {
     const inner = el('div', 'preview-inner');
     inner.innerHTML = Markdown.parse(editor.value);
     preview.appendChild(inner);
-    preview.querySelectorAll('.wikilink').forEach((a) => {
+    preview.querySelectorAll('.wikilink').forEach((/** @type {HTMLElement} */ a) => {
         a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
     });
     // A task box in the preview ticks the same operation the panel uses, against
     // the task text the index actually reported — not a line number alone.
-    preview.querySelectorAll('li[data-line]').forEach((li) => {
-        const box = li.querySelector('.task-box') || li;
+    preview.querySelectorAll('li[data-line]').forEach((/** @type {HTMLElement} */ li) => {
+        const box = /** @type {HTMLElement} */ (li.querySelector('.task-box')) || li;
         box.onclick = async (ev) => {
             ev.stopPropagation();
             if (!state.file) return;
@@ -38,7 +38,7 @@ function renderPreview() {
         };
     });
     // #tags (inline or frontmatter chips) open the Tags panel on that tag.
-    preview.querySelectorAll('.tag[data-tag]').forEach((t) => {
+    preview.querySelectorAll('.tag[data-tag]').forEach((/** @type {HTMLElement} */ t) => {
         t.onclick = () => selectTag(t.dataset.tag);
     });
     // Relative image paths point at files beside the note, which the webview
@@ -47,7 +47,7 @@ function renderPreview() {
     // Ordinary Markdown links must never navigate the app window itself:
     // web and mail links go to the system browser, #anchors scroll the
     // preview, and relative paths open the note they name.
-    preview.querySelectorAll('a[href]').forEach((a) => {
+    preview.querySelectorAll('a[href]').forEach((/** @type {HTMLAnchorElement} */ a) => {
         a.onclick = (ev) => {
             ev.preventDefault();
             followLink(a.getAttribute('href'));
@@ -136,9 +136,9 @@ function applyView() {
     editor.classList.toggle('hidden', !paneOn || state.view === 'preview');
     preview.classList.toggle('hidden', !paneOn || state.view === 'edit');
     emptyState.classList.toggle('hidden', !paneOn || !!state.file);
-    $('empty-note').disabled = !state.root;
-    $('empty-switch').disabled = !state.root;
-    $('empty-canvas').disabled = !state.root;
+    button('empty-note').disabled = !state.root;
+    button('empty-switch').disabled = !state.root;
+    button('empty-canvas').disabled = !state.root;
     // No destination means no editor: keystrokes here would have nowhere to go.
     editor.disabled = !state.file;
     editor.placeholder = state.file
@@ -153,8 +153,8 @@ function applyView() {
     $('toggle-graph').classList.toggle('active', graphOn);
     $('toggle-table').classList.toggle('active', tableOn);
     $('toggle-board').classList.toggle('active', boardOn);
-    $('toggle-preview').disabled = graphOn || canvasOn || boardOn;
-    $('toggle-split').disabled = graphOn || canvasOn || boardOn;
+    button('toggle-preview').disabled = graphOn || canvasOn || boardOn;
+    button('toggle-split').disabled = graphOn || canvasOn || boardOn;
     // The chips under the pane only mean something in the pane they belong to.
     paneToolbar.classList.toggle('hidden', !graphOn && !canvasOn);
     $('canvas-tools').classList.toggle('hidden', !canvasOn);
