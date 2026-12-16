@@ -38,9 +38,10 @@ class TauriManifestTest(unittest.TestCase):
     def test_every_command_the_page_invokes_is_registered_in_rust(self):
         # A command the frontend invokes and the backend never registered rejects at
         # runtime, which no frontend test can see. Both sides are read from source.
-        page = (ROOT / "src" / "app.js").read_text(encoding="utf-8")
+        sources = [ROOT / "src" / "main.js", *sorted((ROOT / "src" / "app").glob("*.js"))]
+        page = "\n".join(path.read_text(encoding="utf-8") for path in sources)
         invoked = set(re.findall(r"invoke\(\s*['\"]([a-z0-9_]+)['\"]", page))
-        self.assertTrue(invoked, "no invoke() call found in src/app.js")
+        self.assertTrue(invoked, "no invoke() call found in src/main.js or src/app/")
         backend = (TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
         handler = backend.split("tauri::generate_handler![", 1)[1].split("]", 1)[0]
         registered = {token for token in (part.strip() for part in handler.split(","))

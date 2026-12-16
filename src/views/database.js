@@ -2,7 +2,7 @@
 // folder, filtered and sorted. The rows come from Rust (get_folder_metadata),
 // cached against the index scan, so this is a view over data, not a second parser.
 // It owns its own state (the rows, the load status, folder, filter, sort and
-// layout) and reports a chosen row through onOpen; app.js decides what opening
+// layout) and reports a chosen row through onOpen; the app decides what opening
 // means. Moved out of app.js (P2.3); the code is unchanged apart from where its
 // state lives.
 import * as Q from '../qol.js';

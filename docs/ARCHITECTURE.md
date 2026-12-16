@@ -19,7 +19,7 @@ This file is for people working on Zephyr. It covers how the app is put together
 |---|---|
 | `src-tauri/src/` | The Tauri app. `lib.rs` is the bootstrap (module list, command registration); `state.rs` holds `AppState` and the close guard; `commands/` holds the Tauri commands, one file per domain; `canvas.rs`, `graph.rs`, `metadata.rs`, `attachments.rs`, `files.rs` and `watcher.rs` hold the logic; `tests/` holds the unit tests by module |
 | `src-tauri/crates/vault/` | `zephyr-vault`, the crate the app and `zephyr-cli` share: storage, index, prose scanning, search, task edits, the CLI. It has no Tauri or WebView dependency |
-| `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `app.js`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
+| `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `main.js`, `app/`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
 | `dev/ipc-harness/server.py` | Development-only HTTP server that serves `src/` with a `window.__TAURI__` stub backed by a Python mirror of the backend |
 | `dev/` | Benchmarks, the layout check, the icon generator, screenshot and smoke-vault scripts |
 | `tests/` | Node suites (`*.test.mjs`), Python/Chromium suites (`test_*.py`) and shared fixtures (`tests/fixtures/*.json`) |
@@ -65,7 +65,30 @@ So a `# comment` in a Python block is not a heading, and `` `[[Example]]` `` is 
 
 ## Frontend
 
-The frontend is vanilla HTML/CSS/JS with no frameworks, no bundler and no build step: `src/` is the shipped source. The DOM-free interface helpers live in `src/qol.js` (`window.ZephyrQol`) so Node can unit-test them. These include fuzzy matching, find and replace, the outline, editor edits, filters, preferences, kanban columns and calendar dates. Other modules:
+The frontend is vanilla HTML/CSS/JS with no frameworks, no bundler and no build step: `src/` is the shipped source. Every file is a native ES module. `index.html` loads one, `src/main.js`, which imports the rest; nothing is put on `window`.
+
+The app itself lives in `src/app/`, one module per area:
+
+| Module | Owns |
+|---|---|
+| `dom.js` | The Tauri handle, `invoke`, `$` and the page elements the modules look up |
+| `state.js` | The `state` object, preferences, and `S`: the values more than one module reassigns (an ES module cannot assign another module's binding) |
+| `ipc.js` | Wiring the save engine (`core/documents.js`) to the backend; drafts a failed write left behind |
+| `layout.js` | Themes, zen mode, panel widths, the session kept across launches |
+| `modals.js` | DOM helpers and dialogs: ask, confirm, choose, compare, notices |
+| `sidebar.js` | Opening the vault, re-indexing, the file tree, navigation, create/rename/delete, search |
+| `editor.js` | Dirty and saved state, writes, disk conflicts, closing the window, caret and stats |
+| `preview.js` | The rendered preview, links panel, vault images, scroll sync, switching views |
+| `views.js` | Graph, canvas, database and board views, and the chips that drive them |
+| `tabs.js` | The right-hand panel: outline, unresolved links, orphans, tags, tasks |
+| `editing.js` | Find and replace, `[[link]]`/`#tag` completion, formatting, the table-cell editor, pasted attachments |
+| `command-palette.js` | The command palette, quick switcher and templates |
+| `settings.js` | The settings dialog |
+| `events.js` | Keyboard and mouse wiring, the "more" menu, accessible rows, startup |
+
+The modules import each other freely, cycles included, so their top level only declares. Anything that needs another module at load time goes in the module's `setup()`, and anything that touches the page (listeners, the first render) in its `init()`. `main.js` runs every `setup()` and then every `init()`, in a fixed order. A Node test checks that each module's top level holds no loose statements and that `main.js` imports every module.
+
+The DOM-free interface helpers live in `src/qol.js` so Node can unit-test them. These include fuzzy matching, find and replace, the outline, editor edits, filters, preferences, kanban columns and calendar dates. Other modules:
 
 - `src/core/ipc.js` is the single path to the backend.
 - `src/core/documents.js` is the save engine, with per-document sessions, conflicts and the journal.
