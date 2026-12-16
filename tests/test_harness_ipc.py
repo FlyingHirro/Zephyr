@@ -661,7 +661,8 @@ class FeatureIPCTest(unittest.TestCase):
         # A second paste in the same second must not overwrite the first.
         second = self.invoke("save_attachment", {"note": note, "name": "screenshot.png",
                                                 "data": base64.b64encode(png).decode("ascii")})
-        self.assertEqual(second["result"]["path"], str(stored) + "-1")
+        self.assertEqual(Path(second["result"]["path"]), stored.with_name(stored.stem + "-1.png"))
+        self.assertEqual(stored.read_bytes(), png)
         # Attachments are not notes: they stay out of the tree and the index.
         names = {entry["name"] for entry in self.invoke("list_dir", {"dir": str(self.vault)})["result"]}
         self.assertNotIn(self.harness.ATTACHMENT_DIR, names)

@@ -1661,6 +1661,24 @@ def timestamp_stamp() -> str:
     return f"{year:04}-{month:02}-{day:02}-{clock // 3600:02d}{(clock % 3600) // 60:02d}{clock % 60:02d}"
 
 
+def create_unique(directory: Path, name: str, data: bytes) -> Path:
+    """Mirror of lib.rs create_unique: exclusive creation, `stem-N.ext` on a clash."""
+    dot = name.rfind(".")
+    stem, ext = (name[:dot], name[dot + 1:]) if dot > 0 else (name, None)
+    for attempt in range(101):
+        candidate = name if attempt == 0 else (f"{stem}-{attempt}.{ext}" if ext is not None else f"{stem}-{attempt}")
+        path = directory / candidate
+        try:
+            with open(path, "xb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except FileExistsError:
+            continue
+        return path
+    raise ValueError("Too many attachments already named like this")
+
+
 def cmd_save_attachment(args):
     note = Path(args["note"])
     raw = str(args.get("data") or "")
@@ -1677,14 +1695,7 @@ def cmd_save_attachment(args):
     stamp = timestamp_stamp()
     directory = note.parent / ATTACHMENT_DIR
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / f"{stamp}-{stem}"
-    attempt = 1
-    while target.exists():
-        if attempt > 100:
-            raise ValueError("Too many attachments already named like this")
-        target = directory / f"{stamp}-{stem}-{attempt}"
-        attempt += 1
-    target.write_bytes(bytes_)
+    target = create_unique(directory, f"{stamp}-{stem}", bytes_)
     return {"rel": f"{ATTACHMENT_DIR}/{target.name}", "mime": mime,
             "bytes": len(bytes_), "path": str(target)}
 
