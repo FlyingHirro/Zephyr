@@ -497,5 +497,31 @@ class WideBoardTest(BrowserHarness):
         self.run_page({"Tasks.md": b"- [ ] one\n"}, body)
 
 
+class EditorShortcutTest(BrowserHarness):
+    """A Ctrl+Shift shortcut pressed in the editor acts once. The editor's own
+    key handler and the page's both knew the letter, so each acted: bold wrapped
+    twice, zen toggled on and straight back off, the theme skipped one."""
+
+    def test_a_shortcut_in_the_editor_acts_once(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            expect(self.editor(page)).to_have_value("word")
+            page.click("#editor")
+            page.keyboard.press("Control+a")
+            page.keyboard.press("Control+Shift+b")
+            expect(self.editor(page)).to_have_value("**word**")
+            seen["theme"] = page.evaluate("document.documentElement.className")
+            page.keyboard.press("Control+Shift+t")                  # dark -> void, not past it
+            seen["theme after"] = page.evaluate("document.documentElement.className")
+            page.keyboard.press("Control+Shift+z")
+            seen["zen"] = page.evaluate("document.body.classList.contains('zen')")
+
+        self.run_page({"Alpha.md": b"word"}, body)
+        self.assertEqual((seen["theme"], seen["theme after"]), ("", "void"))
+        self.assertTrue(seen["zen"], "zen toggled twice: on and back off")
+
+
 if __name__ == "__main__":
     unittest.main()
