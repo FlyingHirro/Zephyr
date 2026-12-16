@@ -6,9 +6,19 @@
     "target": "ES2022",
     "module": "ES2022",
     "moduleResolution": "bundler",
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": [
+      "ES2023",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "strict": false,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.js", "types/*.d.ts"]
+  "include": [
+    "src/**/*.js",
+    "types/*.d.ts"
+  ],
+  "exclude": [
+    "src/vendor/*.js"
+  ]
 }
