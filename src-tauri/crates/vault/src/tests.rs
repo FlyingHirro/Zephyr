@@ -458,3 +458,42 @@ fn frontmatter_aliases_are_not_expanded() {
     assert!(started.elapsed().as_millis() < 500, "an alias was expanded");
     assert_eq!(fm.fields()[1], ("b".to_string(), String::new()));
 }
+
+/// tests/fixtures/notes/Project plan.md, a note shaped like real ones, as the
+/// index reads it: links, headings, tasks and tags from prose only (never from
+/// the fence inside a fence, or a code span), nested tasks at their own lines,
+/// and its multiline YAML as fields.
+#[test]
+fn a_complex_note_indexes_like_it_reads() {
+    let note = include_str!("../../../../tests/fixtures/notes/Project plan.md");
+    let root = temp_vault("complex-note");
+    let path = root.join("Project plan.md");
+    fs::write(&path, note).unwrap();
+    let meta = scan_note(&path).unwrap();
+    assert_eq!(meta.links, vec!["Grace", "Specs", "RFC 12", "Callout Link"]);
+    assert_eq!(meta.headings, vec!["Q3 plan", "Tasks"]);
+    assert_eq!(meta.tags, vec!["project", "search", "team/search"]);
+    let line_of = |text: &str| note.lines().position(|l| l.contains(text)).unwrap() + 1;
+    let tasks: Vec<(usize, &str, bool, Option<&str>)> =
+        meta.tasks.iter().map(|t| (t.line, t.text.as_str(), t.done, t.due.as_deref())).collect();
+    assert_eq!(
+        tasks,
+        vec![
+            (line_of("Draft [[RFC 12]]"), "Draft [[RFC 12]] 📅 2026-07-01", false, Some("2026-07-01")),
+            (line_of("Review with"), "Review with #team/search", true, None),
+            (line_of("- [ ] Ship"), "Ship", false, None),
+        ]
+    );
+    let fm = read_frontmatter(meta.frontmatter.as_deref().unwrap());
+    assert!(fm.yaml);
+    assert_eq!(
+        fm.fields(),
+        vec![
+            ("title".to_string(), "Q3 plan: search rewrite".to_string()),
+            ("status".to_string(), "active".to_string()),
+            ("owners".to_string(), "Ada, Grace".to_string()),
+            ("summary".to_string(), "Replace the search backend.\nKeep the API stable.".to_string()),
+        ]
+    );
+    fs::remove_dir_all(&root).ok();
+}
