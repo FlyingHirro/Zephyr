@@ -1253,6 +1253,7 @@ body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-r
 .cal-more { display: block; font-size: 10px; color: var(--dim); }
 .embed-board .empty-note { color: var(--dim); font-size: 11.5px; }
 img.missing { opacity: 0.35; filter: grayscale(1); }
+img.remote-blocked { opacity: 0.35; filter: grayscale(1); outline: 1px dashed currentColor; }
 
 @media (max-width: 900px) {
     .board-grid { grid-template-columns: repeat(2, 1fr); }

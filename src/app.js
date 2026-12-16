@@ -2967,7 +2967,19 @@
     // different files), and resolved against the note that rendered them even if
     // the user has moved on by the time a read comes back.
     const ASSET_READS = 6;
+    // Remote images never load: a note is untrusted, and an image on someone
+    // else's server is a read receipt. The CSP (img-src) is what blocks them;
+    // this only says so instead of leaving a broken picture.
+    function markRemoteImages(root) {
+        for (const img of root.querySelectorAll('img')) {
+            if (!/^https?:/i.test(img.getAttribute('src') || '')) continue;
+            img.classList.add('remote-blocked');
+            img.title = `Remote image blocked for privacy: ${img.getAttribute('src')}`;
+        }
+    }
+
     async function loadAssets(root) {
+        markRemoteImages(root);
         if (!TAURI || !state.file) return;
         const note = state.file;
         const imgs = [...root.querySelectorAll('img')].filter((i) => {
