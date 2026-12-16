@@ -219,6 +219,9 @@ function init() {
     });
 
     document.addEventListener('keydown', (ev) => {
+        // A key an element already acted on (the editor's formatting keys, a
+        // menu's Enter) is not a page shortcut as well.
+        if (ev.defaultPrevented) return;
         if (ev.key === 'Escape') {
             if (!actionsMenu.classList.contains('hidden')) { closeActionsMenu(true); return; }
             // The cell editor sits on top of the page, so it is the first thing Esc closes.
