@@ -7,8 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
 globalThis.window = {};
-new Function(src)();
-const Q = globalThis.window.ZephyrQol;
+const Q = await import(new URL('../src/qol.js', import.meta.url));
 
 // The condition is evaluated where the check is written, so a probe that mutates
 // state between checks keeps its meaning when node:test runs the bodies later.
@@ -334,7 +333,9 @@ const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const reached = [...new Set([...appSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
 const missing = reached.filter((id) => !ids.has(id));
 check('every id app.js reaches for exists in index.html', missing.length === 0, missing.join(' '));
-check('index.html loads qol.js before app.js', html.includes('qol.js') && html.indexOf('qol.js') < html.indexOf('app.js'));
+check('index.html loads one ES module and nothing else',
+    (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="app.js"></script>'));
+check('app.js imports qol.js as a module', /^import \* as Q from '\.\/qol\.js';$/m.test(appSrc));
 for (const cls of ['suggest', 'suggest-item', 'result-line', 'result-ln', 'task-jump', 'zen', 'light']) {
     check(`style.css styles .${cls}`, css.includes('.' + cls), `.${cls}`);
 }

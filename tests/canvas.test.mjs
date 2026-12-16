@@ -30,8 +30,8 @@ const canvas = {
 };
 
 globalThis.window = { devicePixelRatio: 1, addEventListener: () => {}, removeEventListener: () => {} };
-new Function(src)();
-const api = globalThis.window.ZephyrCanvas.create(canvas, { onChange: () => {} });
+const CanvasView = await import(new URL('../src/canvas.js', import.meta.url));
+const api = CanvasView.create(canvas, { onChange: () => {} });
 
 const fired = [];
 function fire(type, ev) {
@@ -107,7 +107,7 @@ check('Escape does not delete', api.stats().nodes === 1);
 
 // Double-click on an empty spot adds a node through the handler.
 let added = null;
-const withHandlers = globalThis.window.ZephyrCanvas.create(canvas, {
+const withHandlers = CanvasView.create(canvas, {
     onAdd: (x, y) => { added = { x, y }; }
 });
 withHandlers.setData({ nodes: [{ id: 'z', type: 'text', x: 0, y: 0, width: 100, height: 40, text: 'Z' }], edges: [] });
@@ -126,7 +126,7 @@ const qolCanvas = {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
     width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
 };
-const qol = globalThis.window.ZephyrCanvas.create(qolCanvas, { onChange: () => {} });
+const qol = CanvasView.create(qolCanvas, { onChange: () => {} });
 const fireQol = (type, ev) => qolListeners[type]({ preventDefault: () => {}, ...ev });
 const qdoc = () => qol.getData();
 const qnode = (id) => qdoc().nodes.find(n => n.id === id);
@@ -176,7 +176,7 @@ qol.setColor('1');
 check('a node can be coloured', qnode('a').color === '1', JSON.stringify(qnode('a')));
 qol.setColor(null);
 check('a colour can be cleared', !qnode('a').color, JSON.stringify(qnode('a')));
-check('the palette offers six colours', Object.keys(globalThis.window.ZephyrCanvas.palette).length === 6);
+check('the palette offers six colours', Object.keys(CanvasView.palette).length === 6);
 
 const countBefore = qol.stats().nodes;
 const copyId = qol.duplicateSelected();
@@ -206,7 +206,7 @@ const oddCanvas = {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
     width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
 };
-const odd = globalThis.window.ZephyrCanvas.create(oddCanvas, { onChange: () => {} });
+const odd = CanvasView.create(oddCanvas, { onChange: () => {} });
 odd.setData({
     nodes: [
         { id: 'big', type: 'shape', shape: 'hexagon', x: 10 ** 9, y: -(10 ** 9),
@@ -242,7 +242,7 @@ const roCanvas = {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
     width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
 };
-const ro = globalThis.window.ZephyrCanvas.create(roCanvas, {
+const ro = CanvasView.create(roCanvas, {
     onChange: () => { refusals -= 1; },      // would mean a write nobody asked for
     onReadOnly: () => { refusals += 1; }
 });
@@ -265,7 +265,7 @@ check('a read-only board gains no nodes', untouched.nodes.length === 1);
 check('the editor is told why the edit was refused', refusals > 0, `refusals ${refusals}`);
 let askedToAdd = 0;
 ro.setReadOnly(true);
-const roWithAdd = globalThis.window.ZephyrCanvas.create(roCanvas, {
+const roWithAdd = CanvasView.create(roCanvas, {
     onAdd: () => { askedToAdd += 1; },
     onReadOnly: () => { refusals += 1; }
 });
