@@ -939,6 +939,14 @@ test('dueDate reads the calendar token', () => {
     assert.equal(Q.dueDate('broken 📅 2026-13'), '');
 });
 
+test('taskLabel drops the date a card already shows on its own', () => {
+    assert.equal(Q.taskLabel('ship it 📅 2026-12-11'), 'ship it');
+    assert.equal(Q.taskLabel('call 📅 2026-12-11 after lunch'), 'call after lunch');
+    assert.equal(Q.taskLabel('no date here'), 'no date here');
+    // An invalid date is shown nowhere else, so it stays in the text.
+    assert.equal(Q.taskLabel('broken 📅 2026-13'), 'broken 📅 2026-13');
+});
+
 test('daySlice covers the week ahead, inclusive', () => {
     assert.ok(Q.daySlice('2026-12-18', KANBAN_DAY, 7));
     assert.ok(!Q.daySlice('2026-12-19', KANBAN_DAY, 7));

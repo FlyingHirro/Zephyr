@@ -144,6 +144,7 @@ check('kanban embed renders a board', boardHtml.includes('embed-board') && board
 check('kanban has all five columns', (boardHtml.match(/class="board-col/g) || []).length === 5, String((boardHtml.match(/class="board-col/g) || []).length));
 check('kanban cards keep their text', boardHtml.includes('ship the table') && boardHtml.includes('write the parser'));
 check('kanban shows the due date', boardHtml.includes('2099-05-06'));
+check('kanban shows the due date once', boardHtml.split('2099-05-06').length - 1 === 1, boardHtml);
 check('kanban marks a finished card', boardHtml.includes('board-card done'));
 check('kanban counts each column', /class="board-count">\d+</.test(boardHtml), boardHtml.slice(0, 200));
 check('an undated line is still a card', boardHtml.includes('plain line'));
@@ -154,6 +155,7 @@ check('calendar renders month grids', calHtml.includes('embed-cal') && calHtml.i
 check('calendar shows both months', calHtml.includes('data-month="2099-05"') && calHtml.includes('data-month="2099-11"'));
 check('calendar marks the days that have a task', calHtml.includes('cal-has') && calHtml.includes('thing') && calHtml.includes('other'));
 check('calendar drops undated tasks', !calHtml.includes('no date'));
+check('a day cell does not repeat its own date', !calHtml.includes('2099-05-06</span>') && calHtml.includes('>thing</span>'), calHtml);
 check('calendar marks finished tasks', calHtml.includes('cal-task done'));
 check('calendar fills a whole month of day cells', (calHtml.match(/class="cal-day( cal-\w+)?"/g) || []).length >= 42, String((calHtml.match(/class="cal-day/g) || []).length));
 check('calendar escapes task text', !M.parse('```calendar\n- [ ] <b>bold</b> 📅 2099-05-06\n```').includes('<b>'));

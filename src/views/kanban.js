@@ -97,7 +97,7 @@ function create(boardView, deps) {
         const due = t.due || Q.dueDate(t.text);
         const card = el('div', 'board-card' + (t.done ? ' done' : ''));
         card.draggable = true;
-        card.appendChild(el('div', 'board-card-text', t.text || '(empty task)'));
+        card.appendChild(el('div', 'board-card-text', Q.taskLabel(t.text || '') || '(empty task)'));
         const foot = el('div', 'board-card-foot');
         if (due) foot.appendChild(el('span', 'board-due', `📅 ${due}`));
         foot.appendChild(el('span', 'sub', deps.baseName(t.file)));
