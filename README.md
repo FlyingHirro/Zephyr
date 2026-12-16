@@ -25,7 +25,7 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 - **Canvas**: `.canvas` boards in [JSON Canvas](https://jsoncanvas.org/) format. Boards from other apps are read without losing anything, and a board Zephyr cannot fully edit opens read-only.
 - **Rich Markdown with no dependencies**: tables, callouts, highlighted code, Mermaid flowcharts, LaTeX math, and `kanban` and `calendar` embeds.
 - **An editor that knows Markdown**: highlighting as you type, one undo history for everything (`Ctrl+Z`, `Ctrl+Y`), and folding of headings, lists and code blocks (`Ctrl+Shift+[` and `]`), in [CodeMirror 6](https://codemirror.net/).
-- **Writing comforts**: autosave, split view, templates, a command palette (`Ctrl+Shift+K`), find and replace, link and tag completion, pasted images, three themes and a zen mode.
+- **Writing comforts**: autosave, split view, templates, a command palette (`Ctrl+Shift+K`), find and replace, link and tag completion, pasted or dropped images, three themes and a zen mode.
 
 Press `Ctrl+Shift+K` in the app for the full list of commands and their shortcuts.
 

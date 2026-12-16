@@ -99,7 +99,7 @@ const editorKeys = [
 // Events that go through CodeMirror's own handling, so the app's listeners run
 // first and can stop CodeMirror from acting on them; 'input' is raised by the
 // editor itself. Every other type is a plain DOM listener.
-const ROUTED = new Set(['input', 'keydown', 'paste']);
+const ROUTED = new Set(['input', 'keydown', 'paste', 'drop']);
 
 /** @typedef {{ left: number, right: number, top: number, bottom: number }} Rect */
 
@@ -127,7 +127,7 @@ class TextEditor {
             doc,
             extensions: [
                 CM.history(),
-                CM.Prec.highest(CM.EditorView.domEventHandlers({ keydown: route, paste: route })),
+                CM.Prec.highest(CM.EditorView.domEventHandlers({ keydown: route, paste: route, drop: route })),
                 CM.keymap.of(editorKeys),
                 new CM.LanguageSupport(markdown, [sectionFold]),
                 CM.syntaxHighlighting(markdownStyle),
@@ -240,6 +240,10 @@ class TextEditor {
      * @returns {Rect | null}
      */
     coordsAt(pos, side) { return this.view.coordsAtPos(this.clamp(pos), side || 1); }
+
+    /** The offset in the note at a point on screen, or null off the text.
+     * @param {number} x @param {number} y */
+    posAtCoords(x, y) { return this.view.posAtCoords({ x, y }); }
 
     get readOnly() { return this.flags.readOnly; }
     set readOnly(on) { this.setFlag('readOnly', !!on); }

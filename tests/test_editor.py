@@ -10,6 +10,7 @@ change Zephyr adopted can never be brought back by Ctrl+Z.
 Run: python tests/test_editor.py   (or: python -m unittest discover -s tests)
 """
 import base64
+import json
 import unittest
 from pathlib import Path
 
@@ -243,6 +244,67 @@ class PastedImageTest(BrowserHarness):
         name, data = seen["saved"][0]
         self.assertEqual(data, base64.b64decode(PNG))
         self.assertEqual(seen["text"], f"alpha![](.attachments/{name})")
+
+
+# Drops an image file at `offset` in the note (or, with a selector, on that
+# element) the way the operating system does; true when the page took the drop.
+DROP = """([b64, offset, selector]) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], 'diagram.png', { type: 'image/png' }));
+    let target, x, y;
+    if (selector) {
+        target = document.querySelector(selector);
+        const box = target.getBoundingClientRect();
+        x = box.left + box.width / 2; y = box.top + box.height / 2;
+    } else {
+        target = document.getElementById('editor');
+        const at = document.getElementById('editor-host').editor.coordsAt(offset);
+        x = at.left + 1; y = (at.top + at.bottom) / 2;
+    }
+    const ev = new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true, clientX: x, clientY: y });
+    return !target.dispatchEvent(ev);
+}"""
+
+
+class DroppedImageTest(BrowserHarness):
+    """An image file dropped on the editor is saved beside the note, the same as a
+    pasted one, and linked where it was dropped. Dropped anywhere else, a file is
+    refused, so the webview never navigates away from the app to show it."""
+
+    def test_a_dropped_image_is_attached_where_it_lands(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "first line\nsecond line\n")
+            seen["taken"] = page.evaluate(DROP, [PNG, len("first line"), None])
+            expect(page.locator("#stat-notice")).to_contain_text("Attached")
+            seen["text"] = page.evaluate(self.EDITOR_TEXT)
+            seen["saved"] = sorted(p.name for p in (root / ".attachments").iterdir())
+
+        self.run_page({"Alpha.md": b"first line\nsecond line\n"}, body)
+        self.assertTrue(seen["taken"])
+        self.assertEqual(len(seen["saved"]), 1, seen)
+        self.assertEqual(seen["text"], f"first line![](.attachments/{seen['saved'][0]})\nsecond line\n")
+
+    def test_a_file_dropped_outside_the_editor_is_refused(self):
+        seen = {}
+
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "alpha\n")
+            seen["taken"] = page.evaluate(DROP, [PNG, 0, "#sidebar"])
+
+        self.run_page({"Alpha.md": b"alpha\n"}, body)
+        self.assertTrue(seen["taken"], "the webview would open the dropped file in place of the app")
+
+    def test_the_window_hands_dropped_files_to_the_page(self):
+        # With Tauri's own drag-and-drop handler on, the webview never sees a
+        # dropped file (and on Windows, HTML5 drags such as the board's break).
+        conf = json.loads((ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+        for window in conf["app"]["windows"]:
+            self.assertIs(window.get("dragDropEnabled"), False, window.get("title"))
 
 
 if __name__ == "__main__":
