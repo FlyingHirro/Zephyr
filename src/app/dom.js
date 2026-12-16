@@ -1,5 +1,6 @@
 // Zephyr — The Tauri handle, the IPC entry point and the page elements every module looks up.
 import * as Ipc from '../core/ipc.js';
+import { createEditor } from './code-editor.js';
 
 /** @type {import('../core/ipc.js').TauriBridge | undefined} */
 const TAURI = window.__TAURI__;
@@ -21,7 +22,8 @@ const $ = (id) => document.getElementById(id);
  * @returns {HTMLButtonElement}
  */
 const button = (id) => /** @type {HTMLButtonElement} */ ($(id));
-const editor = /** @type {HTMLTextAreaElement} */ ($('editor'));
+// The note editor: CodeMirror behind the textarea-shaped surface the modules use.
+const editor = createEditor($('editor-host'));
 const preview = $('preview');
 const tree = $('file-tree');
 const results = $('search-results');

@@ -19,15 +19,15 @@ This file is for people working on Zephyr. It covers how the app is put together
 |---|---|
 | `src-tauri/src/` | The Tauri app. `lib.rs` is the bootstrap (module list, command registration); `state.rs` holds `AppState` and the close guard; `commands/` holds the Tauri commands, one file per domain; `canvas.rs`, `graph.rs`, `metadata.rs`, `attachments.rs`, `files.rs` and `watcher.rs` hold the logic; `tests/` holds the unit tests by module |
 | `src-tauri/crates/vault/` | `zephyr-vault`, the crate the app and `zephyr-cli` share: storage, index, prose scanning, search, task edits, the CLI. It has no Tauri or WebView dependency |
-| `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `main.js`, `app/`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
+| `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `main.js`, `app/`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`), plus `vendor/cm6.js`, the editor's prebuilt CodeMirror bundle |
 | `src-tauri/src/dev_server.rs` | Development-only HTTP server (feature `dev-server`) that serves `src/` with a `window.__TAURI__` stub backed by the app's own commands |
-| `dev/` | Benchmarks, the layout check, the icon generator, screenshot and smoke-vault scripts |
+| `dev/` | Benchmarks, the layout check, the icon generator, screenshot and smoke-vault scripts, and `cm6/`, which builds `src/vendor/cm6.js` |
 | `tests/` | Node suites (`*.test.mjs`), Python/Chromium suites (`test_*.py`) and shared fixtures (`tests/fixtures/*.json`) |
 
 ## Design rules
 
 - **Local-first.** Notes are plain `.md` files on disk. There is no database and no cloud.
-- **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus three small crates: `notify` (the vault watcher), `rayon` (graph physics) and `yaml-rust2` (frontmatter, without its optional encoding support). The frontend has no runtime dependencies, and Mermaid and LaTeX are small home-grown subsets.
+- **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus three small crates: `notify` (the vault watcher), `rayon` (graph physics) and `yaml-rust2` (frontmatter, without its optional encoding support). The frontend's one runtime dependency is the editor, CodeMirror 6, shipped as a single prebuilt module (`src/vendor/cm6.js`, 310 KiB minified) so the app keeps no build step. The preview's Markdown, Mermaid and LaTeX are small home-grown subsets.
 - **No Electron.** The UI runs in the system WebView: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows. Node only runs the tests and never ships.
 - **Notes are untrusted input.** See [Security model](#security-model).
 
@@ -87,6 +87,7 @@ The app itself lives in `src/app/`, one module per area:
 | `layout.js` | Themes, zen mode, panel widths, the session kept across launches |
 | `modals.js` | DOM helpers and dialogs: ask, confirm, choose, compare, notices |
 | `sidebar.js` | Opening the vault, re-indexing, the file tree, navigation, create/rename/delete, search |
+| `code-editor.js` | The note editor: CodeMirror 6 behind a textarea-shaped surface (`value`, selection, `scrollTop`, listeners) |
 | `editor.js` | Dirty and saved state, writes, disk conflicts, closing the window, caret and stats |
 | `preview.js` | The rendered preview, links panel, vault images, scroll sync, switching views |
 | `views.js` | Graph, canvas, database and board views, and the chips that drive them |
@@ -110,6 +111,17 @@ The DOM-free interface helpers live in `src/qol.js` so Node can unit-test them. 
 Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`). The sidebar and the right panel each have a draggable hairline (180–480 px and 200–520 px, remembered), and a narrow window clamps both.
 
 ## Subsystems in detail
+
+**The editor** (`src/app/code-editor.js`, P4.3). The note is edited in CodeMirror 6, which replaced a `<textarea>`. The modules still talk to it through the surface they were written against (`editor.value`, `selectionStart`/`selectionEnd`, `scrollTop`, `addEventListener('input' | 'keydown' | …)`, `readOnly`), so the save engine, conflicts and the close guard did not change. Underneath:
+
+- `editor.value = text` is one undoable step covering only the span that differs (`Q.textChange`). The app's own edits (formatting, list continuation, task toggles, replace) share one history with typing. Ctrl+Z and Ctrl+Y undo and redo; Ctrl+Shift+Z stays zen.
+- `editor.load(text)` opens a document with a fresh history, so undo never reaches into the previous note. `editor.reload(text)` adopts a version from disk outside the history, so undo cannot bring back text an outside change replaced and have autosave write it over that change.
+- The app's key handlers run before CodeMirror's keymap, which is CodeMirror's standard keys minus the ones the app owns (Enter is a plain newline, and the app continues lists). A key either one handles is not also a page shortcut.
+- Markdown is highlighted with `md-*` classes that `style.css` colours from the theme variables, so all three themes apply without code. YAML frontmatter is one dim block, by the same rule as the vault crate.
+- Folding works on headings (the section up to the next heading of the same or higher level), lists, quotes, code blocks, tables and frontmatter, from the gutter or with Ctrl+Shift+[ and ] (Ctrl+Alt+[ and ] for everything).
+- The document holds LF only, as the textarea did; the file's own line endings are restored on save.
+
+`dev/cm6/` pins the CodeMirror packages and bundles them into `src/vendor/cm6.js` with esbuild (`npm ci && npm run build`); the file's header lists every package and version it holds, and a Node test checks that against the pins. `src/vendor/cm6.d.ts` declares its exports for the type check. Tests reach the editor as `#editor-host.editor`, and `#editor` is CodeMirror's text element, so `page.fill('#editor', …)` types into it.
 
 **Markdown** (`src/markdown.js`, evaluated in P4.2). The preview keeps its own renderer, which runs synchronously in the page with no dependency. Two alternatives were measured on the 652 CommonMark 0.31.2 spec examples (`dev/commonmark-score.mjs`):
 
@@ -238,7 +250,7 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warni
 
 Measured on one development machine (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.54.4, release build). Treat these as orders of magnitude, not a specification.
 
-- **Startup:** about **0.37 s** from launch until the window has loaded its UI (median of 5, no vault open). `dev/measure-startup.sh` repeats the measurement.
+- **Startup:** about **0.37 s** from launch until the window has loaded its UI (median of 5, no vault open), measured before the CodeMirror editor (P4.3). `dev/measure-startup.sh` repeats the measurement. In headless Chromium the editor bundle takes about 40 ms to import and 10 ms to create, which startup now pays once. In return a 1 MB note opens in about 28 ms, where the textarea took about 230 ms, because CodeMirror only lays out the lines on screen.
 - **Memory** with no vault open: about **223 MB PSS** (440 MB RSS) across three processes: the app, WebKit's page process and WebKit's network process. Most of this is WebKitGTK and the shared GTK libraries, not Zephyr. PSS divides shared libraries between processes, while RSS counts them in full for each process (RSS is the number `top` shows). On Linux, `WEBKIT_DISABLE_DMABUF_RENDERER=1` saved about 40 MB PSS at the cost of more CPU spent drawing.
 - **Mixed vaults at scale** (`dev/bench/make_vault.py`: folders, frontmatter, links, tasks, tags and canvases), release build, median of 3, on an AMD Ryzen 7 5700X3D:
 

@@ -7,7 +7,7 @@ import { baseName, el, fail, notice } from './modals.js';
 import { updateCaret } from './editor.js';
 import { renderPreview } from './preview.js';
 import { touchCanvas } from './views.js';
-import { editorLineHeight, renderOutline, switchTab } from './tabs.js';
+import { renderOutline, switchTab } from './tabs.js';
 import { openPalette } from './command-palette.js';
 import { toggleAutosave } from './settings.js';
 
@@ -46,10 +46,8 @@ function drawFindCount() {
 
 // The match is selected in the editor, so the replacement is one keystroke away.
 function highlightMatch(hit) {
-    editor.selectionStart = hit.start;
-    editor.selectionEnd = hit.end;
-    editor.scrollTop = Q.scrollTopForLine(
-        Q.caretPosition(editor.value, hit.start).line, editorLineHeight(), editor.clientHeight, 26);
+    editor.setSelectionRange(hit.start, hit.end);
+    editor.scrollToLine(Q.caretPosition(editor.value, hit.start).line);
     updateCaret();
 }
 
@@ -132,17 +130,10 @@ function acceptSuggestion(hit) {
     updateCaret();
 }
 
-let probe = null;
-
-// The card sits under the caret: the textarea's own font metrics say how far
-// the text on this line already runs.
+// The card sits under the caret, where the editor drew it.
 function drawSuggestions() {
-    const caret = editor.selectionStart;
-    const lineStart = Q.lineBounds(editor.value, caret).start;
-    if (!probe) probe = document.createElement('canvas').getContext('2d');
-    const cs = getComputedStyle(editor);
-    probe.font = `${cs.fontSize} ${cs.fontFamily}`;
-    const w = probe.measureText(editor.value.slice(lineStart, caret)).width;
+    const at = editor.coordsAt(editor.selectionStart);
+    if (!at) { hideSuggestions(); return; }      // the caret scrolled out of sight
     const list = el('div', 'suggest-list');
     suggestHits.forEach((h, i) => {
         const row = el('div', 'suggest-item' + (i === suggestSel ? ' selected' : ''));
@@ -153,11 +144,9 @@ function drawSuggestions() {
     });
     suggest.textContent = '';
     suggest.appendChild(list);
-    const pos = Q.caretPosition(editor.value, caret);
-    const lh = editorLineHeight();
-    suggest.style.left = Math.max(6, Math.min(wrapper.clientWidth - 210, 26 + w)) + 'px';
-    suggest.style.top = Math.max(4, Math.min(wrapper.clientHeight - 150,
-        (pos.line - 1) * lh - editor.scrollTop + lh + 2)) + 'px';
+    const base = wrapper.getBoundingClientRect();
+    suggest.style.left = Math.max(6, Math.min(wrapper.clientWidth - 210, at.left - base.left)) + 'px';
+    suggest.style.top = Math.max(4, Math.min(wrapper.clientHeight - 150, at.bottom - base.top + 2)) + 'px';
     suggest.classList.remove('hidden');
 }
 
@@ -284,40 +273,19 @@ function duplicateSelection() {
 }
 
 // ---------- visual table-cell editor ----------
-// A textarea has no cells, so an overlay sits over the one the caret is in and
-// writes raw Markdown back when you leave it. A hidden mirror of the editor
-// (same font, padding, width) measures where that cell really is, wrapped
-// lines and all.
-
-let mirror;
+// Table rows are long lines of pipes, so an overlay sits over the cell the caret
+// is in and writes raw Markdown back when you leave it. The editor says where it
+// drew the cell; a cell that wraps gets the rest of the line.
 
 function measureCell(cell) {
-    const style = getComputedStyle(editor);
-    mirror.style.font = style.font;
-    mirror.style.padding = style.padding;
-    mirror.style.width = `${editor.clientWidth}px`;
-    mirror.style.transform = `translateY(${-editor.scrollTop}px)`;
-    mirror.textContent = '';
-    const lines = editor.value.split('\n');
-    const lineStart = Q.lineBounds(editor.value, cell.start).start;
-    for (let i = 0; i < cell.line; i++) {
-        const row = el('div', 'mirror-line');
-        if (i === cell.line - 1) {
-            const from = cell.start - lineStart, to = cell.end - lineStart;
-            row.appendChild(document.createTextNode(lines[i].slice(0, from)));
-            const span = el('span', 'mirror-cell');
-            span.textContent = lines[i].slice(from, to);
-            row.appendChild(span);
-            row.appendChild(document.createTextNode(lines[i].slice(to)));
-        } else {
-            row.textContent = lines[i];
-        }
-        mirror.appendChild(row);
-    }
-    const span = mirror.lastChild.querySelector('.mirror-cell');
-    const r = span.getBoundingClientRect();
+    const from = editor.coordsAt(cell.start, 1);
+    const to = editor.coordsAt(cell.end, -1);
+    if (!from || !to) return null;
     const base = wrapper.getBoundingClientRect();
-    return { left: r.left - base.left, top: r.top - base.top, width: r.width, height: r.height };
+    const oneLine = Math.abs(to.top - from.top) < 2;
+    const right = oneLine ? to.right : base.right - 34;
+    return { left: from.left - base.left, top: from.top - base.top, width: right - from.left,
+        height: (oneLine ? from.bottom : to.bottom) - from.top };
 }
 
 function openCellEditor() {
@@ -325,6 +293,7 @@ function openCellEditor() {
     const cell = Q.tableBlockAt(editor.value, editor.selectionStart);
     if (!cell) { notice('The cursor is not inside a table cell.'); return; }
     const box = measureCell(cell);
+    if (!box) { notice('Scroll the cell into view first.'); return; }
     cellEdit.value = cell.value;
     cellEdit.dataset.start = String(cell.start);
     cellEdit.dataset.end = String(cell.end);
@@ -386,7 +355,6 @@ async function savePastedFile(file) {
 // Values that need other modules, set once every module has loaded (main.js).
 function setup() {
     suggest = el('div', 'suggest hidden');
-    mirror = el('div', 'mirror');
 }
 
 // Wiring that touches the page, run by main.js once every module has loaded.
@@ -414,7 +382,6 @@ function init() {
     $('replace-all').onclick = replaceAllMatches;
     $('toggle-find').onclick = openFind;
     wrapper.appendChild(suggest);
-    wrapper.appendChild(mirror);
 
     cellEdit.addEventListener('keydown', (ev) => {
         ev.stopPropagation();   // typing into a cell is not a keyboard shortcut
@@ -442,7 +409,7 @@ function init() {
 
 export { findHits, findSel, findTimer, findOpts, openFind, hideFind, runFind, drawFindCount, highlightMatch,
     stepFind, replaceCurrent, replaceAllMatches, suggest, suggestHits, suggestKind, suggestSel, hideSuggestions,
-    tagRequest, refreshSuggestions, acceptSuggestion, probe, drawSuggestions, suggestKey, wrapSelection, prefixLine,
+    tagRequest, refreshSuggestions, acceptSuggestion, drawSuggestions, suggestKey, wrapSelection, prefixLine,
     cycleHeading, duplicateLine, insertAtCaret, insertToday, toggleTaskLine, applyFormat, duplicateSelection,
-    mirror, measureCell, openCellEditor, closeCellEditor, MAX_ATTACHMENT_BYTES, fileToBase64, savePastedFile, setup,
+    measureCell, openCellEditor, closeCellEditor, MAX_ATTACHMENT_BYTES, fileToBase64, savePastedFile, setup,
     init };

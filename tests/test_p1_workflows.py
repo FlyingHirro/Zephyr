@@ -28,7 +28,7 @@ class LinkResolutionTest(BrowserHarness):
 
     def open_hub_preview(self, page, expect):
         self.jump(page, "Hub")
-        expect(self.editor(page)).to_have_value(self.FILES["Hub.md"].decode())
+        self.expect_text(page, self.FILES["Hub.md"].decode())
         page.click("#toggle-preview")
         expect(page.locator("#preview .wikilink")).to_have_count(5)
 
@@ -65,7 +65,7 @@ class RenameTest(BrowserHarness):
     def test_a_dotted_title_stays_a_note(self):
         def body(page, root, expect):
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("alpha body\n")
+            self.expect_text(page, "alpha body\n")
             self.act(page, "rename-file")
             page.fill("#rename-input", "Release 1.2")
             page.press("#rename-input", "Enter")
@@ -77,7 +77,7 @@ class RenameTest(BrowserHarness):
             # Reopening from the tree reads the same bytes back.
             self.jump(page, "Beta")
             self.jump(page, "Release 1.2")
-            expect(self.editor(page)).to_have_value("alpha body\n")
+            self.expect_text(page, "alpha body\n")
 
         self.run_page({"Alpha.md": b"alpha body\n", "Beta.md": b"[[Alpha]]\n"}, body)
 
@@ -150,7 +150,7 @@ class ExternalChangeTest(BrowserHarness):
             # refreshed after every save), then the user switches to vault B before
             # it arrives.
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("a\n")
+            self.expect_text(page, "a\n")
             page.evaluate("(a) => window.__TAURI__.core.invoke('harness_delay', a)",
                           {"ms": 1500, "commands": ["vault_index", "list_canvas"], "roots": [str(root)]})
             page.fill("#editor", "a, edited\n")
@@ -216,7 +216,7 @@ class DatabaseViewTest(BrowserHarness):
             page.keyboard.type("beta")
             page.locator(".table-row:not(.head)").first.click()
             expect(self.editor(page)).to_be_visible()
-            expect(self.editor(page)).to_have_value("---\nrank: 2\n---\nbeta body\n")
+            self.expect_text(page, "---\nrank: 2\n---\nbeta body\n")
             expect(page.locator("#table-view")).to_be_hidden()
             page.click("#toggle-table")
             expect(page.locator(".table-filter")).to_have_value("beta")
@@ -507,11 +507,11 @@ class EditorShortcutTest(BrowserHarness):
 
         def body(page, root, expect):
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("word")
+            self.expect_text(page, "word")
             page.click("#editor")
             page.keyboard.press("Control+a")
             page.keyboard.press("Control+Shift+b")
-            expect(self.editor(page)).to_have_value("**word**")
+            self.expect_text(page, "**word**")
             seen["theme"] = page.evaluate("document.documentElement.className")
             page.keyboard.press("Control+Shift+t")                  # dark -> void, not past it
             seen["theme after"] = page.evaluate("document.documentElement.className")

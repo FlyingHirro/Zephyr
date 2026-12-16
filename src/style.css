@@ -339,7 +339,7 @@ body.no-panel #right-panel { display: none; }
 .save-state.saved { color: var(--accent); }
 /* An unresolved outside change is a decision the user still owes, not a tint. */
 .save-state.conflict { color: var(--danger); }
-body.writing #editor { opacity: 0.86; }
+body.writing #editor-host { opacity: 0.86; }
 
 /* Four clusters: reading, layout, note tools, file ops. The hairlines are what
    stop ten icons from reading as one long fence. */
@@ -374,27 +374,68 @@ body.writing #editor { opacity: 0.86; }
 /* Chips that float over the pane span both halves, so they never straddle the divider. */
 #editor-wrapper.split .find-bar, #editor-wrapper.split .pane-toolbar, #editor-wrapper.split .pane-tip { grid-area: 1 / 1 / 2 / 3; }
 
-#editor {
+/* The note editor is CodeMirror (src/app/code-editor.js): #editor-host is its box
+   in the pane, .cm-scroller scrolls, and #editor is the text itself. --pad-x is
+   the side margin; the fold gutter sits inside the left one. */
+#editor-host {
     /* Everything in the pane shares this one cell. Without it the note auto-places
        into an implicit row at the bottom, and the floating chips sit over blank space. */
     grid-area: 1 / 1;
-    width: 100%;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    --pad-x: 34px;
+}
+#editor-host .cm-editor {
     height: 100%;
     background: var(--ink);
     color: var(--text);
-    border: none;
-    padding: 30px 34px;
-    font-family: var(--font-mono);
     font-size: var(--editor-size, 13.5px);
+}
+#editor-host .cm-editor.cm-focused { outline: none; }
+#editor-host .cm-scroller {
+    font-family: var(--font-mono);
     line-height: 1.8;
-    resize: none;
-    outline: none;
-    tab-size: 4;
     scrollbar-width: thin;
     scrollbar-color: var(--line) transparent;
 }
-#editor::placeholder { color: var(--dim); }
-#editor-wrapper.split #editor { border-right: 1px solid var(--line-soft); }
+#editor {
+    padding: 30px var(--pad-x) 30px 4px;
+    color: var(--text);
+    caret-color: var(--text);
+    tab-size: 4;
+}
+/* Text starts at the margin, as it did in the textarea. */
+#editor .cm-line { padding: 0; }
+#editor ::selection, #editor::selection { background: var(--accent-soft); }
+#editor-host .cm-placeholder { color: var(--dim); }
+#editor-host .cm-gutters {
+    background: transparent;
+    border: none;
+    color: var(--dim);
+    padding-left: max(0px, calc(var(--pad-x) - 20px));
+}
+#editor-host .cm-foldGutter .cm-gutterElement { width: 16px; text-align: center; cursor: pointer; opacity: 0.55; }
+#editor-host .cm-foldGutter .cm-gutterElement:hover { color: var(--accent); opacity: 1; }
+#editor .cm-foldPlaceholder {
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    color: var(--muted);
+    border-radius: 4px;
+    padding: 0 5px;
+    margin: 0 3px;
+}
+/* Markdown, highlighted while typing. Marks (#, **, `, >) recede behind the text. */
+#editor .md-heading { color: var(--accent); font-weight: 600; }
+#editor .md-strong { font-weight: 700; }
+#editor .md-emphasis { font-style: italic; }
+#editor .md-strike { text-decoration: line-through; }
+#editor .md-link { color: var(--accent); }
+#editor .md-code { color: var(--accent-2); }
+#editor .md-quote { color: var(--muted); }
+#editor .md-mark { color: var(--dim); }
+#editor .md-meta { color: var(--muted); }
+#editor-wrapper.split #editor-host { border-right: 1px solid var(--line-soft); }
 #stat-sel { color: var(--accent-2); }
 /* A quiet "that worked" line; it never opens a dialog. */
 #stat-notice { color: var(--accent-2); }
@@ -1102,7 +1143,8 @@ body.zen #editor-header { border-bottom: none; }
 body.zen .pane-resizer { display: none; }
 /* The note owns the whole window in zen, so the padding keeps the text column near
    860px instead of running edge to edge across a wide monitor. */
-body.zen #editor { padding: 40px max(34px, calc((100% - 860px) / 2)); }
+body.zen #editor-host { --pad-x: max(34px, calc((100% - 860px) / 2)); }
+body.zen #editor { padding-top: 40px; padding-bottom: 40px; }
 body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-right: max(40px, calc((100% - 860px) / 2)); }
 
 /* ---------- Motion and narrow windows ---------- */
@@ -1120,7 +1162,8 @@ body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-r
     .vault-bar .ghost-btn span { display: none; }
     #editor-wrapper.split { grid-template-columns: 1fr; }
     #editor-wrapper.split #preview { display: none !important; }
-    #editor, #preview { padding-left: 22px; padding-right: 22px; }
+    #editor-host { --pad-x: 22px; }
+    #preview { padding-left: 22px; padding-right: 22px; }
     .panel-tabs { gap: 4px; padding: 9px 10px; }
     .tab { padding: 8px 9px; font-size: 11.5px; }
     #editor-header { padding: 10px 14px; gap: 12px; }
@@ -1216,9 +1259,7 @@ body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-r
 .board-due { color: var(--tone); font-size: 11px; font-variant-numeric: tabular-nums; }
 
 /* ---------- visual table-cell editor ----------
-   The overlay sits over the cell the caret was in. .mirror is a hidden copy of
-   the editor with the same font, padding and width, so the cell's measured box
-   is where the wrapped text really lands. */
+   The overlay sits over the cell the caret was in, where the editor drew it. */
 .cell-edit {
     position: absolute; z-index: 12;
     background: var(--surface-2); border: 1px solid var(--accent-line); border-radius: 7px;
@@ -1226,13 +1267,6 @@ body.zen #preview { padding-left: max(40px, calc((100% - 860px) / 2)); padding-r
     font-size: var(--editor-size, 13.5px); line-height: 1.8;
     resize: vertical; outline: none; box-shadow: var(--shadow);
 }
-.mirror {
-    position: absolute; inset: 0; visibility: hidden; pointer-events: none; overflow: hidden;
-    white-space: pre-wrap; word-break: break-word;
-    font-family: var(--font-mono); font-size: var(--editor-size, 13.5px); line-height: 1.8;
-}
-.mirror-line { display: block; }
-.mirror-cell { background: var(--accent-soft); }
 
 /* ---------- kanban / calendar embeds in the preview ---------- */
 .embed-board { display: flex; gap: 10px; overflow-x: auto; padding: 4px 0 12px; }

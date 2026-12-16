@@ -14,11 +14,6 @@ import { chipButton, renderBoard, renderGraph } from './views.js';
 
 // ---------- outline, unresolved links, orphans ----------
 
-function editorLineHeight() {
-    const px = parseFloat(getComputedStyle(editor).lineHeight);
-    return Number.isFinite(px) ? px : parseFloat(getComputedStyle(editor).fontSize) * 1.5;
-}
-
 function renderOutline() {
     outlinePanel.textContent = '';
     if (state.canvas) { outlinePanel.appendChild(el('div', 'empty-note', 'Canvas files have no headings.')); return; }
@@ -452,5 +447,5 @@ function renderTasks() {
     }
 }
 
-export { editorLineHeight, renderOutline, switchTab, tagMatches, selectTag, tagRow, renderTags, DUE_MARK,
+export { renderOutline, switchTab, tagMatches, selectTag, tagRow, renderTags, DUE_MARK,
     taskMarkerOf, taskTextOf, setTaskState, setDueToken, applyTaskText, editActiveTask, editTask, renderTasks };

@@ -158,11 +158,23 @@ function selectionWords(text) {
     return String(text).split(/\s+/).filter(Boolean).length;
 }
 
-// Where a textarea must scroll so `line` sits comfortably in view.
-function scrollTopForLine(line, lineHeight, clientHeight, padTop) {
-    const top = (padTop || 0) + (Math.max(1, line) - 1) * (lineHeight || 20);
-    return Math.max(0, top - clientHeight * 0.4);
+// The one span where `next` differs from `text`: { from, to, insert } over `text`.
+// The editor applies `editor.value = next` as this change, so an edit the app
+// makes is one undoable step and the rest of the note (and the caret, folds and
+// highlighting around it) is left alone. A surrogate pair is never cut in half.
+function textChange(text, next) {
+    const a = String(text), b = String(next);
+    const max = Math.min(a.length, b.length);
+    let head = 0;
+    while (head < max && a.charCodeAt(head) === b.charCodeAt(head)) head++;
+    if (head > 0 && head < max && isHighSurrogate(a.charCodeAt(head - 1))) head--;
+    let tail = 0;
+    while (tail < max - head && a.charCodeAt(a.length - 1 - tail) === b.charCodeAt(b.length - 1 - tail)) tail++;
+    if (tail > 0 && isLowSurrogate(a.charCodeAt(a.length - tail)) && a.length - tail > head) tail--;
+    return { from: head, to: a.length - tail, insert: b.slice(head, b.length - tail) };
 }
+const isHighSurrogate = (c) => c >= 0xd800 && c <= 0xdbff;
+const isLowSurrogate = (c) => c >= 0xdc00 && c <= 0xdfff;
 
 // Wrap or unwrap a selection: typing the marker over already-marked text
 // takes it off again, so Ctrl+B on bold text goes back to plain.
@@ -1043,7 +1055,7 @@ function sizedCache(limit) {
 }
 
 export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
-    replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, scrollTopForLine, wrap,
+    replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
     graphSubset, taskFilter, groupTasks, matchLines, hslHex, luminance, folderHash, normalizeColor,
