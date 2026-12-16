@@ -31,15 +31,17 @@ def harness():
     return module
 
 
-RUST_SOURCES = [ROOT / "src-tauri" / "src" / "lib.rs",
-                *sorted((ROOT / "src-tauri" / "crates" / "vault" / "src").glob("*.rs"))]
+RUST_SOURCES = [*sorted((ROOT / "src-tauri" / "src").rglob("*.rs")),
+                *sorted((ROOT / "src-tauri" / "crates" / "vault" / "src").rglob("*.rs"))]
+# The app crate's own sources (the graph layout lives in src-tauri/src/graph.rs).
+APP_SOURCES = sorted((ROOT / "src-tauri" / "src").rglob("*.rs"))
 
 
 def rust_limits():
     """Every `const MAX_…: usize = …;` in the app and the shared vault crate, evaluated."""
     source = "\n".join(p.read_text(encoding="utf-8") for p in RUST_SOURCES)
     out = {}
-    for name, expr in re.findall(r"^(?:pub )?const (MAX_\w+): \w+ = ([^;]+);", source, flags=re.M):
+    for name, expr in re.findall(r"^(?:pub(?:\(crate\))? )?const (MAX_\w+): \w+ = ([^;]+);", source, flags=re.M):
         if re.fullmatch(r"[\d_ *+]+", expr.strip()):
             out[name] = eval(expr.replace("_", ""))  # digits, spaces and * only
     return out
@@ -116,11 +118,11 @@ class GraphPhysicsTest(unittest.TestCase):
     h = harness()
 
     def test_the_layout_numbers_are_one_shared_copy(self):
-        rust = (ROOT / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        rust = "\n".join(p.read_text(encoding="utf-8") for p in APP_SOURCES)
         page = (ROOT / "src" / "graph.js").read_text(encoding="utf-8")
         for name, value in GRAPH["constants"].items():
             kind = "usize" if name == "GRAPH_RELAX_SWEEPS" else "f64"
-            found = re.search(rf"^const {name}: {kind} = ([^;]+);", rust, flags=re.M)
+            found = re.search(rf"^(?:pub(?:\(crate\))? )?const {name}: {kind} = ([^;]+);", rust, flags=re.M)
             self.assertIsNotNone(found, f"lib.rs has no {name}")
             expr = found.group(1).strip()
             if re.fullmatch(r'[\d.]+', expr):

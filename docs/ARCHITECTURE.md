@@ -17,7 +17,7 @@ This file is for people working on Zephyr. It covers how the app is put together
 
 | Path | What it holds |
 |---|---|
-| `src-tauri/src/lib.rs` | The Tauri app: commands, window state, the close guard, the vault watcher, graph physics, canvas validation, attachments |
+| `src-tauri/src/` | The Tauri app. `lib.rs` is the bootstrap (module list, command registration); `state.rs` holds `AppState` and the close guard; `commands/` holds the Tauri commands, one file per domain; `canvas.rs`, `graph.rs`, `metadata.rs`, `attachments.rs`, `files.rs` and `watcher.rs` hold the logic; `tests/` holds the unit tests by module |
 | `src-tauri/crates/vault/` | `zephyr-vault`, the crate the app and `zephyr-cli` share: storage, index, prose scanning, search, task edits, the CLI. It has no Tauri or WebView dependency |
 | `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `app.js`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
 | `dev/ipc-harness/server.py` | Development-only HTTP server that serves `src/` with a `window.__TAURI__` stub backed by a Python mirror of the backend |
