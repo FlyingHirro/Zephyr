@@ -724,35 +724,6 @@ def valid_date(raw: str):
     return raw if year >= 1 and 1 <= day <= days_in_month(year, month) else None
 
 
-def has_checkbox(line: str) -> bool:
-    trimmed = line.lstrip()
-    return trimmed.startswith(("- [", "* [", "+ [")) and \
-        ("[ ]" in trimmed or "[x]" in trimmed or "[X]" in trimmed)
-
-
-def strip_due(line: str) -> str:
-    chars = list(line)
-    try:
-        at = chars.index("\N{CALENDAR}")
-    except ValueError:
-        return line.rstrip()
-    i = at + 1
-    while i < len(chars) and chars[i].isspace():
-        i += 1
-    while i < len(chars) and not chars[i].isspace():
-        i += 1
-    return "".join(chars[:at] + chars[i:]).rstrip()
-
-
-def set_task_due_line(line: str, due) -> bool:
-    """The older date-only rule from before one task operation existed: kept as a
-    reference for the token shape. apply_task_edit_at is what the commands use."""
-    if not has_checkbox(line):
-        return False
-    base = strip_due(line)
-    return f"{base} \N{CALENDAR} {due}" if due is not None else base
-
-
 def _lines(text: str) -> list[str]:
     # Rust's str::lines(): split on \n, drop one trailing \r, no final empty line.
     parts = text.split("\n")
@@ -1041,75 +1012,6 @@ def canvas_read_at(path: Path) -> dict:
         raw["id"] = f"e{i}" if not str(raw.get("id", "")).strip() else str(raw["id"]).strip()
     return {"doc": doc, "revision": revision_of(data), "read_only": read_only,
             "problems": missing_type + problems, "bytes": len(data)}
-
-
-def normalize_canvas(doc) -> dict:
-    """Old mirror of lib.rs normalize_canvas: kept only as a reference for the shape
-    of the previous clamping rules; the canvas commands no longer use it."""
-    nodes_in = doc.get("nodes") or []
-    edges_in = doc.get("edges") or []
-    if len(nodes_in) > MAX_CANVAS_NODES:
-        raise ValueError(f"Canvas has {len(nodes_in)} nodes (max {MAX_CANVAS_NODES})")
-    if len(edges_in) > MAX_CANVAS_EDGES:
-        raise ValueError(f"Canvas has {len(edges_in)} edges (max {MAX_CANVAS_EDGES})")
-
-    def coord(v, fallback=0.0):
-        if isinstance(v, (int, float)) and math.isfinite(float(v)):
-            return float(v)
-        return fallback
-
-    ids = set()
-    nodes = []
-    for raw in nodes_in:
-        ident = str(raw.get("id", "")).strip()
-        if not ident:
-            raise ValueError("Canvas node without an id")
-        if ident in ids:
-            raise ValueError(f'Duplicate canvas node id "{ident}"')
-        ids.add(ident)
-        kind = raw.get("type")
-        if kind not in ("text", "shape", "link"):
-            kind = "text"
-        shape = raw.get("shape")
-        if shape is not None and shape not in CANVAS_SHAPES:
-            shape = "rounded"
-        if kind == "shape" and shape is None:
-            shape = "rounded"
-        link = raw.get("link")
-        if kind == "link" and not str(link or "").strip():
-            raise ValueError(f'Link node "{ident}" has no target')
-        node = {"id": ident, "type": kind,
-                "x": max(-8000.0, min(8000.0, coord(raw.get("x")))),
-                "y": max(-8000.0, min(8000.0, coord(raw.get("y")))),
-                "width": max(60.0, min(1200.0, coord(raw.get("width"), 220.0))),
-                "height": max(30.0, min(900.0, coord(raw.get("height"), 60.0)))}
-        if kind == "shape":
-            node["shape"] = shape
-        if kind == "link":
-            node["link"] = str(link).strip()
-        else:
-            node["text"] = str(raw.get("text") or "")[:MAX_CANVAS_TEXT]
-        if raw.get("color"):
-            node["color"] = raw["color"]
-        nodes.append(node)
-
-    edge_ids = set()
-    edges = []
-    for i, raw in enumerate(edges_in):
-        from_id, to_id = str(raw.get("fromId", "")), str(raw.get("toId", ""))
-        if from_id not in ids or to_id not in ids:
-            raise ValueError(f'Edge "{str(raw.get("id", ""))}" points at a node that is not on the canvas')
-        eid = str(raw.get("id") or "").strip() or f"e{i}"
-        if eid in edge_ids:
-            raise ValueError(f'Duplicate canvas edge id "{eid}"')
-        edge_ids.add(eid)
-        edge = {"id": eid, "fromId": from_id, "toId": to_id}
-        if raw.get("label"):
-            edge["label"] = str(raw["label"])[:MAX_CANVAS_LABEL]
-        if raw.get("color"):
-            edge["color"] = raw["color"]
-        edges.append(edge)
-    return {"nodes": nodes, "edges": edges}
 
 
 def stamp_files(paths) -> list:
