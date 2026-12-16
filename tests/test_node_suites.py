@@ -24,6 +24,7 @@ NODE_FILES = [
     "tests/dates.test.mjs",
     "tests/ipc.test.mjs",
     "tests/navigation.test.mjs",
+    "tests/vendor.test.mjs",
 ]
 
 # Claims that must exist in the suites, so a deleted check cannot pass silently.
