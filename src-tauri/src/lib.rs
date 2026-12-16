@@ -1325,6 +1325,46 @@ fn safe_attachment_name(raw: &str, mime: &str) -> String {
     }
 }
 
+/// Writes `bytes` to a new file in `dir` named `name`, or `stem-1.ext`,
+/// `stem-2.ext` … when that is taken. The filesystem decides what is taken
+/// (`create_new`, which fails on an existing name in the same step that creates
+/// it), so two pastes landing in the same second can never overwrite each other
+/// or a file put there by something else. The bytes are fsynced; a write that
+/// fails removes the half-written file instead of leaving it behind.
+fn create_unique(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    // `.hidden` has no extension; `a.tar.gz` keeps `.gz` last.
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (&name[..dot], Some(&name[dot + 1..])),
+        _ => (name, None),
+    };
+    for attempt in 0..=100 {
+        let candidate = match (attempt, ext) {
+            (0, _) => name.to_string(),
+            (n, Some(ext)) => format!("{stem}-{n}.{ext}"),
+            (n, None) => format!("{stem}-{n}"),
+        };
+        let path = dir.join(&candidate);
+        let mut file = match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if let Err(e) = std::io::Write::write_all(&mut file, bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(format!("{}: {e}", path.display()));
+        }
+        return Ok(path);
+    }
+    Err("Too many attachments already named like this".to_string())
+}
+
+/// Pasted and dropped files go to `.attachments/` beside the note that received
+/// them, and the note links to them as `.attachments/<name>`. (A single vault-wide
+/// folder was considered: it would turn every link into `../../.attachments/…`,
+/// which breaks as soon as the note's folder moves; per-folder attachments move
+/// with their folder. Any image path relative to the note, the vault-wide
+/// `.attachments/` of other apps included, is read the same way by read_asset.)
 fn save_attachment_at(note: &Path, name: &str, bytes: &[u8]) -> Result<Attachment, String> {
     if bytes.is_empty() {
         return Err("Nothing to save".to_string());
@@ -1340,16 +1380,7 @@ fn save_attachment_at(note: &Path, name: &str, bytes: &[u8]) -> Result<Attachmen
     let mime = mime_for(Some(name), bytes);
     let stem = safe_attachment_name(name, &mime);
     let stamp = timestamp_stamp();
-    let mut file = dir.join(format!("{stamp}-{stem}"));
-    let mut attempt = 1;
-    while file.exists() {
-        if attempt > 100 {
-            return Err("Too many attachments already named like this".to_string());
-        }
-        file = dir.join(format!("{stamp}-{stem}-{attempt}"));
-        attempt += 1;
-    }
-    fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    let file = create_unique(&dir, &format!("{stamp}-{stem}"), bytes)?;
     Ok(Attachment {
         rel: format!(
             "{ATTACHMENT_DIR}/{}",
@@ -2985,6 +3016,26 @@ mod tests {
         let asset = read_asset_at(&file).expect("asset");
         assert_eq!(asset.mime, "image/png");
         assert_eq!(base64_decode(&asset.data).expect("decoded"), png);
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_attachment_never_overwrites_a_file_already_there() {
+        let root = temp_vault("attach-unique");
+        let dir = root.join(".attachments");
+        write(&dir.join("shot.png"), "first");
+        write(&dir.join("shot-1.png"), "second");
+        let made = create_unique(&dir, "shot.png", b"third").expect("created");
+        assert_eq!(made, dir.join("shot-2.png"), "the extension stays last");
+        assert_eq!(fs::read(&made).unwrap(), b"third");
+        assert_eq!(fs::read_to_string(dir.join("shot.png")).unwrap(), "first");
+        assert_eq!(fs::read_to_string(dir.join("shot-1.png")).unwrap(), "second");
+        // No extension: the counter is simply appended.
+        write(&dir.join("blob"), "x");
+        assert_eq!(create_unique(&dir, "blob", b"y").unwrap(), dir.join("blob-1"));
+        // A dotfile's dot is not an extension separator.
+        write(&dir.join(".hidden"), "x");
+        assert_eq!(create_unique(&dir, ".hidden", b"y").unwrap(), dir.join(".hidden-1"));
         fs::remove_dir_all(&root).ok();
     }
 
