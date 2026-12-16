@@ -922,7 +922,7 @@ test('KANBAN_COLUMNS carries a tone for each column', () => {
 });
 
 // ---------- link resolution: the shared fixture ----------
-// The same cases run against lib.rs and the Python harness.
+// The same cases run against lib.rs (the vault crate's own test).
 
 const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/link-resolution.json', import.meta.url)), 'utf8'));
 {
@@ -931,7 +931,7 @@ const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/li
   const table = Q.linkTable(linkFixture.files.map(abs), (p) => p.slice(root.length + 1));
   for (const c of linkFixture.resolve) {
     const got = table.resolve(c.link);
-    test(`link ${JSON.stringify(c.link)} resolves like lib.rs and the harness`, () => {
+    test(`link ${JSON.stringify(c.link)} resolves like lib.rs`, () => {
       assert.equal(got.path, c.path === null ? null : abs(c.path), c.why || '');
       assert.deepEqual(got.candidates, c.candidates.map(abs));
     });

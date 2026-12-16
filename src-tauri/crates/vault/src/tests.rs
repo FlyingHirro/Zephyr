@@ -11,8 +11,7 @@ fn temp_vault(tag: &str) -> PathBuf {
     dir
 }
 
-/// tests/fixtures/link-resolution.json: the same answers the page (qol.js) and
-/// the Python harness give.
+/// tests/fixtures/link-resolution.json: the same answers the page (qol.js) gives.
 #[test]
 fn links_resolve_like_the_page_and_the_harness() {
     let fixture: serde_json::Value =

@@ -1,12 +1,12 @@
-"""Round-three regressions from the P0 review, in a real browser against the dev harness.
+"""Round-three regressions from the P0 review, in a real browser against the Rust dev server.
 
 The reviewer reproduced these with artificial delays and filesystem failures, and every
 one of them was a silent data-loss window: an outside reload arriving after a keystroke,
 a rename that moved an older version, the disk badge overwriting with no revision,
 autosave that quietly stopped, a failed navigation that left an editor with no document
 behind it, a failed save that locked the editor forever, and a trash move that called a
-function the refactor had removed. The harness answers like lib.rs and can delay or fail
-named commands, so these checks drive the real frontend under its real CSP.
+function the refactor had removed. The dev server runs lib.rs's own commands and can delay or
+fail named ones, so these checks drive the real frontend under its real CSP.
 
 Run: python tests/test_p0_round3.py   (or: python -m unittest discover -s tests)
 """

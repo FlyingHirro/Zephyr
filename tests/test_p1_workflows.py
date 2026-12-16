@@ -1,4 +1,4 @@
-"""The P1 workflow checks, in a real browser against the dev IPC harness.
+"""The P1 workflow checks, in a real browser against the Rust dev server.
 
 Each class is one "Done when" line of the P1 roadmap (the reliability roadmap,
 removed in 70f5ffb; see git history). Shares the throwaway-vault harness of tests/test_note_switch.py. Needs playwright plus Chromium.
@@ -96,8 +96,8 @@ class RenameTest(BrowserHarness):
 
 class ExternalChangeTest(BrowserHarness):
     """P1.2: outside renames, swaps and late answers converge on the real file set
-    without a restart. The harness has no watcher, so this is the fallback poll
-    finding them; Rust's watcher only makes it sooner."""
+    without a restart. The dev server's watcher has no event channel to the page,
+    so this is the fallback poll finding them; in the app the watcher makes it sooner."""
 
     def tree(self, page):
         return sorted(t.strip() for t in page.locator(".tree-name").all_inner_texts())
@@ -157,7 +157,7 @@ class ExternalChangeTest(BrowserHarness):
             page.clock.run_for(1000)             # the autosave lands
             expect(self.badge(page)).to_contain_text("Saved")
             page.clock.run_for(1000)             # the index refresh for vault A is asked for
-            self.server.VAULT = other
+            self.server.set_vault(other)
             page.click("#open-folder")
             expect(page.locator(".tree-name", has_text="OnlyInB")).to_have_count(1)
             page.wait_for_timeout(2500)          # A's late answer has arrived by now

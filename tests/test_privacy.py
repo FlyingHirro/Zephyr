@@ -4,7 +4,7 @@ A Markdown image pointing at a remote server is a tracking pixel (it leaks the
 reader's IP address and the moment they read the note). The CSP in
 src-tauri/tauri.conf.json therefore allows images only from the app itself and
 from data:/blob: URLs, which is how vault images are shown (read_asset returns
-their bytes). The harness serves the page under that same CSP.
+their bytes). The dev server serves the page under that same CSP.
 """
 import json
 import threading

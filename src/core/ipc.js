@@ -1,5 +1,5 @@
-// The page's one door to the backend (src-tauri/src/lib.rs, or the dev harness's
-// Python mirror). Two promises, whatever the bridge does underneath:
+// The page's one door to the backend (src-tauri/src/lib.rs; in the browser tests,
+// the same commands behind the dev server's HTTP stand-in). Two promises, whatever the bridge does underneath:
 //   - a result arrives exactly as the backend sent it. A conflict, a missing file
 //     or a stale task is a *result* (see WriteOutcome), never an exception, so the
 //     draft and the disk version reach the UI intact;

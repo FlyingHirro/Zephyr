@@ -20,7 +20,7 @@ This file is for people working on Zephyr. It covers how the app is put together
 | `src-tauri/src/` | The Tauri app. `lib.rs` is the bootstrap (module list, command registration); `state.rs` holds `AppState` and the close guard; `commands/` holds the Tauri commands, one file per domain; `canvas.rs`, `graph.rs`, `metadata.rs`, `attachments.rs`, `files.rs` and `watcher.rs` hold the logic; `tests/` holds the unit tests by module |
 | `src-tauri/crates/vault/` | `zephyr-vault`, the crate the app and `zephyr-cli` share: storage, index, prose scanning, search, task edits, the CLI. It has no Tauri or WebView dependency |
 | `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `main.js`, `app/`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
-| `dev/ipc-harness/server.py` | Development-only HTTP server that serves `src/` with a `window.__TAURI__` stub backed by a Python mirror of the backend |
+| `src-tauri/src/dev_server.rs` | Development-only HTTP server (feature `dev-server`) that serves `src/` with a `window.__TAURI__` stub backed by the app's own commands |
 | `dev/` | Benchmarks, the layout check, the icon generator, screenshot and smoke-vault scripts |
 | `tests/` | Node suites (`*.test.mjs`), Python/Chromium suites (`test_*.py`) and shared fixtures (`tests/fixtures/*.json`) |
 
@@ -37,7 +37,7 @@ These guarantees must survive every refactor:
 
 - **Atomic writes.** A save writes a temp file beside the target (`create_new`), writes the bytes, `fsync`s it, then replaces the target. The original is never deleted first.
 - **Optimistic concurrency.** Every read returns a `revision` (`revision_of`, computed from the bytes), and every save sends the revision it believes is on disk. If the file changed outside Zephyr, the save comes back as a **conflict** rather than overwriting it. The user then picks Compare, Save a copy, Reload or Overwrite, and only Overwrite drops the version check.
-- **Bytes are preserved.** CRLF or LF line endings and a missing final newline come back exactly as they were read. `tests/fixtures/text-rules.json` pins these rules for the Rust side, the harness and the page.
+- **Bytes are preserved.** CRLF or LF line endings and a missing final newline come back exactly as they were read. `tests/fixtures/text-rules.json` pins these rules for the Rust side and the page.
 - **Each document owns its saves.** A session holds the path, the draft, an edit counter and the version it last read. Autosave, `Ctrl+S`, task ticks, navigation, rename and quit all go through that session. A timer can never write a file you have already left, and text typed while a write is in flight stays dirty instead of being marked saved.
 - **Draft journal.** A save that cannot land leaves its draft in `.zephyr-journal/`. The journal mirrors the vault's layout, so `Projects/Gamma.md` and `Projects-Gamma.md` keep separate drafts. There is one entry per file, it is listed in Settings and can be discarded, and it is never indexed. When a file disappears, its draft is kept and only written back if the user chooses to.
 - **Three-state window close guard.** Closing the window flushes unsaved work first. Only a close the page has authorized goes through, and a cancelled dialog or a failed save re-arms the guard.
@@ -59,9 +59,9 @@ So a `# comment` in a Python block is not a heading, and `` `[[Example]]` `` is 
 
 **Tags** are `#tags` in the text plus `tags:` in the frontmatter (`tags: a, b`, `tags: [a, b]` or a `- item` list, with `tag:` as a synonym). They are case-insensitive. Nested tags (`#project/alpha`) are included when you pick the parent, and all-digit tags like `#123` are ignored. The frontmatter parser is hand-written for these shapes and is not a general YAML parser.
 
-**Due dates** are a `📅 YYYY-MM-DD` token on a task line. The day must exist on the calendar (leap years are checked), and the same rule applies in Rust, the harness and the page.
+**Due dates** are a `📅 YYYY-MM-DD` token on a task line. The day must exist on the calendar (leap years are checked), and the same rule applies in Rust and the page.
 
-**Link resolution** (`LinkTable`) tries the vault-relative path first (`[[Projects/Alpha]]`), then falls back to a bare name match, ignoring case. When several notes match, the link is ambiguous and every candidate is reported. `tests/fixtures/link-resolution.json` is shared by the app, the CLI and the harness.
+**Link resolution** (`LinkTable`) tries the vault-relative path first (`[[Projects/Alpha]]`), then falls back to a bare name match, ignoring case. When several notes match, the link is ambiguous and every candidate is reported. `tests/fixtures/link-resolution.json` is shared by the app, the CLI and the page.
 
 ## Frontend
 
@@ -103,7 +103,7 @@ Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`)
 
 **Graph view** (`Ctrl+G`). The physics runs in Rust (`graph_seed`, `graph_tick`, `graph_stop`). A spatial hash puts nodes into 200 px cells so repulsion only reads neighbouring cells, and `rayon` spreads the force math across cores. Springs stay serial because they write two nodes at once. The backend accepts up to 4000 nodes and keeps the busiest above that. The canvas only draws: each frame takes the flat coordinate array from `graph_tick`, and a dragged node is pinned by index. If the backend is unreachable, the page falls back to its own simulation.
 
-A link is a relation between two notes, not a count of mentions. Repeating `[[Beta]]` in one note is still one edge, and two notes linking each other is also one edge. Room is measured in node size, so a hub pushes its neighbours further out. Gravity weakens as notes are added, and once the forces cool, a contact sweep stops two notes being drawn on top of each other. A refresh with the same notes and links does not move anything. Each layout is named, so a late reply cannot revive or move one the user has closed. `tests/fixtures/graph-physics.json` pins these cases for Rust, `graph.js` and the harness.
+A link is a relation between two notes, not a count of mentions. Repeating `[[Beta]]` in one note is still one edge, and two notes linking each other is also one edge. Room is measured in node size, so a hub pushes its neighbours further out. Gravity weakens as notes are added, and once the forces cool, a contact sweep stops two notes being drawn on top of each other. A refresh with the same notes and links does not move anything. Each layout is named, so a late reply cannot revive or move one the user has closed. `tests/fixtures/graph-physics.json` pins these numbers and cases for both layout engines: Rust (`graph_seed`/`graph_tick`) and the fallback in `graph.js` that takes over if the backend layout fails. Each engine's own tests run the same file.
 
 **Canvas** (`.canvas`, [JSON Canvas 1.0](https://jsoncanvas.org/spec/1.0/)). A board is read exactly as the file holds it. Coordinates, node types, shapes, edge keys and properties Zephyr does not draw are kept as they are, not clamped, renamed or dropped. Zephyr can draw text, shape (`rounded`, `square`, `diamond`, `ellipse`, `hexagon`), note-link and file nodes, plus edges written as `fromId`/`toId` or `fromNode`/`toNode`. A board that uses anything outside that set opens **read-only** and is never written back. Edits are refused past 300 nodes or 600 edges, and a candidate over 1 MB is rejected on its exact UTF-8 byte count before the original is touched. Canvas files are listed in the tree but are not indexed or searched.
 
@@ -163,23 +163,26 @@ cd src-tauri && cargo tauri build      # release build and bundles
 
 On Windows, `Zephyr.vbs` starts an already-built app without a console window.
 
-### Dev IPC harness
+### Dev server
 
-`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub. Every `invoke()` is POSTed to `/ipc/<command>` and answered by a Python mirror of the backend. It also serves the app's CSP, so browser checks run under the same rules. It exposes `harness_delay` and `harness_fail` so tests can inject latency and failures.
+`src-tauri/src/dev_server.rs` (built with the `dev-server` feature, never part of the app) serves `src/` over HTTP with a `window.__TAURI__` stub. Every `invoke()` is POSTed to `/ipc/<command>` and runs through `commands()`, the same handler list the app registers, on Tauri's mock runtime. Arguments are decoded and answers encoded exactly as in the app, so the browser suites test the real backend. Only what needs a desktop is stood in for: `open_vault` answers the configured folder instead of showing a picker, `open_external` applies the allowlist and opens nothing, `close_window` records the authorised close, and `close_requested` runs the window's close decision. The server sends the app's CSP, so browser checks run under the same rules.
+
+Test-only commands: `harness_delay` and `harness_fail` inject latency and failures, `harness_calls` counts what the page sent, `harness_vault` sets the folder the next `open_vault` picks, and `harness_state` reports the close guard, the graph layout, the watcher and the backend's limits. `tests/devserver.py` starts a server on a free port for a test, building it on first use (or set `ZEPHYR_DEV_SERVER` to a prebuilt binary).
 
 ```bash
-python dev/ipc-harness/server.py     # http://127.0.0.1:8123/  (ZEPHYR_VAULT, ZEPHYR_PORT)
+cd src-tauri && cargo run --features dev-server --bin zephyr-dev-server
+                                     # http://127.0.0.1:8123/  (ZEPHYR_VAULT, ZEPHYR_PORT)
 python dev/smoke-vault.py            # a throwaway 60-note vault in .smoke-vault/
 python dev/screenshots.py            # regenerate docs/screenshots/
 ```
 
-Never point the harness at `examples/vault`: anything that touches the editor autosaves. **Every new or renamed Rust command must be mirrored in the harness**, and the shared fixtures plus `tests/test_shared_rules.py` catch drift between the two.
+Never point the server at `examples/vault`: anything that touches the editor autosaves. A new command needs nothing here: once it is in `commands()`, the dev server serves it.
 
 ### Test suites
 
 ```bash
 cd src-tauri && cargo test --workspace     # Rust: storage, index, prose, journal, close guard, graph, canvas, CLI
-python -m pytest tests                     # everything else: harness IPC, Chromium regressions, layout,
+python -m pytest tests                     # everything else: dev server IPC, Chromium regressions, layout,
                                            # the Node suites, manifests, icons, encoding, privacy
 node --test tests/qol.test.mjs             # (any single Node suite; pytest runs them all)
 python dev/layout-check.py                 # the Chromium layout checks on their own
@@ -211,4 +214,4 @@ Measured on one development machine (Arch Linux, Hyprland/Wayland, 16 threads, W
 
   These run on a worker thread, not the window's thread. `ZEPHYR_BENCH_VAULT=<vault> cargo test --release --lib -- --ignored --nocapture bench_vault_at_scale` measures a vault of your own.
 - **Graph crowding** (`dev/bench/graph_crowding.py`): on a 240-note vault the map grew from 346 px to 697 px across, and overlapping notes went from 12 pairs to 0. On a 1,200-note hub vault, overlapping pairs went from 1,389 to 129.
-- **Workflows** (`dev/bench/run.py`): drives the real frontend in Chromium against the harness while opening a vault, typing for a minute, searching while typing, opening an image-heavy note, editing outside the app with the board open, and idling. It records request counts, stale renders, input delay and heap use, and `--compare before.json after.json` prints the difference.
+- **Workflows** (`dev/bench/run.py`): drives the real frontend in Chromium against the dev server while opening a vault, typing for a minute, searching while typing, opening an image-heavy note, editing outside the app with the board open, and idling. It records request counts, stale renders, input delay and heap use, and `--compare before.json after.json` prints the difference.

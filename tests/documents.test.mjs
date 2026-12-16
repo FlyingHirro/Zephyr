@@ -599,7 +599,7 @@ test('a flush reports a rejected write instead of throwing', async () => {
 });
 
 // tests/fixtures/text-rules.json: the page computes the same revision for the
-// same bytes as lib.rs and the harness, so "unchanged" means the same thing on
+// same bytes as lib.rs, so "unchanged" means the same thing on
 // both sides of the IPC.
 const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
 for (const c of textRules.revision) {

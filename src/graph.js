@@ -14,7 +14,7 @@ const SIM_MAX_EDGES = 8000;
 const MIN_SCALE = 0.2, MAX_SCALE = 4;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-// The layout's numbers, shared with src-tauri/src/lib.rs and the dev harness by
+// The layout's numbers, shared with the Rust layout (src-tauri/src/graph.rs) by
 // tests/fixtures/graph-physics.json: repulsion takes a node's own size into
 // account and grows with the vault, a hub's springs are weak, gravity lets go as
 // notes are added, and no two notes may end up drawn on top of each other.
@@ -785,7 +785,7 @@ function create(canvas, onSelect, sim) {
         nodeCount: () => nodes.length,
         backend: () => (sim && backendLive ? 'rust' : 'local')
     };
-    canvas.graph = api;   // handle for dev probes (tests/*.mjs, the IPC harness)
+    canvas.graph = api;   // handle for dev probes (tests/*.mjs, the browser suites)
     return api;
 }
 
