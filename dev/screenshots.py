@@ -19,8 +19,6 @@ from devserver import DevServer  # noqa: E402
 VIEW = {"width": 1360, "height": 820}
 
 
-
-
 def seed(vault: Path) -> None:
     shutil.copytree(ROOT / "examples" / "vault", vault, dirs_exist_ok=True)
     topics = ["Research", "Writing", "Garden", "Reading", "Travel", "Recipes"]
@@ -60,15 +58,19 @@ def main() -> None:
                 page.goto(server.url)
                 page.click("#open-folder")
                 page.locator(".tree-name", has_text="welcome").first.click()
+                page.click("#editor")                     # the shortcut acts from the editor
                 page.keyboard.press("Control+e")          # split: editor and preview
                 page.wait_for_timeout(600)
                 page.screenshot(path=str(OUT / "editor.png"))
 
                 page.keyboard.press("Control+e")
                 page.keyboard.press("Control+g")
-                page.wait_for_function(
-                    "() => { const g = document.getElementById('graph-canvas').graph;"
-                    " return g && g.positions().length > 20; }")
+                # Polled from here: the page's CSP refuses wait_for_function's eval.
+                for _ in range(200):
+                    if page.evaluate("(() => { const g = document.getElementById('graph-canvas').graph;"
+                                     " return !!g && g.positions().length > 20; })()"):
+                        break
+                    page.wait_for_timeout(100)
                 page.wait_for_timeout(4000)               # let the layout settle
                 page.evaluate("document.getElementById('graph-canvas').graph.fit()")
                 page.wait_for_timeout(500)
