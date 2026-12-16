@@ -26,7 +26,11 @@ pub(crate) fn counts_as_change(res: &notify::Result<notify::Event>) -> bool {
 /// moved. Replaces any watcher from a previous vault; the old debounce thread
 /// notices `alive` and exits.
 #[tauri::command]
-pub fn watch_vault(root: String, app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+pub fn watch_vault<R: tauri::Runtime>(
+    root: String,
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
     let path = vault_path(&state, &root)?;
     {
         let slot = state.watcher.lock().map_err(|e| e.to_string())?;
