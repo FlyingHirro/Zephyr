@@ -531,6 +531,9 @@ body.writing #editor-host { opacity: 0.86; }
 }
 .task-box.done { background: var(--accent-soft); border-color: var(--accent-line); }
 li.done { color: var(--dim); }
+/* A task's box takes the bullet's place, so its words line up with a plain item's. */
+#preview li[data-line] { list-style: none; }
+#preview li[data-line] > .task-box { margin: 0 5px 0 -20px; }
 #preview li[data-line] .task-box { cursor: pointer; }
 #preview li[data-line] .task-box:hover { border-color: var(--accent); }
 
