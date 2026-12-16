@@ -97,7 +97,7 @@ class NodeSuiteTest(unittest.TestCase):
 
     def test_node_suites_pass(self):
         try:
-            result = subprocess.run(["node", "--test", *NODE_FILES], cwd=ROOT,
+            result = subprocess.run(["node", "--test", "--test-reporter=spec", *NODE_FILES], cwd=ROOT,
                                     capture_output=True, text=True, timeout=300)
         except FileNotFoundError:
             self.fail("node is not installed; the frontend suites cannot run")
