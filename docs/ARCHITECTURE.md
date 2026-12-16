@@ -1,0 +1,188 @@
+# Zephyr architecture
+
+This file is for people working on Zephyr. It covers how the app is put together, what it promises about your files, how each subsystem behaves, and how it is tested and measured. The [README](../README.md) is the short version for users.
+
+- [Layout of the repository](#layout-of-the-repository)
+- [Design rules](#design-rules)
+- [Data integrity](#data-integrity)
+- [The vault index](#the-vault-index)
+- [Frontend](#frontend)
+- [Subsystems in detail](#subsystems-in-detail)
+- [Security model](#security-model)
+- [Command line (`zephyr-cli`)](#command-line-zephyr-cli)
+- [Development and tests](#development-and-tests)
+- [Performance](#performance)
+
+## Layout of the repository
+
+| Path | What it holds |
+|---|---|
+| `src-tauri/src/lib.rs` | The Tauri app: commands, window state, the close guard, the vault watcher, graph physics, canvas validation, attachments |
+| `src-tauri/crates/vault/` | `zephyr-vault`, the crate the app and `zephyr-cli` share: storage, index, prose scanning, search, task edits, the CLI. It has no Tauri or WebView dependency |
+| `src/` | The frontend: plain HTML/CSS/JS with no build step (`index.html`, `app.js`, `qol.js`, `markdown.js`, `graph.js`, `canvas.js`, `core/`, `views/`) |
+| `dev/ipc-harness/server.py` | Development-only HTTP server that serves `src/` with a `window.__TAURI__` stub backed by a Python mirror of the backend |
+| `dev/` | Benchmarks, the layout check, the icon generator, screenshot and smoke-vault scripts |
+| `tests/` | Node suites (`*.test.mjs`), Python/Chromium suites (`test_*.py`) and shared fixtures (`tests/fixtures/*.json`) |
+
+## Design rules
+
+- **Local-first.** Notes are plain `.md` files on disk. There is no database and no cloud.
+- **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus two small crates: `notify` (the vault watcher) and `rayon` (graph physics). The frontend has no runtime dependencies, and Mermaid and LaTeX are small home-grown subsets.
+- **No Electron.** The UI runs in the system WebView: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows. Node only runs the tests and never ships.
+- **Notes are untrusted input.** See [Security model](#security-model).
+
+## Data integrity
+
+These guarantees must survive every refactor:
+
+- **Atomic writes.** A save writes a temp file beside the target (`create_new`), writes the bytes, `fsync`s it, then replaces the target. The original is never deleted first.
+- **Optimistic concurrency.** Every read returns a `revision` (`revision_of`, computed from the bytes), and every save sends the revision it believes is on disk. If the file changed outside Zephyr, the save comes back as a **conflict** rather than overwriting it. The user then picks Compare, Save a copy, Reload or Overwrite, and only Overwrite drops the version check.
+- **Bytes are preserved.** CRLF or LF line endings and a missing final newline come back exactly as they were read. `tests/fixtures/text-rules.json` pins these rules for the Rust side, the harness and the page.
+- **Each document owns its saves.** A session holds the path, the draft, an edit counter and the version it last read. Autosave, `Ctrl+S`, task ticks, navigation, rename and quit all go through that session. A timer can never write a file you have already left, and text typed while a write is in flight stays dirty instead of being marked saved.
+- **Draft journal.** A save that cannot land leaves its draft in `.zephyr-journal/`. The journal mirrors the vault's layout, so `Projects/Gamma.md` and `Projects-Gamma.md` keep separate drafts. There is one entry per file, it is listed in Settings and can be discarded, and it is never indexed. When a file disappears, its draft is kept and only written back if the user chooses to.
+- **Three-state window close guard.** Closing the window flushes unsaved work first. Only a close the page has authorized goes through, and a cancelled dialog or a failed save re-arms the guard.
+- **Nothing is overwritten by accident.** New notes and canvases are created exclusively (`create_new`). Deletes move the file to `.trash/`, in the folder it was deleted from: `Projects/Alpha.md` goes to `.trash/Projects/Alpha.md`. A move never replaces a file already there (a hard link is refused on a taken name, and a later delete becomes `Alpha.md~2`). Attachments are created exclusively as well, and a name clash becomes `shot-1.png`.
+
+Folders named `.git`, `node_modules`, `.obsidian`, `.trash`, `.attachments` and `.zephyr-journal` are skipped by the vault scan.
+
+## The vault index
+
+One pass over the vault collects links, backlinks, headings, tags and tasks for every note (`crates/vault/src/index.rs`). The result is cached and rebuilt only when a file's modification time or size changes. The freshness check is a stat-only probe that runs across threads.
+
+**What counts as prose** (`crates/vault/src/prose.rs`). Headings, tasks, wiki-links and inline tags come from prose only:
+
+- The YAML frontmatter at the top of a note is skipped.
+- Fenced code blocks are skipped. A fence is three or more backticks or tildes, closed by a run of the same character that is at least as long. An unclosed fence runs to the end of the note.
+- Inline code spans are masked. A run of N backticks is closed by the next run of exactly N.
+
+So a `# comment` in a Python block is not a heading, and `` `[[Example]]` `` is not a link. Task line numbers still count the skipped lines, so task edits land on the right line. The page's Outline (`qol.js outline()`) uses the same fence rule, and the `prose` cases in `tests/fixtures/text-rules.json` run against all three implementations.
+
+**Tags** are `#tags` in the text plus `tags:` in the frontmatter (`tags: a, b`, `tags: [a, b]` or a `- item` list, with `tag:` as a synonym). They are case-insensitive. Nested tags (`#project/alpha`) are included when you pick the parent, and all-digit tags like `#123` are ignored. The frontmatter parser is hand-written for these shapes and is not a general YAML parser.
+
+**Due dates** are a `📅 YYYY-MM-DD` token on a task line. The day must exist on the calendar (leap years are checked), and the same rule applies in Rust, the harness and the page.
+
+**Link resolution** (`LinkTable`) tries the vault-relative path first (`[[Projects/Alpha]]`), then falls back to a bare name match, ignoring case. When several notes match, the link is ambiguous and every candidate is reported. `tests/fixtures/link-resolution.json` is shared by the app, the CLI and the harness.
+
+## Frontend
+
+The frontend is vanilla HTML/CSS/JS with no frameworks, no bundler and no build step: `src/` is the shipped source. The DOM-free interface helpers live in `src/qol.js` (`window.ZephyrQol`) so Node can unit-test them. These include fuzzy matching, find and replace, the outline, editor edits, filters, preferences, kanban columns and calendar dates. Other modules:
+
+- `src/core/ipc.js` is the single path to the backend.
+- `src/core/documents.js` is the save engine, with per-document sessions, conflicts and the journal.
+- `src/core/navigation.js` handles leaving and opening documents.
+- `src/views/` holds the database view and the board.
+- `src/markdown.js` is the Markdown renderer: headings, lists, tables, callouts, fenced code with highlighting, a Mermaid flowchart subset, a LaTeX subset, and the `kanban` and `calendar` embeds.
+- `src/graph.js` draws the graph canvas, and `src/canvas.js` is the `.canvas` editor.
+
+Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`). The sidebar and the right panel each have a draggable hairline (180–480 px and 200–520 px, remembered), and a narrow window clamps both.
+
+## Subsystems in detail
+
+**Graph view** (`Ctrl+G`). The physics runs in Rust (`graph_seed`, `graph_tick`, `graph_stop`). A spatial hash puts nodes into 200 px cells so repulsion only reads neighbouring cells, and `rayon` spreads the force math across cores. Springs stay serial because they write two nodes at once. The backend accepts up to 4000 nodes and keeps the busiest above that. The canvas only draws: each frame takes the flat coordinate array from `graph_tick`, and a dragged node is pinned by index. If the backend is unreachable, the page falls back to its own simulation.
+
+A link is a relation between two notes, not a count of mentions. Repeating `[[Beta]]` in one note is still one edge, and two notes linking each other is also one edge. Room is measured in node size, so a hub pushes its neighbours further out. Gravity weakens as notes are added, and once the forces cool, a contact sweep stops two notes being drawn on top of each other. A refresh with the same notes and links does not move anything. Each layout is named, so a late reply cannot revive or move one the user has closed. `tests/fixtures/graph-physics.json` pins these cases for Rust, `graph.js` and the harness.
+
+**Canvas** (`.canvas`, [JSON Canvas 1.0](https://jsoncanvas.org/spec/1.0/)). A board is read exactly as the file holds it. Coordinates, node types, shapes, edge keys and properties Zephyr does not draw are kept as they are, not clamped, renamed or dropped. Zephyr can draw text, shape (`rounded`, `square`, `diamond`, `ellipse`, `hexagon`), note-link and file nodes, plus edges written as `fromId`/`toId` or `fromNode`/`toNode`. A board that uses anything outside that set opens **read-only** and is never written back. Edits are refused past 300 nodes or 600 edges, and a candidate over 1 MB is rejected on its exact UTF-8 byte count before the original is touched. Canvas files are listed in the tree but are not indexed or searched.
+
+**Kanban hub** (`Ctrl+Shift+G`). The hub collects every task into Overdue, Today, Upcoming, Backlog and Done, sorted by the `📅` date. Dragging a card rewrites the date on disk (`set_task_due`): Overdue gets yesterday, Today gets today, Upcoming gets three days out, Backlog removes the date, and Done ticks the box. Every task edit checks both the file's version and the line's text before writing. Dates are calendar days in local time, never instants, so they stay correct across midnight and daylight-saving changes (`tests/dates.test.mjs`).
+
+**Database view** (`Ctrl+Shift+V`). The current folder is shown as a spreadsheet, with columns for words, tasks, modification time, tags and every frontmatter key. Rust parses the frontmatter once per vault and caches it.
+
+**Watcher.** `notify` watches the vault and tells the page when something changed outside the app. Reading the vault does not count as a change. A 15-second poll is the fallback.
+
+**Attachments.** A pasted or dropped file is saved in `.attachments/` beside the note, with a timestamped name, and `![](.attachments/…)` is inserted at the cursor. A single vault-wide folder was considered and rejected: every link would become `../../.attachments/…` and break when a folder moves, while per-folder attachments move with their folder. Images in the preview are read through `read_asset` and shown as `data:` URLs (up to 6 MB in, 4 MB shown).
+
+## Security model
+
+Notes are treated as untrusted:
+
+- Markdown links and images may only point at `http(s)`, `mailto` or a relative path. `javascript:`, `file:` and other schemes render as plain text.
+- Web links open in the system browser.
+- The Content Security Policy (`src-tauri/tauri.conf.json`) blocks injected scripts (`script-src 'self'`, `object-src 'none'`, no frames).
+- **Remote images are blocked.** `img-src` is `'self' data: blob:`, so `![](https://tracker.example/pixel.png)` is never fetched and cannot leak your IP address or the time you read the note. The preview marks such an image as blocked. Vault images do not need the network because they arrive as `data:` URLs from `read_asset`. `tests/test_privacy.py` checks this in Chromium under the real CSP.
+- The backend refuses any path outside the vault picked in the folder dialog.
+- Zephyr sends no telemetry.
+
+## Command line (`zephyr-cli`)
+
+`zephyr-cli` runs vault commands without a window and prints JSON, so scripts and agents can work with a vault. It is built from `crates/vault`, the same crate as the app's storage, index, search, link resolution and task rules, so the two cannot drift apart. It needs no Tauri or WebView to build: `cd src-tauri && cargo build --release -p zephyr-vault`. Like the app, it never touches a file outside the vault.
+
+```bash
+zephyr-cli list   --vault ~/notes          # every note: path, rel, name, words, tags, links, headings
+zephyr-cli search --vault ~/notes "graph view"
+zephyr-cli get    --vault ~/notes Projects/Alpha    # content + metadata + backlinks
+zephyr-cli add    --vault ~/notes "Inbox/Idea" "text of the note"   # or pipe the text on stdin
+zephyr-cli tasks  --vault ~/notes --open   # or --done
+zephyr-cli tags   --vault ~/notes          # counts; `tags work` lists the notes tagged #work (and #work/...)
+zephyr-cli backlinks --vault ~/notes Alpha
+zephyr-cli stats  --vault ~/notes
+```
+
+You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be named by its name (`Alpha`), its vault path (`Projects/Alpha`) or a full path, and a vault path wins over a name. `add` creates folders as needed and refuses to overwrite. Output is indented on a terminal and on one line when piped (`--pretty` and `--compact` override this). Exit codes are 0 for success, 1 when the command failed and 2 for bad usage. Errors go to stderr as `{"error": "..."}`.
+
+## Development and tests
+
+### Prerequisites
+
+- [Rust](https://rustup.rs/) (stable) and the [Tauri prerequisites](https://tauri.app/start/prerequisites/):
+  - **Windows**: Visual Studio Build Tools with the *Desktop development with C++* workload.
+  - **Debian/Ubuntu**: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libsoup-3.0-dev librsvg2-dev`.
+  - **Arch**: `webkit2gtk-4.1 libxdo gtk3 libsoup3 openssl`.
+- The Tauri CLI: `cargo install tauri-cli --locked`.
+- For the browser tests: Python 3.11+, `pip install pytest playwright` and `python -m playwright install chromium`, plus Node 22+.
+
+```bash
+cd src-tauri && cargo tauri dev        # run in dev mode
+cd src-tauri && cargo tauri build      # release build and bundles
+./Zephyr.sh                            # rebuild and launch (Linux/macOS); Zephyr.bat on Windows
+./Zephyr.sh --install                  # Linux: app-menu entry plus zephyr/zephyr-cli on PATH
+```
+
+On Windows, `Zephyr.vbs` starts an already-built app without a console window.
+
+### Dev IPC harness
+
+`dev/ipc-harness/server.py` serves `src/` over HTTP with a `window.__TAURI__` stub. Every `invoke()` is POSTed to `/ipc/<command>` and answered by a Python mirror of the backend. It also serves the app's CSP, so browser checks run under the same rules. It exposes `harness_delay` and `harness_fail` so tests can inject latency and failures.
+
+```bash
+python dev/ipc-harness/server.py     # http://127.0.0.1:8123/  (ZEPHYR_VAULT, ZEPHYR_PORT)
+python dev/smoke-vault.py            # a throwaway 60-note vault in .smoke-vault/
+python dev/screenshots.py            # regenerate docs/screenshots/
+```
+
+Never point the harness at `examples/vault`: anything that touches the editor autosaves. **Every new or renamed Rust command must be mirrored in the harness**, and the shared fixtures plus `tests/test_shared_rules.py` catch drift between the two.
+
+### Test suites
+
+```bash
+cd src-tauri && cargo test --workspace     # Rust: storage, index, prose, journal, close guard, graph, canvas, CLI
+python -m pytest tests                     # everything else: harness IPC, Chromium regressions, layout,
+                                           # the Node suites, manifests, icons, encoding, privacy
+node --test tests/qol.test.mjs             # (any single Node suite; pytest runs them all)
+python dev/layout-check.py                 # the Chromium layout checks on their own
+```
+
+`cargo test` needs a linker: MSVC's `link.exe` on Windows, or the system `cc` elsewhere. `cargo check --all-targets` type-checks without linking.
+
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux, Windows and macOS are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
+## Performance
+
+Measured on one development machine (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.54.4, release build). Treat these as orders of magnitude, not a specification.
+
+- **Startup:** about **0.37 s** from launch until the window has loaded its UI (median of 5, no vault open). `dev/measure-startup.sh` repeats the measurement.
+- **Memory** with no vault open: about **223 MB PSS** (440 MB RSS) across three processes: the app, WebKit's page process and WebKit's network process. Most of this is WebKitGTK and the shared GTK libraries, not Zephyr. PSS divides shared libraries between processes, while RSS counts them in full for each process (RSS is the number `top` shows). On Linux, `WEBKIT_DISABLE_DMABUF_RENDERER=1` saved about 40 MB PSS at the cost of more CPU spent drawing.
+- **Mixed vaults at scale** (`dev/bench/make_vault.py`: folders, frontmatter, links, tasks, tags and canvases), release build, median of 3, on an AMD Ryzen 7 5700X3D:
+
+  | | 1,200 notes | 10,000 notes |
+  |---|---|---|
+  | Index, cold | 13 ms | 118 ms |
+  | Index, after one save | 12 ms | 115 ms |
+  | Index, cached | 1.3 ms | 7.4 ms |
+  | Table metadata | 4 ms | 36 ms |
+  | Search | 2 ms | 18 ms |
+  | Peak memory of the indexing process | 23 MB | 139 MB |
+
+  These run on a worker thread, not the window's thread. `ZEPHYR_BENCH_VAULT=<vault> cargo test --release --lib -- --ignored --nocapture bench_vault_at_scale` measures a vault of your own.
+- **Graph crowding** (`dev/bench/graph_crowding.py`): on a 240-note vault the map grew from 346 px to 697 px across, and overlapping notes went from 12 pairs to 0. On a 1,200-note hub vault, overlapping pairs went from 1,389 to 129.
+- **Workflows** (`dev/bench/run.py`): drives the real frontend in Chromium against the harness while opening a vault, typing for a minute, searching while typing, opening an image-heavy note, editing outside the app with the board open, and idling. It records request counts, stale renders, input delay and heap use, and `--compare before.json after.json` prints the difference.
