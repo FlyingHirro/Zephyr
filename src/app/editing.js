@@ -327,9 +327,10 @@ const MAX_ATTACHMENT_BYTES = 6 * 1024 * 1024;   // MAX_ATTACHMENT_BYTES in lib.r
 function fileToBase64(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
+        // A data: URL is `data:<type>;base64,<data>`; the backend takes the data.
         reader.onload = () => {
             const text = String(reader.result);
-            resolve(text.startsWith('base64,') ? text.slice(7) : text);
+            resolve(text.slice(text.indexOf(',') + 1));
         };
         reader.onerror = () => reject(reader.error || new Error('Could not read that file'));
         reader.readAsDataURL(file);
