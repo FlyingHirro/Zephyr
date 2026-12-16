@@ -47,7 +47,15 @@ Folders named `.git`, `node_modules`, `.obsidian`, `.trash`, `.attachments` and 
 
 ## The vault index
 
-One pass over the vault collects links, backlinks, headings, tags and tasks for every note (`crates/vault/src/index.rs`). The result is cached and rebuilt only when a file's modification time or size changes. The freshness check is a stat-only probe that runs across threads.
+One pass over the vault collects links, backlinks, headings, tags, tasks and frontmatter for every note (`crates/vault/src/index.rs`): a full build reads each note once, then `assemble` puts the lists in one canonical order (notes by name, edges by path, ghosts by name), so the result depends only on what the notes say. The metadata table is built from the same read; it opens no files of its own.
+
+**Keeping it current** (`changes.rs`, `incremental.rs`). Every save, create, delete and rename, and every watcher event, moves the vault's change counter and logs the path it touched. An index remembers the counter it was built at, and the next request applies only the paths logged since:
+
+- A note whose text changed is patched in place: its links are diffed against its old links, and only the backlink rows, edges, degrees, ghosts, tasks and tags they touch change.
+- A note added, deleted or renamed changes what a bare `[[Name]]` may resolve to, so the index is assembled again from the notes it already holds, reading only the new ones.
+- A folder, a path outside the vault, a watcher error or an overflowing log (over 2,048 paths) means a full scan.
+
+With a watcher on the vault, the log holds every change, so an update is trusted as it is (only for an index scanned after the watcher started). Without one (`zephyr-cli`), the update must also pass the freshness check. That check is a stat-only probe across threads, and it still runs when nothing was logged, comparing every note's path, modification time and size with the snapshot. `an_incremental_update_equals_a_full_build` holds the updated index to a full build after hundreds of random edits, creates, deletes and renames.
 
 **What counts as prose** (`crates/vault/src/prose.rs`). Headings, tasks, wiki-links and inline tags come from prose only:
 
@@ -211,6 +219,8 @@ Measured on one development machine (Arch Linux, Hyprland/Wayland, 16 threads, W
   | Table metadata | 4 ms | 36 ms |
   | Search | 2 ms | 18 ms |
   | Peak memory of the indexing process | 23 MB | 139 MB |
+
+  The "after one save" row predates incremental indexing (P4.1), when a save rebuilt the whole index. In a 4-thread container on a 9,836-note vault, P4.1 took a save from 848 ms to about 3 ms, a new note to about 130 ms (assembled again, not scanned), and a cold build from 805 ms to about 230 ms. Cold builds got faster because partial-path links are looked up among notes with the same name instead of all notes, and each distinct link text is resolved once.
 
   These run on a worker thread, not the window's thread. `ZEPHYR_BENCH_VAULT=<vault> cargo test --release --lib -- --ignored --nocapture bench_vault_at_scale` measures a vault of your own.
 - **Graph crowding** (`dev/bench/graph_crowding.py`): on a 240-note vault the map grew from 346 px to 697 px across, and overlapping notes went from 12 pairs to 0. On a 1,200-note hub vault, overlapping pairs went from 1,389 to 129.

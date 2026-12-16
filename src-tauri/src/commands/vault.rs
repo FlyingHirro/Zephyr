@@ -100,7 +100,7 @@ pub fn get_backlinks(root: String, filename: String, state: tauri::State<'_, App
     let Some(target) = resolve_note(&index, path, &filename) else {
         return Ok(Vec::new());
     };
-    Ok(index.backlinks.get(&target).cloned().unwrap_or_default())
+    Ok(index.backlinks.get(target.as_str()).map(|b| b.to_vec()).unwrap_or_default())
 }
 
 #[tauri::command(async)]

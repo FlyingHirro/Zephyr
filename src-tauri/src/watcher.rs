@@ -22,6 +22,25 @@ pub(crate) fn counts_as_change(res: &notify::Result<notify::Event>) -> bool {
     }
 }
 
+/// Put a watcher event in the change log, if it is a change: each path it names,
+/// so the next index reads just those again, or "unknown" when it names none or
+/// says events were lost. Returns whether it counted.
+pub(crate) fn log_event(changes: &Changes, res: &notify::Result<notify::Event>) -> bool {
+    if !counts_as_change(res) {
+        return false;
+    }
+    match res {
+        Ok(event) if !event.need_rescan() && !event.paths.is_empty() => {
+            for path in &event.paths {
+                mark_path_changed(changes, path);
+            }
+        }
+        // An error, or a queue that overflowed: the log cannot say what moved.
+        _ => mark_changed(changes),
+    }
+    true
+}
+
 /// Watch the vault in the background and emit `vault-changed` when something
 /// moved. Replaces any watcher from a previous vault; the old debounce thread
 /// notices `alive` and exits.
@@ -43,16 +62,17 @@ pub fn watch_vault<R: tauri::Runtime>(
     let changes = state.store.changes.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if !counts_as_change(&res) {
-            return;
+        if log_event(&changes, &res) {
+            debounce_flag.store(true, Ordering::Relaxed);
         }
-        mark_changed(&changes);
-        debounce_flag.store(true, Ordering::Relaxed);
     })
     .map_err(|e| format!("Vault watcher could not start: {e}"))?;
     watcher
         .watch(&path, RecursiveMode::Recursive)
         .map_err(|e| format!("Vault watcher could not watch {}: {e}", path.display()))?;
+    // From now on every change in the folder reaches the log: an index scanned
+    // after this moment can be updated from the log alone.
+    *state.store.watched.lock().map_err(|e| e.to_string())? = Some((path.clone(), now_ms()));
     let previous = state.watcher.lock().map_err(|e| e.to_string())?.replace(VaultWatch {
         watcher,
         root: path.clone(),

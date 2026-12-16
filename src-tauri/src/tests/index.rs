@@ -63,7 +63,7 @@ fn index_resolves_links_backlinks_unresolved_and_stats() {
     assert!(index.nodes.iter().any(|n| !n.resolved && n.name == "ghost"));
 
     let beta = resolve_note(&index, &root, "beta").expect("bare name resolves");
-    assert_eq!(index.backlinks.get(&beta).map(|v| v.len()), Some(1));
+    assert_eq!(index.backlinks.get(beta.as_str()).map(|v| v.len()), Some(1));
     assert_eq!(resolve_note(&index, &root, "sub/beta.md").expect("relative resolves"), beta);
     assert_eq!(resolve_note(&index, &root, "beta.md").expect("suffix resolves"), beta);
     assert_eq!(resolve_note(&index, &root, &beta).expect("absolute resolves"), beta);
@@ -235,7 +235,7 @@ fn a_change_during_a_scan_is_not_cleared_by_that_scan() {
     let state = AppState::default();
     // A scan reads the counter (0), a change lands while it runs (counter 1),
     // and the scan finishes and is cached with the value it started from.
-    let during = Arc::new(build_index_at(&root, state.store.changes.load(Ordering::SeqCst)));
+    let during = Arc::new(build_index_at(&root, state.store.changes.current()));
     mark_changed(&state.store.changes);
     *state.store.cache.lock().unwrap() = Some(during.clone());
     // The finished scan did not clear anything: the next request builds again.
@@ -258,10 +258,10 @@ fn the_index_links_a_partial_path_and_prefers_the_root_note() {
     write(&root.join("Hub.md"), "[[Gamma]] [[Projects/Gamma#Plan|Work]] [[Projects/Gamma.md]]");
     let index = build_index(&root);
     let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
-    assert_eq!(index.backlinks.get(&at("Gamma.md")).map(Vec::len), Some(1));
+    assert_eq!(index.backlinks.get(at("Gamma.md").as_str()).map(|b| b.len()), Some(1));
     // Two ways of naming the same note from the same note is one backlink, not
     // two: the panel is a list of sources, not a tally of mentions.
-    assert_eq!(index.backlinks.get(&at("Projects/Gamma.md")).map(Vec::len), Some(1));
+    assert_eq!(index.backlinks.get(at("Projects/Gamma.md").as_str()).map(|b| b.len()), Some(1));
     assert_eq!(index.stats.unresolved, 0);
     fs::remove_dir_all(&root).ok();
 }
