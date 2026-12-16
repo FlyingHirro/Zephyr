@@ -52,6 +52,16 @@ for (const c of textRules.prose) {
     const got = Q.outline(c.content).map((h) => h.text);
     check(`outline skips code and frontmatter like the index: ${c.why}`,
         JSON.stringify(got) === JSON.stringify(c.headings), JSON.stringify(got));
+    // The Links panel reads links the way extract_links does.
+    const links = Q.wikiLinks(c.content);
+    check(`wiki-links skip code and frontmatter like the index: ${c.why}`,
+        JSON.stringify(links) === JSON.stringify(c.links), JSON.stringify(links));
+}
+{
+    const note = readFileSync(fileURLToPath(new URL('./fixtures/notes/Project plan.md', import.meta.url)), 'utf8');
+    const links = Q.wikiLinks(note);
+    check('the complex note links where the index says it does',
+        JSON.stringify(links) === JSON.stringify(['Grace', 'Specs', 'RFC 12', 'Callout Link']), JSON.stringify(links));
 }
 check('outline line numbers count the fenced lines it skipped',
     Q.outline('~~~\n# no\n~~~\n# yes').map((h) => h.line).join() === '4');
