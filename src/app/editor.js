@@ -138,7 +138,7 @@ const navigation = Navigation.create({
     resolve: (session) => resolveConflict(session),
     discarded: (session) => {
         if (session.path !== state.file) return;
-        editor.value = session.content;
+        editor.load(session.content);
         renderPreview();
         updateEditorStats();
         updateCaret();
@@ -185,7 +185,7 @@ async function checkDisk() {
             docs.close(state.file);
             state.file = null;
             state.canvas = null;
-            editor.value = '';
+            editor.load('');
             fileTitle.textContent = '—';
             refreshSaveBadge();
             applyView();
@@ -230,8 +230,10 @@ function adopt(session) {
         view.setSnap(prefs.canvasSnap);
         view.resize();
     } else {
+        // The outside version replaces the text without becoming an undo step:
+        // Ctrl+Z must not bring back what it replaced.
         const caret = editor.selectionStart, scroll = editor.scrollTop;
-        editor.value = session.content;
+        editor.reload(session.content);
         editor.selectionStart = editor.selectionEnd = caret;
         editor.scrollTop = scroll;
         if (state.view !== 'edit') renderPreview();
@@ -337,7 +339,7 @@ async function resolveMissing(session) {
     if (session.path === state.file) {
         state.file = null;
         state.canvas = null;
-        editor.value = '';
+        editor.load('');
         fileTitle.textContent = '—';
         refreshSaveBadge();
         applyView();
@@ -399,7 +401,7 @@ function discardAll(sessions) {
             if (session.path === state.file) {
                 state.file = null;
                 state.canvas = null;
-                editor.value = '';
+                editor.load('');
                 fileTitle.textContent = '—';
                 applyView();
                 renderLinks();
@@ -445,11 +447,6 @@ function updateEditorStats() {
     $('stat-read').textContent = words ? `${Q.readingTime(words)} min read` : '—';
 }
 
-const lineHeight = () => {
-    const lh = parseFloat(getComputedStyle(editor).lineHeight);
-    return Number.isFinite(lh) && lh > 0 ? lh : 22;
-};
-
 // Where the caret is, and what is selected: the numbers people actually
 // ask "how many words have I highlighted" about.
 function updateCaret() {
@@ -471,7 +468,7 @@ function scrollEditorToLine(line, select) {
     const off = Q.lineOffset(editor.value, line);
     if (select) editor.selectionStart = off, editor.selectionEnd = Q.lineBounds(editor.value, off).end;
     editor.focus();
-    editor.scrollTop = Q.scrollTopForLine(line, lineHeight(), editor.clientHeight, 26);
+    editor.scrollToLine(line);
     updateCaret();
 }
 
@@ -486,5 +483,5 @@ function jumpToAnchor(anchor) {
 
 export { markSaved, markDirty, setDiskBadge, refreshSaveBadge, lockDepth, lockEditor, writeDocument, afterSave,
     saveDocument, saveNow, navigation, leaveChoice, checkDisk, adopt, showCompare, resolveConflict, resolveMissing,
-    settleEverything, discardAll, requestClose, updateEditorStats, lineHeight, updateCaret, scrollEditorToLine,
+    settleEverything, discardAll, requestClose, updateEditorStats, updateCaret, scrollEditorToLine,
     jumpToAnchor };

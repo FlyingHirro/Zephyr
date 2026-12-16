@@ -136,7 +136,8 @@
                         <span><kbd>Ctrl</kbd>+<kbd>G</kbd> graph</span>
                     </div>
                 </div>
-                <textarea id="editor" spellcheck="false" placeholder="Start writing… Markdown, [[wiki-links]], tasks, $latex$, mermaid"></textarea>
+                <!-- The note editor (src/app/code-editor.js): CodeMirror mounts here, and its text area is #editor. -->
+                <div id="editor-host"></div>
                 <div id="preview" class="scroll hidden"></div>
                 <canvas id="drawing-canvas" class="hidden" tabindex="0"></canvas>
                 <div id="canvas-name" class="canvas-name hidden">

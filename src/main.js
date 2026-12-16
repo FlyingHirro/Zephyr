@@ -1,6 +1,7 @@
 // Zephyr — the entry point. Vanilla ES modules over the Rust/Tauri commands; no frameworks, no build step.
 // Each module under app/ only declares; this file runs their setup and wiring in the order the page needs.
 import * as dom from './app/dom.js';
+import * as codeEditor from './app/code-editor.js';
 import * as state from './app/state.js';
 import * as ipc from './app/ipc.js';
 import * as layout from './app/layout.js';

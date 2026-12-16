@@ -1,7 +1,7 @@
 // src/vendor/cm6.js is the editor's CodeMirror bundle, built by dev/cm6 from the
 // versions pinned there. CI never rebuilds it, so these checks catch a bundle
 // that no longer matches its pins, its entry list or the declarations the type
-// check reads.
+// check reads, and an editor module reaching for a name the bundle lacks.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -44,3 +44,9 @@ test('the bundle exports exactly what entry.js lists and cm6.d.ts declares', asy
     assert.deepEqual(declared, listed, 'src/vendor/cm6.d.ts and dev/cm6/entry.js name different exports');
 });
 
+test('the editor only uses names the bundle exports', async () => {
+    const exported = new Set(Object.keys(await import('../src/vendor/cm6.js')));
+    const used = [...new Set([...read('../src/app/code-editor.js').matchAll(/\bCM\.(\w+)/g)].map((m) => m[1]))];
+    const missing = used.filter((n) => !exported.has(n));
+    assert.deepEqual(missing, [], `src/app/code-editor.js uses names the bundle lacks: ${missing.join(', ')}`);
+});

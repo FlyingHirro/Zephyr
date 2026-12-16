@@ -67,7 +67,7 @@ async function pickVault() {
     S.graphTag = null;
     S.keptDrafts = [];
     assetUrls.clear();
-    editor.value = '';
+    editor.load('');
     editor.readOnly = false;
     fileTitle.textContent = '—';
     refreshSaveBadge();
@@ -249,7 +249,7 @@ function applyDocument(path, session) {
     canvasNameBtn.textContent = baseName(path);
     document.title = 'Zephyr — ' + baseName(path);
     if (session.type === 'canvas') {
-        editor.value = '';
+        editor.load('');
         const view = ensureDrawing();
         view.setData(session.content);
         view.setReadOnly(session.readOnly);
@@ -257,7 +257,7 @@ function applyDocument(path, session) {
         view.resize();
         state.view = state.view === 'graph' ? 'edit' : state.view;
     } else {
-        editor.value = session.content;
+        editor.load(session.content);
     }
     setDiskBadge(false);
     refreshSaveBadge();
@@ -439,7 +439,7 @@ async function deleteFlow() {
         if (session) docs.close(session.path);
         state.file = null;
         state.canvas = null;
-        editor.value = '';
+        editor.load('');
         fileTitle.textContent = '—';
         refreshSaveBadge();
         setDiskBadge(false);

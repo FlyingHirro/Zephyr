@@ -77,6 +77,26 @@ check('impossible query is null', Q.fuzzy('zzz', 'Alpha Project') === null);
 check('empty query matches everything', Q.fuzzy('', 'anything').score === 1);
 check('prefix beats a late direct hit', Q.fuzzy('note', 'note one').score > Q.fuzzy('note', 'the note').score);
 
+// ---------- the editor's minimal change ----------
+// `editor.value = text` becomes one undoable edit: the span that differs.
+{
+    const apply = (a, c) => a.slice(0, c.from) + c.insert + a.slice(c.to);
+    const cases = [
+        ['', ''], ['', 'abc'], ['abc', ''], ['abc', 'abc'], ['- milk', '- milk\n- '],
+        ['one two three', 'one TWO three'], ['aaaa', 'aa'], ['aa', 'aaaa'], ['abcabc', 'abc'],
+        ['x**word**y', 'xwordy'], ['\u{1F600}a', '\u{1F601}a'], ['a\u{1F600}', 'a\u{1F601}'],
+    ];
+    for (const [a, b] of cases) {
+        const c = Q.textChange(a, b);
+        check(`textChange ${JSON.stringify(a)} -> ${JSON.stringify(b)} rebuilds the new text`, apply(a, c) === b, JSON.stringify(c));
+    }
+    const c = Q.textChange('one two three', 'one TWO three');
+    check('textChange touches only what differs', c.from === 4 && c.to === 7 && c.insert === 'TWO', JSON.stringify(c));
+    check('textChange of equal texts is empty', (({ from, to, insert }) => from === to && insert === '')(Q.textChange('same', 'same')));
+    const pair = Q.textChange('\u{1F600}', '\u{1F601}');
+    check('textChange never splits a surrogate pair', pair.from === 0 && pair.to === 2, JSON.stringify(pair));
+}
+
 // ---------- find and replace ----------
 
 const body = 'one two THREE four two';
@@ -112,7 +132,6 @@ check('caretPosition clamps past the end', Q.caretPosition(text, 999).line === 3
 check('lineOffset walks to the requested line', Q.lineOffset(text, 3) === 11 && Q.lineOffset(text, 1) === 0);
 check('lineOffset past the last line is the end', Q.lineOffset(text, 9) === 16, String(Q.lineOffset(text, 9)));
 check('selectionWords counts the selection', Q.selectionWords(' three words here ') === 3);
-check('scrollTopForLine keeps the line in view', Q.scrollTopForLine(40, 20, 500, 26) > 0 && Q.scrollTopForLine(1, 20, 500, 26) === 0);
 
 const bolded = Q.wrap('say hi', 4, 6, '**', '**');
 check('wrap marks the selection', bolded.text === 'say **hi**', bolded.text);
@@ -698,7 +717,7 @@ test('the note fills the pane instead of dropping into an implicit grid row', ()
     assert.ok(/#editor-wrapper \{[^}]*grid-template-rows:\s*minmax\(0, 1fr\)/.test(css));
     // Without an explicit cell the editor auto-places into a second row: a strip at
     // the bottom of the pane, with the find bar and the chips floating over blank space.
-    assert.ok(/#editor \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the editor has no grid-area');
+    assert.ok(/#editor-host \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the editor has no grid-area');
     assert.ok(/#preview \{[^}]*grid-area:\s*1 \/ 1/.test(css), 'the preview has no grid-area');
     assert.ok(/#editor-wrapper\.split #preview \{[^}]*grid-area:\s*1 \/ 2/.test(css), 'split needs the preview in the second column');
     assert.ok(/#editor-wrapper\.split \{[^}]*grid-template-columns:\s*1fr 1fr/.test(css));
@@ -715,7 +734,8 @@ test('zen really strips the chrome', () => {
     const zen = fnBody(appSrc, 'toggleZen');
     assert.ok(zen.includes('prefs.zen = !prefs.zen') && zen.includes('applyChrome()'), 'toggleZen must flip the pref and repaint');
     assert.ok(/if \(prefs\.zen\) \{ toggleZen\(\); return; \}/.test(appSrc), 'Esc should leave zen');
-    assert.ok(/body\.zen #editor \{[^}]*padding: 40px max\(/.test(css), 'a wide zen window stretches the text to a wall');
+    assert.ok(/body\.zen #editor-host \{[^}]*--pad-x: max\(34px, calc\(\(100% - 860px\) \/ 2\)\)/.test(css),
+        'a wide zen window stretches the text to a wall');
 });
 
 test('Ctrl+Shift+Z reaches zen, like the button promises', () => {

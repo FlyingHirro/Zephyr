@@ -11,6 +11,7 @@ Needs cargo, playwright and Chromium
 Run: python tests/test_note_switch.py   (or: python -m unittest discover -s tests)
 """
 import json
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -80,6 +81,20 @@ class BrowserHarness(unittest.TestCase):
     def editor(self, page):
         return page.locator("#editor")
 
+    EDITOR_TEXT = "document.getElementById('editor-host').editor.value"
+
+    def expect_text(self, page, text, timeout=5.0):
+        """The note in the editor reads `text`. That is CodeMirror's document (what
+        the app saves), not the DOM, which holds only the lines on screen. Polled
+        from here, so a test that paused the page's clock still gets an answer."""
+        deadline = time.monotonic() + timeout
+        while True:
+            got = page.evaluate(self.EDITOR_TEXT)
+            if got == text or time.monotonic() > deadline:
+                break
+            page.wait_for_timeout(50)
+        self.assertEqual(got, text, "the editor's text")
+
     def badge(self, page):
         return page.locator("#save-state")
 
@@ -91,7 +106,7 @@ class DocumentNavigationTest(BrowserHarness):
 
         def body(page, root, expect):
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("old A")
+            self.expect_text(page, "old A")
             # Time stops, so the autosave timer cannot fire before the switch happens.
             page.clock.install()
             page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
@@ -100,8 +115,8 @@ class DocumentNavigationTest(BrowserHarness):
             self.jump(page, "Beta")
             # Beta opens as a clean document: nothing about Alpha is carried into it.
             expect(self.badge(page)).to_have_text("Opened")
-            # A browser normalises CRLF in a textarea; the file keeps its endings.
-            expect(self.editor(page)).to_have_value("original B\nsecond line\n")
+            # The editor holds LF only; the file keeps its endings.
+            self.expect_text(page, "original B\nsecond line\n")
             page.clock.run_for(2000)
             page.wait_for_load_state("networkidle")
             # Read the vault while it still exists, before the temp folder is cleaned.
@@ -161,7 +176,7 @@ class NavigationLockTest(BrowserHarness):
             # A read that arrives late is the window; 400ms makes it wide enough to see.
             self.invoke(page, "harness_delay", {"ms": 400})
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("old A")
+            self.expect_text(page, "old A")
             page.clock.install()
             page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
             page.fill("#editor", "typed A")
@@ -172,12 +187,12 @@ class NavigationLockTest(BrowserHarness):
             page.wait_for_timeout(700)
             expect(self.editor(page)).to_be_editable()
             expect(self.badge(page)).to_have_text("Opened")
-            expect(self.editor(page)).to_have_value("old B")
+            self.expect_text(page, "old B")
             seen["alpha"] = (root / "Alpha.md").read_bytes()
             seen["beta"] = (root / "Beta.md").read_bytes()
             self.invoke(page, "harness_delay", {"ms": 0})
             self.jump(page, "Alpha")
-            expect(self.editor(page)).to_have_value("typed A")
+            self.expect_text(page, "typed A")
 
         self.run_page({"Alpha.md": b"old A", "Beta.md": b"old B"}, body)
         self.assertEqual(seen["alpha"], b"typed A", "the draft left with the note")
@@ -200,7 +215,7 @@ class TaskBufferTest(BrowserHarness):
             page.click('button[data-tab="tasks"]')
             page.wait_for_selector(".task-row")
             page.click(".task-row")
-            expect(self.editor(page)).to_have_value("# Alpha\n\n- [x] buy milk\n\nLate paragraph\n")
+            self.expect_text(page, "# Alpha\n\n- [x] buy milk\n\nLate paragraph\n")
             expect(self.badge(page)).to_have_text("Unsaved…")
             seen["disk_before"] = (root / "Alpha.md").read_bytes()
             page.keyboard.press("Control+s")
@@ -277,7 +292,7 @@ class ConflictOverwriteTest(BrowserHarness):
 
 
 class LineEndingTest(BrowserHarness):
-    """A textarea only ever holds LF. A note that came off disk with CRLF has to go
+    """The editor only ever holds LF. A note that came off disk with CRLF has to go
     back with CRLF, or typing in it rewrites every line."""
 
     def test_editing_a_crlf_note_keeps_crlf_on_disk(self):
@@ -285,7 +300,7 @@ class LineEndingTest(BrowserHarness):
 
         def body(page, root, expect):
             self.jump(page, "Beta")
-            expect(self.editor(page)).to_have_value("one\ntwo\n")
+            self.expect_text(page, "one\ntwo\n")
             page.clock.install()
             page.clock.pause_at(page.evaluate("Date.now() + 1000") / 1000)
             page.fill("#editor", "one\nthree\n")
