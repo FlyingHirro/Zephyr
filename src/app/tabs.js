@@ -450,7 +450,7 @@ function renderTasks() {
         panel.appendChild(more);
     }
     if (hadMoreFocus) {
-        const next = panel.querySelector('.list-more');
+        const next = /** @type {HTMLElement | null} */ (panel.querySelector('.list-more'));
         if (next) next.focus();
     }
 }
