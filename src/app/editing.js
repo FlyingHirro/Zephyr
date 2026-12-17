@@ -19,6 +19,10 @@ const findOpts = () => ({ caseSensitive: $('find-case').classList.contains('acti
 
 function openFind() {
     if (state.canvas) { notice('Find reads note text; a canvas has none.'); return; }
+    if (state.view === 'graph' || state.view === 'table' || state.view === 'board') {
+        notice('Find works on a note — leave the view first.');
+        return;
+    }
     findBar.classList.remove('hidden');
     runFind();
     findInput.focus();
@@ -152,7 +156,7 @@ function drawSuggestions() {
 
 function suggestKey(ev) {
     if (!suggestHits.length) return false;
-    if (ev.key === 'Escape') { hideSuggestions(); return true; }
+    if (ev.key === 'Escape') { ev.preventDefault(); hideSuggestions(); return true; }
     if (ev.key === 'ArrowDown') {
         ev.preventDefault();
         suggestSel = (suggestSel + 1) % suggestHits.length;

@@ -58,7 +58,17 @@ function modal(title, bodyNode, okLabel, danger) {
         };
         $('modal-cancel').onclick = () => close(null);
         const input = body.querySelector('input');
-        if (input) { input.focus(); input.select(); }
+        if (input) {
+            input.focus();
+            input.select();
+            // Enter is what everyone presses to say "yes": it confirms the
+            // dialog instead of doing nothing at all.
+            input.addEventListener('keydown', (ev) => {
+                if (ev.key !== 'Enter' || ev.isComposing) return;
+                ev.preventDefault();
+                $('modal-ok').click();
+            });
+        }
         closeDialog = () => close(null);
     });
 }

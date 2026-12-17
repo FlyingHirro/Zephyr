@@ -187,6 +187,7 @@ async function checkDisk() {
             state.canvas = null;
             editor.load('');
             fileTitle.textContent = '—';
+            document.title = 'Zephyr';
             refreshSaveBadge();
             applyView();
             renderLinks();
@@ -341,6 +342,7 @@ async function resolveMissing(session) {
         state.canvas = null;
         editor.load('');
         fileTitle.textContent = '—';
+        document.title = 'Zephyr';
         refreshSaveBadge();
         applyView();
         renderLinks();
@@ -403,6 +405,7 @@ function discardAll(sessions) {
                 state.canvas = null;
                 editor.load('');
                 fileTitle.textContent = '—';
+                document.title = 'Zephyr';
                 applyView();
                 renderLinks();
             }

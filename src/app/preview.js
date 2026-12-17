@@ -155,6 +155,9 @@ function applyView() {
     $('toggle-board').classList.toggle('active', boardOn);
     button('toggle-preview').disabled = graphOn || canvasOn || boardOn;
     button('toggle-split').disabled = graphOn || canvasOn || boardOn;
+    // Find reads the note's text; the views that hide it should say so, not
+    // open a bar that searches an invisible buffer.
+    button('toggle-find').disabled = graphOn || canvasOn || tableOn || boardOn;
     // The chips under the pane only mean something in the pane they belong to.
     paneToolbar.classList.toggle('hidden', !graphOn && !canvasOn);
     $('canvas-tools').classList.toggle('hidden', !canvasOn);

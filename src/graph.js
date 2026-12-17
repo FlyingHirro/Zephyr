@@ -161,8 +161,10 @@ function create(canvas, onSelect, sim) {
         // Rebuilt once per data change, not once per frame: step() and draw()
         // both look nodes up by id, and 380 allocations per frame is a stutter.
         byId = new Map(nodes.map(x => [x.id, x]));
-        // A focus on a note that is no longer drawn is no focus at all.
-        if (selected && !byId.has(selected.id)) selected = null;
+        // A focus on a note that is no longer drawn is no focus at all. The
+        // rebuild made new node objects: keep pointing the selection at the
+        // fresh one, or its label is painted at frozen coordinates.
+        if (selected) selected = byId.get(selected.id) || null;
         // The Rust layout runs in the order we draw: ids, flat index pairs, and
         // the positions it already has, so a refresh nudges instead of scattering.
         order = nodes.map(n => n.id);
@@ -185,12 +187,17 @@ function create(canvas, onSelect, sim) {
         kick();
     }
 
+    // draw() asks for the same neighbourhood every frame; the edges only
+    // change with the data, so the set is kept until they do.
+    let nbrFor = null, nbrSet = null, nbrEdges = null;
     function neighborsOf(id) {
+        if (nbrFor === id && nbrEdges === edges && nbrSet) return nbrSet;
         const set = new Set();
         for (const e of edges) {
             if (e.from === id) set.add(e.to);
             if (e.to === id) set.add(e.from);
         }
+        nbrFor = id; nbrSet = set; nbrEdges = edges;
         return set;
     }
 

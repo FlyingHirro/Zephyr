@@ -162,7 +162,8 @@ function renderSettings() {
     editing.appendChild(settingRow('Link and tag suggestions', 'while typing [[ or #',
         chip(prefs.suggest ? 'on' : 'off', prefs.suggest, toggleSuggest, 'Note and tag names under the caret')));
     editing.appendChild(settingPick('Tasks panel shows', 'Alt+2',
-        [['all', 'every open task'], ['note', 'this note only'], ['done', 'finished tasks'], ['undone', 'unfinished tasks']],
+        // 'open', not 'undone': the task filter and the panel chips know 'open'.
+        [['all', 'every open task'], ['note', 'this note only'], ['done', 'finished tasks'], ['open', 'unfinished tasks']],
         prefs.taskMode, (v) => {
             prefs.taskMode = v;
             Q.savePrefs(store, prefs);

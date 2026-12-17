@@ -103,6 +103,15 @@ function quiet() {
         && cellEdit.classList.contains('hidden');
 }
 
+// Where a bare letter belongs: in a field the person is typing in, not a
+// hotkey. The graph's l/u/c/t and Alt+1..4 used to fire through search,
+// switcher, find and dialog inputs alike, eating the letters and toggling
+// settings nobody asked for.
+const inField = (ev) => {
+    const t = ev.target;
+    return t instanceof HTMLElement && (NATIVE.has(t.tagName) || t.isContentEditable);
+};
+
 // Wiring that touches the page, run by main.js once every module has loaded.
 function init() {
 
@@ -175,7 +184,11 @@ function init() {
 
     renameInput.addEventListener('keydown', (ev) => {
         if (ev.key === 'Enter') { ev.preventDefault(); commitRename(); }
-        if (ev.key === 'Escape') { renameInput.classList.add('hidden'); fileTitle.classList.remove('hidden'); }
+        if (ev.key === 'Escape') {
+            ev.stopPropagation();   // one Escape closes the rename — nothing else
+            renameInput.classList.add('hidden');
+            fileTitle.classList.remove('hidden');
+        }
     });
     renameInput.addEventListener('blur', () => { if (!renameInput.classList.contains('hidden')) commitRename(); });
     fileTitle.addEventListener('dblclick', startRename);
@@ -195,14 +208,14 @@ function init() {
 
     switcherInput.addEventListener('input', () => filterSwitcher(switcherInput.value));
     switcherInput.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape') { switcher.classList.add('hidden'); return; }
+        if (ev.key === 'Escape') { ev.stopPropagation(); switcher.classList.add('hidden'); return; }
         if (ev.key === 'Enter') { ev.preventDefault(); switcherEnter(); return; }
         if (ev.key === 'ArrowDown') { ev.preventDefault(); S.switcherSel = Math.min(switcherHits.length - 1, S.switcherSel + 1); drawSwitcher(switcherInput.value); }
         if (ev.key === 'ArrowUp') { ev.preventDefault(); S.switcherSel = Math.max(0, S.switcherSel - 1); drawSwitcher(switcherInput.value); }
     });
 
     templateMenu.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Escape') templateMenu.classList.add('hidden');
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); templateMenu.classList.add('hidden'); return; }
         if (ev.key === 'Enter') { ev.preventDefault(); useTemplate(TEMPLATES[S.templateSel]); }
         if (ev.key === 'ArrowDown') { ev.preventDefault(); S.templateSel = Math.min(TEMPLATES.length - 1, S.templateSel + 1); openTemplates(); }
         if (ev.key === 'ArrowUp') { ev.preventDefault(); S.templateSel = Math.max(0, S.templateSel - 1); openTemplates(); }
@@ -229,8 +242,10 @@ function init() {
             // Esc dismisses a dialog exactly like Cancel does.
             if (!$('modal').classList.contains('hidden')) { if (closeDialog) closeDialog(); return; }
             if (settingsOpen()) { hideSettings(); return; }
-            switcher.classList.add('hidden');
-            templateMenu.classList.add('hidden');
+            // One Escape does one thing: closing an overlay is the whole press,
+            // not the first of several layers it used to fall through.
+            if (!switcher.classList.contains('hidden')) { switcher.classList.add('hidden'); return; }
+            if (!templateMenu.classList.contains('hidden')) { templateMenu.classList.add('hidden'); return; }
             if (!palette.classList.contains('hidden')) { hidePalette(); return; }
             if (!findBar.classList.contains('hidden')) { hideFind(); return; }
             if (prefs.zen) { toggleZen(); return; }
@@ -246,13 +261,13 @@ function init() {
         }
 
         // Alt+1..4 reach the panel tabs without touching the mouse.
-        if (ev.altKey && !(ev.ctrlKey || ev.metaKey)) {
+        if (ev.altKey && !(ev.ctrlKey || ev.metaKey) && !inField(ev)) {
             const tab = ['links', 'tasks', 'tags', 'outline'][Number(ev.key) - 1];
             if (tab) { ev.preventDefault(); switchTab(tab); return; }
         }
 
         // Bare letters drive the graph while it is on screen.
-        if (state.view === 'graph' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+        if (state.view === 'graph' && !inField(ev) && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             switch (ev.key.toLowerCase()) {
                 case 'l': ev.preventDefault(); toggleGraphLabels(); return;
                 case 'u': ev.preventDefault(); toggleGraphUnresolved(); return;

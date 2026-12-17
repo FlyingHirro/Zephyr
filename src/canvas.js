@@ -51,6 +51,10 @@ function create(canvas, handlers) {
     let selected = null, selEdge = null, hover = null, hoverHandle = false;
     let drag = null, pan = null, resizer = null, connect = null, mouse = { x: 0, y: 0 };
     let W = 0, H = 0, dpr = 1;
+    // The dot grid, painted once per zoom level and blitted (see draw()), and
+    // the last node or edge Delete took away, for Ctrl+Z.
+    let gridCache = null;
+    let lastDeleted = null;
     let theme = { ...DARK_THEME };
     // snap: drags, new nodes and arrow nudges land on the grid.
     let snap = false;
@@ -131,13 +135,37 @@ function create(canvas, handlers) {
         ctx.fillStyle = theme.bg;
         ctx.fillRect(0, 0, W, H);
 
-        // Faint grid so dragging has something to push against.
+        // Faint grid so dragging has something to push against. At the minimum
+        // drawn zoom that is some nine thousand dots, so the grid is painted
+        // once into an offscreen canvas and blitted: redrawing the dots on
+        // every hover change and every pan frame was the stutter.
         if (view.scale > 0.45) {
             const step = GRID * view.scale;
-            const offX = (-view.x * view.scale) % step, offY = (-view.y * view.scale) % step;
-            ctx.fillStyle = theme.grid;
-            for (let x = offX; x < W; x += step) {
-                for (let y = offY; y < H; y += step) ctx.fillRect(x, y, 1.5, 1.5);
+            const offX = ((-view.x * view.scale) % step + step) % step;
+            const offY = ((-view.y * view.scale) % step + step) % step;
+            const cw = Math.ceil(W) + Math.ceil(step) * 2;
+            const ch = Math.ceil(H) + Math.ceil(step) * 2;
+            const usable = (g) => g && g.step === step && g.color === theme.grid && g.cw >= cw && g.ch >= ch;
+            if (!usable(gridCache) && typeof document !== 'undefined' && document.createElement && ctx.createPattern) {
+                const tile = document.createElement('canvas');
+                tile.width = Math.max(1, Math.ceil(cw * dpr));
+                tile.height = Math.max(1, Math.ceil(ch * dpr));
+                const tctx = tile.getContext('2d');
+                if (tctx) {
+                    tctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                    tctx.fillStyle = theme.grid;
+                    for (let x = 0; x <= cw; x += step)
+                        for (let y = 0; y <= ch; y += step) tctx.fillRect(x, y, 1.5, 1.5);
+                    gridCache = { step, color: theme.grid, tile, cw, ch };
+                }
+            }
+            if (usable(gridCache) && ctx.drawImage) {
+                ctx.drawImage(gridCache.tile, offX - step, offY - step, gridCache.cw, gridCache.ch);
+            } else {
+                ctx.fillStyle = theme.grid;
+                for (let x = offX; x < W; x += step) {
+                    for (let y = offY; y < H; y += step) ctx.fillRect(x, y, 1.5, 1.5);
+                }
             }
         }
 
@@ -248,10 +276,13 @@ function create(canvas, handlers) {
             }
         }
 
-        // Resize handle on the selected node's bottom-right corner.
+        // Resize handle on the selected node's bottom-right corner — at the
+        // corner the node is actually drawn to (box() clamps an oversized node),
+        // so the handle is always where a click can reach it.
         const sel = selected ? nodeById(selected) : null;
         if (sel) {
-            const c = toScreen(sel.x + sel.width, sel.y + sel.height);
+            const g = box(sel);
+            const c = toScreen(g.x + g.w, g.y + g.h);
             ctx.fillStyle = hoverHandle ? theme.handleHover : theme.handle;
             ctx.fillRect(c.x - HANDLE / 2, c.y - HANDLE / 2, HANDLE, HANDLE);
         }
@@ -328,6 +359,11 @@ function create(canvas, handlers) {
     canvas.addEventListener('mousedown', (ev) => {
         canvas.tabIndex = 0;
         canvas.focus();
+        // Keep a drag alive when the pointer wanders off the pane: without the
+        // capture the moves stop at the border and the node is left half-moved.
+        if (canvas.setPointerCapture) {
+            try { canvas.setPointerCapture(ev.pointerId); } catch (_) { /* a synthetic event has no pointer */ }
+        }
         const p = local(ev);
         mouse = p;
         const w = toWorld(p.x, p.y);
@@ -418,8 +454,12 @@ function create(canvas, handlers) {
     });
 
     canvas.addEventListener('mouseleave', () => {
-        hover = null; drag = null; pan = null; resizer = null; connect = null;
-        canvas.style.cursor = 'default';
+        // Hover only: a drag, resize or link keeps going — the pointer capture
+        // above keeps the events coming, and cancelling here dropped a
+        // half-moved node into the autosave at the pane's edge. The graph has
+        // always tracked drags on the document for exactly this reason.
+        hover = null;
+        if (!drag && !pan && !resizer && !connect) canvas.style.cursor = 'default';
         draw();
     });
 
@@ -456,6 +496,12 @@ function create(canvas, handlers) {
     }, { passive: false });
 
     canvas.addEventListener('keydown', (ev) => {
+        // Ctrl+Z takes back the last deletion: Delete is instant and autosaved,
+        // so one stray Backspace used to be unrecoverable.
+        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+            if (restoreLastDeleted()) { h.onChange && h.onChange(); ev.preventDefault(); }
+            return;
+        }
         if (ev.key === 'Escape') { selected = null; selEdge = null; draw(); return; }
         // Arrows nudge the selected node; Shift makes the step a pixel, not a grid cell.
         if (ev.key === 'ArrowLeft' || ev.key === 'ArrowRight' || ev.key === 'ArrowUp' || ev.key === 'ArrowDown') {
@@ -499,13 +545,16 @@ function create(canvas, handlers) {
 
     function removeNode(id) {
         if (!editable()) { refuse(); return; }
-        doc.nodes = doc.nodes.filter(n => n.id !== id);
+        const node = doc.nodes.find(n => n.id === id) || null;
         // Both spellings of an edge, or deleting a node leaves a standard
         // fromNode/toNode edge dangling and the backend refuses the board.
-        doc.edges = doc.edges.filter(e => {
+        const gone = doc.edges.filter(e => {
             const [fromId, toId] = endsOf(e);
-            return fromId !== id && toId !== id;
+            return fromId === id || toId === id;
         });
+        lastDeleted = { nodes: node ? [node] : [], edges: gone };
+        doc.nodes = doc.nodes.filter(n => n.id !== id);
+        doc.edges = doc.edges.filter(e => !gone.includes(e));
         if (selected === id) selected = null;
         selEdge = null;
         draw();
@@ -529,9 +578,23 @@ function create(canvas, handlers) {
 
     function removeEdge(id) {
         if (!editable()) { refuse(); return; }
+        const edge = doc.edges.find(e => e.id === id) || null;
+        if (edge) lastDeleted = { nodes: [], edges: [edge] };
         doc.edges = doc.edges.filter(e => e.id !== id);
         if (selEdge === id) selEdge = null;
         draw();
+    }
+
+    // The one step back Delete gets: the last node or edge removed, with the
+    // edges that went with it. Ctrl+Z in the canvas view puts it back.
+    function restoreLastDeleted() {
+        if (!lastDeleted || !editable()) return false;
+        for (const n of lastDeleted.nodes) if (!doc.nodes.includes(n)) doc.nodes.push(n);
+        for (const e of lastDeleted.edges) if (!doc.edges.includes(e)) doc.edges.push(e);
+        if (lastDeleted.nodes[0]) selected = lastDeleted.nodes[0].id;
+        lastDeleted = null;
+        draw();
+        return true;
     }
 
     // Loading is not a rewrite: every field the file carried stays in the

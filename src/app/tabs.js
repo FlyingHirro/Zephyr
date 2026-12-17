@@ -380,6 +380,10 @@ async function editTask(t, opts) {
 function renderTasks() {
     if (state.tab !== 'tasks') return;
     const panel = $('panel-tasks');
+    // "Show more" rebuilds the panel: keep the focus on the next page button
+    // instead of dropping a keyboard user to the page body.
+    const hadMoreFocus = !!(document.activeElement && document.activeElement.classList
+        && document.activeElement.classList.contains('list-more'));
     panel.textContent = '';
     if (!state.index) { panel.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
     const modes = [['all', 'all'], ['open', 'open'], ['done', 'done'], ['note', 'this note']];
@@ -444,6 +448,10 @@ function renderTasks() {
         }, 'Draw the next page of tasks');
         more.classList.add('list-more');
         panel.appendChild(more);
+    }
+    if (hadMoreFocus) {
+        const next = panel.querySelector('.list-more');
+        if (next) next.focus();
     }
 }
 

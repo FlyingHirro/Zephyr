@@ -70,6 +70,7 @@ async function pickVault() {
     editor.load('');
     editor.readOnly = false;
     fileTitle.textContent = '—';
+    document.title = 'Zephyr';
     refreshSaveBadge();
     applyView();
     await refresh(true);
@@ -441,6 +442,7 @@ async function deleteFlow() {
         state.canvas = null;
         editor.load('');
         fileTitle.textContent = '—';
+        document.title = 'Zephyr';
         refreshSaveBadge();
         setDiskBadge(false);
         state.view = state.view === 'graph' ? 'edit' : state.view;

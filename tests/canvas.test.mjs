@@ -9,10 +9,13 @@ import { fileURLToPath } from 'node:url';
 const src = readFileSync(fileURLToPath(new URL('../src/canvas.js', import.meta.url)), 'utf8');
 
 const listeners = {};
+const rects = [];
 const ctx = {
     canvas: null,
     fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left',
-    setTransform() {}, clearRect() {}, fillRect() {}, strokeRect() {},
+    setTransform() {}, clearRect() {}, strokeRect() {},
+    // Recorded so a check can ask where draw() painted a 10px square (the handle).
+    fillRect(x, y, w, h) { rects.push({ x, y, w, h }); },
     beginPath() {}, moveTo() {}, lineTo() {}, stroke() {}, fill() {},
     arc() {}, rect() {}, roundRect() {}, ellipse() {}, closePath() {}, setLineDash() {}, fillText() {},
     save() {}, restore() {}, translate() {}, rotate() {}, clip() {},
@@ -321,3 +324,94 @@ const shaped = doc();
 check('an edited board still carries its top-level fields',
     shaped.meta?.title === 'my custom board' && shaped.canvas === '1.0', JSON.stringify(shaped));
 check('nodes and edges are still arrays', Array.isArray(shaped.nodes) && Array.isArray(shaped.edges));
+
+// ---------- UI review 2026-12-17: drags that leave the pane, undo, the handle ----------
+// One fake canvas per scenario, so each block drives its own listeners.
+function fakeCanvas() {
+    const box = {};
+    return {
+        box,
+        canvas: {
+            getContext: () => ctx,
+            addEventListener: (type, fn) => { box[type] = fn; },
+            getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+            width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+        },
+        fire(type, ev) { box[type]({ preventDefault: () => {}, ...ev }); }
+    };
+}
+
+// A drag that wanders into the sidebar must not die halfway: the graph keeps
+// tracking a drag that leaves its canvas on purpose, the canvas did not.
+{
+    const f = fakeCanvas();
+    const view = CanvasView.create(f.canvas, { onChange: () => {} });
+    view.setData({ nodes: [{ id: 'a', type: 'text', x: 100, y: 100, width: 120, height: 60, text: 'A' }], edges: [] });
+    const cam = view.camera();
+    const scr = (x, y) => ({ x: (x - cam.x) * cam.scale, y: (y - cam.y) * cam.scale });
+    const start = scr(160, 130);
+    f.fire('mousedown', { clientX: start.x, clientY: start.y });
+    f.fire('mouseleave', {});                                    // the pointer wanders off the pane
+    f.fire('mousemove', { clientX: start.x + 120, clientY: start.y });
+    f.fire('mouseup', { clientX: start.x + 120, clientY: start.y });
+    const moved = view.getData().nodes[0];
+    check('a drag keeps going when the pointer leaves the pane',
+        Math.abs(moved.x - (100 + 120 / cam.scale)) < 1, `x ${moved.x}, wanted ${100 + 120 / cam.scale}`);
+}
+
+// Delete on a canvas is instant and autosaved: one stray Backspace used to be
+// unrecoverable. Ctrl+Z inside the canvas view brings the last removal back.
+{
+    const f = fakeCanvas();
+    const seen = [];
+    const view = CanvasView.create(f.canvas, { onChange: () => seen.push(1) });
+    view.setData({
+        nodes: [
+            { id: 'a', type: 'text', x: 100, y: 100, width: 120, height: 60, text: 'A' },
+            { id: 'b', type: 'text', x: 400, y: 300, width: 120, height: 60, text: 'B' }
+        ],
+        edges: [{ id: 'e1', fromId: 'a', toId: 'b' }]
+    });
+    view.select('a');
+    f.fire('keydown', { key: 'Delete' });
+    check('Delete removes the node', view.stats().nodes === 1 && view.stats().edges === 0,
+        JSON.stringify(view.stats()));
+    f.fire('keydown', { key: 'z', ctrlKey: true });
+    const back = view.getData();
+    check('Ctrl+Z brings the deleted node back', back.nodes.length === 2, JSON.stringify(back.nodes));
+    check('Ctrl+Z brings its edges back too', back.edges.length === 1 && back.edges[0].id === 'e1',
+        JSON.stringify(back.edges));
+    check('the undo is reported like any other change', seen.length >= 2, `onChange x${seen.length}`);
+
+    // An edge deletion is undoable as well: click the edge, Delete, Ctrl+Z.
+    const cam = view.camera();   // setData fits the camera, so convert through it
+    const mid = { x: (310 - cam.x) * cam.scale, y: (230 - cam.y) * cam.scale };
+    f.fire('mousedown', { clientX: mid.x, clientY: mid.y });
+    f.fire('mouseup', { clientX: mid.x, clientY: mid.y });
+    check('the edge is selected for the probe', view.selectedEdge() === 'e1', `got ${view.selectedEdge()}`);
+    f.fire('keydown', { key: 'Delete' });
+    check('Delete removes the edge', view.stats().edges === 0, JSON.stringify(view.stats()));
+    f.fire('keydown', { key: 'z', ctrlKey: true });
+    check('Ctrl+Z brings the deleted edge back', view.stats().edges === 1, JSON.stringify(view.stats()));
+    f.fire('keydown', { key: 'z', ctrlKey: true });
+    check('a second Ctrl+Z has nothing left to take back', view.stats().edges === 1);
+}
+
+// The resize handle is hit-tested against the node's clamped box (2000px), but
+// drawn at the raw corner: an imported node wider than the clamp painted a
+// handle nothing could ever grab.
+{
+    const f = fakeCanvas();
+    const view = CanvasView.create(f.canvas, { onChange: () => {} });
+    view.setData({ nodes: [{ id: 'w', type: 'text', x: 0, y: 0, width: 2500, height: 60, text: 'Wide' }], edges: [] });
+    view.fit();
+    rects.length = 0;
+    view.select('w');
+    view.redraw();
+    const cam = view.camera();
+    const drawnCorner = { x: (2000 - cam.x) * cam.scale, y: (60 - cam.y) * cam.scale };
+    const handles = rects.filter(r => r.w === 10 && r.h === 10);
+    check('the resize handle is drawn where it can be grabbed',
+        handles.some(r => Math.abs(r.x + 5 - drawnCorner.x) < 0.5 && Math.abs(r.y + 5 - drawnCorner.y) < 0.5),
+        JSON.stringify({ handles, drawnCorner }));
+}

@@ -294,6 +294,8 @@ body.no-panel #right-panel { display: none; }
     justify-content: space-between;
     gap: 12px;
 }
+/* A long vault path must not shove the settings button out of the strip. */
+#vault-stats { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- Editor ---------- */
 
@@ -708,6 +710,10 @@ kbd {
 .link-item.unresolved { color: var(--dim); font-style: italic; }
 .link-item.active { color: var(--accent); }
 .link-count { margin-left: auto; padding-left: 10px; font-family: var(--font-mono); font-size: 10.5px; color: var(--dim); }
+/* The same treatment for the count a multi-candidate link row carries. */
+.link-item .sub { margin-left: auto; padding-left: 10px; font-family: var(--font-mono); font-size: 10.5px; color: var(--dim); }
+/* The template menu takes focus programmatically; the ring belongs to the rows. */
+#template-menu:focus { outline: none; }
 .empty-note { font-size: 12px; color: var(--dim); padding: 6px 10px; line-height: 1.6; }
 
 /* Tags panel */

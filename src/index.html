@@ -197,7 +197,7 @@
         </aside>
     </div>
 
-    <div id="quick-switcher" class="overlay hidden">
+    <div id="quick-switcher" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Jump to a note">
         <div class="overlay-box">
             <input id="switcher-input" type="text" placeholder="Jump to a note…" autocomplete="off" spellcheck="false" />
             <div id="switcher-list" class="scroll"></div>
@@ -205,7 +205,7 @@
         </div>
     </div>
 
-    <div id="template-menu" class="overlay hidden">
+    <div id="template-menu" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Templates" tabindex="-1">
         <div class="overlay-box narrow">
             <div class="overlay-head">New note from template</div>
             <div id="template-list" class="scroll"></div>
@@ -213,7 +213,7 @@
         </div>
     </div>
 
-    <div id="modal" class="overlay hidden">
+    <div id="modal" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
         <div class="overlay-box narrow">
             <div class="overlay-head" id="modal-title"></div>
             <div class="modal-body" id="modal-body"></div>
@@ -226,7 +226,7 @@
         </div>
     </div>
 
-    <div id="settings" class="overlay hidden">
+    <div id="settings" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Settings">
         <div class="overlay-box settings-box">
             <div class="overlay-head settings-head">
                 <span>Settings</span>
@@ -237,7 +237,7 @@
         </div>
     </div>
 
-    <div id="palette" class="overlay hidden">
+    <div id="palette" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Commands">
         <div class="overlay-box">
             <input id="palette-input" type="text" placeholder="Type a command…" autocomplete="off" spellcheck="false" />
             <div id="palette-list" class="scroll"></div>
