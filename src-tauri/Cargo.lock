@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "zephyr"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "notify",
  "rayon",
@@ -4803,7 +4803,7 @@ dependencies = [
 
 [[package]]
 name = "zephyr-vault"
-version = "0.1.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",

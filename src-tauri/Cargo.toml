@@ -1,6 +1,6 @@
 [package]
 name = "zephyr"
-version = "0.1.0"
+version = "0.2.1"
 edition = "2021"
 license = "MIT"
 # The app. zephyr-cli is built from crates/vault, which holds the vault code
