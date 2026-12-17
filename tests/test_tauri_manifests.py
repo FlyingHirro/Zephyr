@@ -51,6 +51,31 @@ class TauriManifestTest(unittest.TestCase):
         self.assertEqual(missing, [], f"the page invokes commands Rust never registered: {missing}")
 
 
+class ReleaseVersionGuardTest(unittest.TestCase):
+    """B69: the v0.2.0 installers were named 0.1.0 because the tag said one
+    thing and the version files said another — the bundler names artifacts from
+    tauri.conf.json and never reads the tag. The release workflow now refuses
+    to build when they disagree; these pin the guard's existence and that the
+    files agree today."""
+
+    def test_the_release_workflow_refuses_a_tag_that_does_not_match_the_version(self):
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("check-version", release)
+        self.assertIn("needs: check-version", release, "the builds wait for the version check")
+        self.assertIn("GITHUB_REF_NAME", release)
+        self.assertIn("tauri.conf.json", release)
+        self.assertIn("src-tauri/Cargo.toml", release)
+
+    def test_the_version_files_agree_today(self):
+        # The same parsing the workflow does: the first `version = "` line in
+        # Cargo.toml is the [package] version.
+        conf = load(TAURI / "tauri.conf.json")["version"]
+        cargo = next(line for line in (TAURI / "Cargo.toml").read_text(encoding="utf-8").splitlines()
+                     if line.startswith("version = \"")).split('"')[1]
+        self.assertEqual(conf, cargo,
+                         "tauri.conf.json and Cargo.toml disagree — the release guard would fire")
+
+
 class GeneratedSchemaTest(unittest.TestCase):
     """These three read codegen output. Run `cargo test` (or a Tauri build) first."""
 

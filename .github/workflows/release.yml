@@ -11,8 +11,29 @@ permissions:
   contents: write
 
 jobs:
+  check-version:
+    # B69: the v0.2.0 installers were named 0.1.0 because the tag said one
+    # thing and the version files said another. The bundler names artifacts
+    # from tauri.conf.json and never reads the tag, so refuse to build when
+    # they disagree instead of shipping a release that mislabels itself.
+    name: The tag names the version
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag, tauri.conf.json and Cargo.toml agree
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          conf="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
+          cargo="$(grep -m1 '^version = ' src-tauri/Cargo.toml | cut -d'"' -f2)"
+          echo "tag v$tag · tauri.conf.json $conf · Cargo.toml $cargo"
+          if [ "$tag" != "$conf" ] || [ "$tag" != "$cargo" ]; then
+            echo "::error::Tag v$tag does not match the version files (tauri.conf.json=$conf, Cargo.toml=$cargo). Bump both before tagging — the installers take their name from tauri.conf.json, not from the tag (B69)."
+            exit 1
+          fi
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: check-version
     runs-on: ${{ matrix.platform }}
     strategy:
       fail-fast: false

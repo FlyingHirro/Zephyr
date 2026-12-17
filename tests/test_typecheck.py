@@ -3,8 +3,10 @@
 The JavaScript carries its types as JSDoc (the IPC payloads in src/core/ipc.js,
 the app state in src/app/state.js, the page elements in src/app/dom.js), and
 TypeScript checks them without a build step. CI runs tsc on its own; this test
-runs it too when a tsc is at hand (on PATH, or named by $TSC), so a local run
-sees the same failure, and skips otherwise.
+runs it too when a tsc is at hand ($TSC, the project's node_modules, PATH), so
+a local run sees the same failure. When there is none it fails loudly instead
+of skipping — a silent skip is how the 0.2.1 type errors rode through a merge
+(2026-12-17). To skip knowingly, set ZEPHYR_SKIP_TSC=1; CI never skips.
 """
 import os
 import shutil
@@ -27,10 +29,12 @@ def tsc_version(tsc):
 
 
 def find_tsc():
-    """The pinned tsc: $TSC, then PATH, then a known install. (path, None) when
-    found, (None, why) when not."""
+    """The pinned tsc: $TSC, then the project's own node_modules, then PATH, then
+    a known install. (path, None) when found, (None, why) when not."""
     seen = []
-    for candidate in (os.environ.get("TSC"), shutil.which("tsc"), "/opt/node-tools/node_modules/.bin/tsc"):
+    local = ROOT / "node_modules" / ".bin" / "tsc"
+    for candidate in (os.environ.get("TSC"), local if local.exists() else None,
+                      shutil.which("tsc"), "/opt/node-tools/node_modules/.bin/tsc"):
         if candidate and Path(candidate).exists():
             version = tsc_version(candidate)
             if version == TYPESCRIPT_VERSION:
@@ -54,7 +58,12 @@ class TypeCheckTest(unittest.TestCase):
     def test_tsc_reports_no_errors(self):
         tsc, why = find_tsc()
         if not tsc:
-            self.skipTest(why)
+            if os.environ.get("ZEPHYR_SKIP_TSC") == "1":
+                self.skipTest("ZEPHYR_SKIP_TSC=1: skipping the type check knowingly — " + why)
+            self.fail("The type check did not run: " + why + ". Install the pinned "
+                      "compiler once (npm install --no-save --no-package-lock "
+                      f"typescript@{TYPESCRIPT_VERSION} — node_modules/ is gitignored) "
+                      "or set ZEPHYR_SKIP_TSC=1 to skip knowingly. CI never skips.")
         run = subprocess.run([tsc, "--noEmit", "-p", "jsconfig.json"], cwd=ROOT,
                              capture_output=True, text=True, timeout=300)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
