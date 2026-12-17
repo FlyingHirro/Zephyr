@@ -184,6 +184,9 @@ const TEMPLATES = [
 ];
 
 function openTemplates() {
+    // Opening the menu starts the pick fresh; a redraw inside the menu (the
+    // arrow keys) keeps the choice.
+    if (templateMenu.classList.contains('hidden')) S.templateSel = 0;
     templateMenu.classList.remove('hidden');
     templateList.textContent = '';
     TEMPLATES.forEach((t, i) => {

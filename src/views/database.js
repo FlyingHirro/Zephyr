@@ -186,6 +186,14 @@ function create(tableView, deps) {
     }
 
     function renderTableBody() {
+        // The body is wiped and rebuilt on every filter keystroke and sort:
+        // remember where the reader was, or the table jumps back to the top.
+        const keep = tableView.scrollTop;
+        renderRows();
+        tableView.scrollTop = keep;
+    }
+
+    function renderRows() {
         const { body, count } = tableShell;
         body.textContent = '';
         if (t.status === 'failed') {

@@ -28,6 +28,14 @@ function create(boardView, deps) {
     function render(index, today) {
         last = { index, today };
         const scroll = boardView.scrollLeft;
+        // A rebuild drops each column's scroll position and the focus on its
+        // "Show more" button; remember both, so a drop or a page of cards
+        // leaves the reader where they were.
+        const colScroll = new Map();
+        for (const bodyEl of boardView.querySelectorAll('.board-body'))
+            if (bodyEl.scrollTop) colScroll.set(bodyEl.parentElement.dataset.col, bodyEl.scrollTop);
+        const hadMoreFocus = !!(document.activeElement && document.activeElement.classList
+            && document.activeElement.classList.contains('list-more'));
         boardView.textContent = '';
         if (!index) { boardView.appendChild(el('div', 'empty-note', 'Open a vault')); return; }
         const tasks = index.tasks || [];
@@ -66,10 +74,15 @@ function create(boardView, deps) {
                 body.appendChild(more);
             }
             cellEl.appendChild(body);
-            cellEl.addEventListener('dragover', (ev) => { ev.preventDefault(); cellEl.classList.add('drop-on'); });
-            cellEl.addEventListener('dragleave', () => cellEl.classList.remove('drop-on'));
+            // A depth counter, not dragleave: crossing a card inside the column
+            // fires leave+enter and made the highlight flicker.
+            let depth = 0;
+            cellEl.addEventListener('dragenter', (ev) => { ev.preventDefault(); depth += 1; cellEl.classList.add('drop-on'); });
+            cellEl.addEventListener('dragover', (ev) => { ev.preventDefault(); });
+            cellEl.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) cellEl.classList.remove('drop-on'); });
             cellEl.addEventListener('drop', async (ev) => {
                 ev.preventDefault();
+                depth = 0;
                 cellEl.classList.remove('drop-on');
                 const path = ev.dataTransfer.getData('text/plain');
                 const line = Number(ev.dataTransfer.getData('text/zephyr-line') || 0);
@@ -80,6 +93,14 @@ function create(boardView, deps) {
         }
         boardView.appendChild(grid);
         boardView.scrollLeft = scroll;
+        for (const bodyEl of boardView.querySelectorAll('.board-body')) {
+            const at = colScroll.get(bodyEl.parentElement.dataset.col);
+            if (at) bodyEl.scrollTop = at;
+        }
+        if (hadMoreFocus) {
+            const more = boardView.querySelector('.list-more');
+            if (more) more.focus();
+        }
         // Columns that do not fit are said to exist, not silently cut off.
         requestAnimationFrame(() => hint.classList.toggle('hidden', grid.scrollWidth <= boardView.clientWidth + 1));
     }

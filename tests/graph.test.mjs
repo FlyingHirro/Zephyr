@@ -678,3 +678,49 @@ api.setData(nodes(6), [{ from: 'n0', to: 'n1' }], null);
 check('a refresh with the same notes keeps the focus', api.selected()?.id === 'n1', JSON.stringify(api.selected()));
 api.setData(nodes(1), []);            // only n0 is drawn now; n1 is gone
 check('a note that leaves the graph ends the focus', api.selected() === null, JSON.stringify(api.selected()));
+
+// ---------- UI review 2026-12-17: the selection survives a rebuild ----------
+// build() replaces every node object; the selection kept the old one, so its
+// full-name label stayed pinned to frozen coordinates and drifted away from
+// the node it named. Its own canvas: the shared mock's listeners belong to
+// whichever instance was created last.
+{
+    const own = {};
+    const ownCanvas = {
+        getContext: () => ctx,
+        addEventListener: (type, fn) => { own[type] = fn; },
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: W, height: H }),
+        width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+    };
+    const view = GraphView.create(ownCanvas, () => {});
+    const fireOwn = (type, ev) => own[type]({ preventDefault: () => {}, ...ev });
+    const cam = () => view.camera();
+    const scr = (x, y) => { const c = cam(); return { x: (x - c.x) * c.scale, y: (y - c.y) * c.scale }; };
+    const at = (id) => view.positions().find(p => p.id === id);
+    const six = Array.from({ length: 6 }, (_, i) => ({
+        id: `n${i}`, name: `note${i}`, path: `note${i}.md`, degree: i % 4, unresolved: i === 5
+    }));
+    view.setOptions({ labels: false, tooltip: false });
+    view.setData(six, [{ from: 'n0', to: 'n1' }], null);
+    view.fit();
+    view.select('n1');
+    // A refresh replaces the node objects underneath the selection.
+    view.setData(six, [{ from: 'n0', to: 'n1' }], null);
+    // Drag the selected node somewhere new.
+    const p0 = at('n1');
+    const s0 = scr(p0.x, p0.y);
+    fireOwn('mousedown', { clientX: s0.x, clientY: s0.y });
+    fireOwn('mousemove', { clientX: s0.x + 90, clientY: s0.y + 40 });
+    fireOwn('mouseup', { clientX: s0.x + 90, clientY: s0.y + 40 });
+    const moved = at('n1');
+    check('the probe really dragged the node',
+        Math.abs(moved.x - (p0.x + 90 / cam().scale)) < 0.5, JSON.stringify({ p0, moved }));
+    labels.length = 0;
+    view.redraw();
+    const lab = labels.find(l => l.text === 'note1');
+    const now = scr(moved.x, moved.y);
+    check('the selected label follows its node across a rebuild',
+        lab && Math.abs(lab.x - now.x) < 0.5,
+        JSON.stringify({ label: lab, node: now }));
+    view.select(null);
+}
