@@ -98,7 +98,7 @@ function create(boardView, deps) {
             if (at) bodyEl.scrollTop = at;
         }
         if (hadMoreFocus) {
-            const more = boardView.querySelector('.list-more');
+            const more = /** @type {HTMLElement | null} */ (boardView.querySelector('.list-more'));
             if (more) more.focus();
         }
         // Columns that do not fit are said to exist, not silently cut off.
