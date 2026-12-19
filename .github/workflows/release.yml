@@ -1,8 +1,9 @@
 name: Release
 
 # Push a tag like v0.2.0 to build Zephyr on Linux, Windows and macOS and attach
-# the installers to a draft GitHub Release of the same name. Review the draft,
-# then publish it.
+# the installers, plus a SHA256SUMS file, to a draft pre-release of the same
+# name. Review the draft, then publish it. Pre-release until the packaged builds
+# have been checked on each OS: the installers are unsigned alpha builds.
 on:
   push:
     tags: ["v*"]
@@ -77,6 +78,26 @@ jobs:
           args: ${{ matrix.args }}
           tagName: ${{ github.ref_name }}
           releaseName: Zephyr ${{ github.ref_name }}
-          releaseBody: See the commits since the previous release. Installers for Linux, Windows and macOS are attached below.
+          releaseBody: |
+            An alpha build of Zephyr. The installers are not code-signed, so Windows SmartScreen and macOS Gatekeeper will warn before the first run. Back up your notes folder before trying it.
+
+            Check a download against `SHA256SUMS` (`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256` on macOS, `Get-FileHash` on Windows). See the commits since the previous release for what changed.
           releaseDraft: true
-          prerelease: false
+          prerelease: true
+
+  checksums:
+    # One SHA256SUMS for every installer, added once all three builds are attached.
+    name: Checksums
+    needs: build
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: SHA256SUMS for the release's installers
+        run: |
+          mkdir assets && cd assets
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --skip-existing
+          rm -f SHA256SUMS
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
