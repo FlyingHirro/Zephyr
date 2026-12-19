@@ -535,11 +535,17 @@ function highlight(code) {
 
 // ---------- Mermaid flowchart subset ----------
 
+// B52: a diagram the subset cannot draw shows its source under a note, rather
+// than vanishing from the preview.
+const mermaidUnsupported = (src) => '<div class="mermaid mermaid-unsupported">'
+    + '<div class="mermaid-note">This diagram type is not supported in the preview; its source is shown instead.</div>'
+    + `<pre><code>${esc(src)}</code></pre></div>`;
+
 function mermaid(src) {
     const lines = src.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('%%'));
     if (!lines.length) return '';
     const head = lines[0].match(/^(graph|flowchart)\s+(TD|TB|LR|RL|BT)/i);
-    if (!head) return '';
+    if (!head) return mermaidUnsupported(src);
     const dir = head[2].toUpperCase();
     const nodes = new Map();
     const edges = [];
@@ -579,7 +585,7 @@ function mermaid(src) {
         });
     }
 
-    if (!nodes.size) return '';
+    if (!nodes.size) return mermaidUnsupported(src);
 
     // Layer assignment: longest path from roots, with a cap for cycles.
     const adj = new Map();
@@ -746,6 +752,43 @@ function calendar(tasks, today, code) {
     return parts.join('');
 }
 
+// ---------- Reference links ----------
+
+// `[label]: address "title"` lines, collected from the whole note (outside
+// fences, inside quotes too) by the top-level parse before any block renders,
+// so a link may come before its definition. `[^1]: …` is a footnote, not a
+// definition. Labels match case-insensitively with whitespace collapsed; the
+// first definition of a label wins.
+const REF_DEF = /^ {0,3}\[([^\]^][^\]]*)\]:[ \t]*(<[^>]*>|\S+)(?:[ \t]+("[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/;
+const refKey = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase();
+let refs = new Map();
+
+function collectRefs(lines) {
+    const found = new Map();
+    for (let i = 0; i < lines.length; i++) {
+        const fence = Q.fenceOpen(lines[i]);
+        if (fence) {
+            i++;
+            while (i < lines.length && !Q.fenceCloses(lines[i], fence)) i++;
+            continue;
+        }
+        const m = REF_DEF.exec(lines[i].replace(/^(?:>\s?)+/, ''));
+        if (!m) continue;
+        // Keyed by the escaped label: parseInline looks it up after escaping.
+        const key = refKey(esc(m[1]));
+        if (found.has(key)) continue;
+        const url = m[2].startsWith('<') ? m[2].slice(1, -1) : m[2];
+        found.set(key, { url: esc(url), title: m[3] ? esc(m[3].slice(1, -1)) : '' });
+    }
+    return found;
+}
+
+// A definition line this note defines: it renders as nothing.
+const isRefDef = (line) => {
+    const m = REF_DEF.exec(line);
+    return !!m && refs.has(refKey(esc(m[1])));
+};
+
 function parseInline(text) {
     const stash = [];
     const hold = (html) => { stash.push(html); return `\u0000${stash.length - 1}\u0000`; };
@@ -779,6 +822,25 @@ function parseInline(text) {
         const href = safeUrl(url.trim(), LINK_SCHEMES, false);
         return href ? `<a href="${href}"${titled(t1, t2)}>${label}</a>` : label;
     });
+    // Reference links and images: [text][label], [text][] and, only for a
+    // label the note defines, a bare [text]. An unknown label stays text.
+    if (refs.size) {
+        const titleOf = (d) => d.title ? ` title="${d.title}"` : '';
+        s = s.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (whole, alt, label) => {
+            const d = refs.get(refKey(label || alt));
+            if (!d) return whole;
+            const src = safeUrl(d.url, IMAGE_SCHEMES, true);
+            return src ? `<img src="${src}" alt="${alt}"${titleOf(d)} />` : alt;
+        });
+        const link = (whole, text, label) => {
+            const d = refs.get(refKey(label || text));
+            if (!d) return whole;
+            const href = safeUrl(d.url, LINK_SCHEMES, false);
+            return href ? `<a href="${href}"${titleOf(d)}>${text}</a>` : text;
+        };
+        s = s.replace(/\[([^\[\]]+)\]\[([^\[\]]*)\]/g, link);
+        s = s.replace(/(?<![\[\]!\w])\[([^\[\]]+)\](?![[(\]:])/g, (whole, text) => link(whole, text, ''));
+    }
     // s is already escaped here, so the label must not be escaped again
     // (that turned [[A & B]] into the visible text "A &amp; B").
     // [[Note]], [[Note#Heading]] and [[Note|alias]] all work; the anchor becomes
@@ -933,6 +995,7 @@ function parseMarkdown(md, used, offset, nested) {
     const lines = md.split('\n');
     let html = '';
     let i = 0;
+    if (!nested) refs = collectRefs(lines);
 
     // Frontmatter as chips; tags become clickable tag chips.
     const block = nested ? null : frontmatter(lines);
@@ -969,6 +1032,21 @@ function parseMarkdown(md, used, offset, nested) {
 
     while (i < lines.length) {
         const line = lines[i];
+
+        // Indented code: four spaces (or a tab) at the start of a block. It
+        // cannot interrupt a paragraph (the paragraph below takes such lines),
+        // and blank lines inside it belong to it.
+        if (/^( {4}|\t)/.test(line) && line.trim() !== '') {
+            closeTable();
+            const body = [];
+            while (i < lines.length && (/^( {4}|\t)/.test(lines[i]) || lines[i].trim() === '')) {
+                body.push(lines[i].replace(/^( {1,4}|\t)/, ''));
+                i++;
+            }
+            while (body.length && body[body.length - 1].trim() === '') body.pop();
+            html += `<pre><code>${esc(body.join('\n'))}</code></pre>`;
+            continue;
+        }
 
         // Fenced code / mermaid. The fence rule the index and the outline use
         // (qol.js fenceOpen): backticks or tildes, closed by a run at least as
@@ -1045,6 +1123,9 @@ function parseMarkdown(md, used, offset, nested) {
         }
         closeTable();
 
+        // Reference definitions render as nothing.
+        if (isRefDef(line)) { i++; continue; }
+
         // Headings
         const h = line.match(/^(#{1,6})\s+(.+)$/);
         if (h) {
@@ -1070,16 +1151,26 @@ function parseMarkdown(md, used, offset, nested) {
 
         if (line.trim() === '') { i++; continue; }
 
-        // Paragraph: gather consecutive text lines into one <p>.
+        // Paragraph: gather consecutive text lines into one <p>. An underline
+        // of = or - right below makes it a heading instead (setext).
         const para = [line];
         i++;
+        let setext = 0;
         while (i < lines.length && lines[i].trim() !== '' &&
             lines[i].trim() !== '$$' &&
             !Q.fenceOpen(lines[i]) && !/^#{1,6}\s/.test(lines[i]) &&
             !/^>\s?/.test(lines[i]) && !/^\s*[-*+]\s/.test(lines[i]) && !/^\s*\d+[.)]\s/.test(lines[i]) &&
             !lines[i].trim().startsWith('|')) {
+            const under = /^ {0,3}(=+|-+)[ \t]*$/.exec(lines[i]);
+            if (under) { setext = under[1][0] === '=' ? 1 : 2; i++; break; }
+            if (isRefDef(lines[i])) break;
             para.push(lines[i]);
             i++;
+        }
+        if (setext) {
+            const text = para.map((l) => l.trim());
+            html += `<h${setext} id="${anchorId(text.join(' '), used)}">${text.map(parseInline).join('<br />')}</h${setext}>`;
+            continue;
         }
         html += `<p>${para.map(parseInline).join('<br />')}</p>`;
     }

@@ -567,6 +567,9 @@ li.done { color: var(--dim); }
 .mermaid .node text { fill: var(--text); font-family: var(--font-ui); font-size: 12px; }
 .mermaid .edge { stroke: var(--muted); stroke-width: 1.2; fill: none; }
 .mermaid .edge-label { fill: var(--muted); font-size: 11px; font-family: var(--font-ui); }
+/* B52: a diagram the subset cannot draw shows its source under a note. */
+.mermaid-unsupported pre { margin: 8px 0 0; }
+.mermaid-note { color: var(--muted); font-size: 12px; font-family: var(--font-ui); }
 
 /* ---------- Empty state ---------- */
 
