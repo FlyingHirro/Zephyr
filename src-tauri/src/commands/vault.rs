@@ -11,6 +11,10 @@ pub async fn open_vault<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<String>, String> {
+    #[cfg(feature = "webview-selftest")]
+    if let Some(dir) = crate::selftest::vault() {
+        return set_vault(&state, &dir).map(Some);
+    }
     let Some(picked) = app.dialog().file().set_title("Choose your notes folder").blocking_pick_folder() else {
         return Ok(None);
     };
