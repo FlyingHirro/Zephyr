@@ -49,39 +49,77 @@ pub fn tmp_name(target: &Path, counter: u64) -> String {
     format!(".zephyr-tmp-{base}-{counter}")
 }
 
-/// Put `tmp` in place of `target` without deleting the original first.
-pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
-    }
-    #[cfg(windows)]
-    {
-        // Windows refuses to rename over an existing file, so the original is moved
-        // aside rather than deleted; if the swap fails it goes back, and the bytes
-        // the user had are never simply gone.
-        let backup = target
-            .parent()
-            .map(|p| {
-                p.join(format!(
-                    ".zephyr-old-{}",
-                    target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
-                ))
-            })
-            .ok_or_else(|| "No parent directory".to_string())?;
-        fs::rename(target, &backup).map_err(|e| format!("could not move {} aside: {e}", target.display()))?;
-        if let Err(e) = fs::rename(tmp, target) {
-            fs::rename(&backup, target).ok();
-            fs::remove_file(tmp).ok();
-            return Err(format!("could not replace {}: {e}", target.display()));
+/// Before 0.2.2 a Windows save moved the note aside to `.zephyr-old-<name>`
+/// and then moved the new bytes in. A crash between the two left nothing at the
+/// note's path: the old text in the backup, the new (already synced) text in a
+/// `.zephyr-tmp-<name>-<n>` file. This puts each such note back from its backup
+/// and keeps the newest temp file's text as the note's recovery draft, so the
+/// journal offers it like any other unsaved draft. A backup whose note still
+/// exists is left alone: the save landed and the note is the truth. Answers
+/// the notes it put back.
+pub fn recover_interrupted_saves(vault: &Path) -> Vec<String> {
+    let mut restored = Vec::new();
+    let backups: Vec<PathBuf> = WalkDir::new(vault)
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.file_name().to_string_lossy().starts_with(OLD_PREFIX))
+        .map(|e| e.into_path())
+        .collect();
+    for backup in backups {
+        let (Some(dir), Some(file)) = (backup.parent(), backup.file_name()) else { continue };
+        let name = file.to_string_lossy()[OLD_PREFIX.len()..].to_string();
+        if name.is_empty() {
+            continue;
         }
-        fs::remove_file(&backup).ok();
-        Ok(())
+        let note = dir.join(&name);
+        if fs::symlink_metadata(&note).is_ok() || move_no_clobber(&backup, &note).is_err() {
+            continue;
+        }
+        if let Some(tmp) = newest_temp_for(dir, &name) {
+            let kept = fs::read_to_string(&tmp).ok();
+            let current = fs::read_to_string(&note).ok();
+            match kept {
+                Some(text) if Some(&text) == current.as_ref() => {
+                    fs::remove_file(&tmp).ok();
+                }
+                Some(text) => {
+                    let why = "Recovered from a save that was interrupted (Zephyr 0.2.1 or earlier on Windows)";
+                    if journal_write(vault, &note, &text, why).is_ok() {
+                        fs::remove_file(&tmp).ok();
+                    }
+                }
+                None => {}
+            }
+        }
+        restored.push(note.to_string_lossy().to_string());
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
-    }
+    restored.sort();
+    restored
+}
+
+const OLD_PREFIX: &str = ".zephyr-old-";
+
+/// The most recently modified `.zephyr-tmp-<name>-<n>` in `dir`.
+fn newest_temp_for(dir: &Path, name: &str) -> Option<PathBuf> {
+    let prefix = format!(".zephyr-tmp-{name}-");
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.strip_prefix(&prefix).is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+
+/// Put `tmp` in place of `target` in one step. `fs::rename` replaces an
+/// existing file on every platform (on Windows it is MoveFileExW with
+/// MOVEFILE_REPLACE_EXISTING), so the note's path always holds either the old
+/// bytes or the new ones, never nothing.
+pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
+    fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
 }
 
 // Test-only fault injection: a test names one step of write_via_temp and the

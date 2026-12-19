@@ -22,6 +22,9 @@ pub async fn open_vault<R: tauri::Runtime>(
 /// the folder picker and the dev server, which has no picker.
 pub(crate) fn set_vault(state: &AppState, path: &Path) -> Result<String, String> {
     let real = path.canonicalize().map_err(|e| e.to_string())?;
+    // Before the index or the page sees the folder: a note an interrupted
+    // pre-0.2.2 Windows save left aside goes back to its path first.
+    recover_interrupted_saves(&real);
     *state.store.vault.lock().map_err(|e| e.to_string())? = Some(real);
     mark_changed(&state.store.changes);
     // The path as picked, not canonical: on Windows canonicalize() yields
