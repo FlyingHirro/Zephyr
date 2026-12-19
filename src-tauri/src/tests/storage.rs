@@ -414,3 +414,18 @@ fn a_close_only_slips_past_when_the_page_authorised_it() {
     state.close_state.store(CLOSE_AUTHORIZED, Ordering::Release);
     assert!(!close_deferred(&state));
 }
+
+/// Opening a vault (the folder picker and the dev server both go through
+/// set_vault) puts back a note a pre-0.2.2 Windows save left only in its backup.
+#[test]
+fn opening_a_vault_recovers_a_note_an_interrupted_save_left_aside() {
+    let root = temp_vault("open-recovers");
+    write(&root.join(".zephyr-old-Alpha.md"), "old text\n");
+    let state = AppState::default();
+
+    set_vault(&state, &root).unwrap();
+
+    assert_eq!(fs::read_to_string(root.join("Alpha.md")).unwrap(), "old text\n");
+    assert!(!root.join(".zephyr-old-Alpha.md").exists());
+    fs::remove_dir_all(&root).ok();
+}

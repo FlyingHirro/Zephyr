@@ -497,3 +497,72 @@ fn a_complex_note_indexes_like_it_reads() {
     );
     fs::remove_dir_all(&root).ok();
 }
+
+/// Up to 0.2.1 a Windows save moved the note aside to `.zephyr-old-<name>`
+/// before the new bytes moved in. A crash between the two left no file at the
+/// note's path: the old text in `.zephyr-old-*`, the new in `.zephyr-tmp-*`, and
+/// nothing that ever looked for them. Opening the vault puts the note back and
+/// keeps the newer text as a recovery draft.
+#[test]
+fn a_save_interrupted_between_two_renames_is_recovered_when_the_vault_opens() {
+    let root = temp_vault("interrupted-save");
+    fs::create_dir_all(root.join("Projects")).unwrap();
+    fs::write(root.join("Projects").join(".zephyr-old-Alpha.md"), "old text\n").unwrap();
+    fs::write(root.join("Projects").join(".zephyr-tmp-Alpha.md-7"), "new text\n").unwrap();
+
+    let restored = recover_interrupted_saves(&root);
+
+    let note = root.join("Projects").join("Alpha.md");
+    assert_eq!(restored, vec![note.to_string_lossy().to_string()]);
+    assert_eq!(fs::read_to_string(&note).unwrap(), "old text\n", "the note is back at its path");
+    let draft = journal_read_at(&root, &note).unwrap().expect("the newer text is kept as a draft");
+    assert_eq!(draft.content, "new text\n");
+    let left: Vec<String> = fs::read_dir(root.join("Projects"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with(".zephyr-"))
+        .collect();
+    assert!(left.is_empty(), "leftovers: {left:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// A backup beside a note that is still there: the save landed and only the
+/// clean-up failed. The note is the truth; nothing is touched or deleted.
+#[test]
+fn a_stale_backup_beside_its_note_is_left_alone() {
+    let root = temp_vault("stale-backup");
+    fs::write(root.join("Alpha.md"), "current\n").unwrap();
+    fs::write(root.join(".zephyr-old-Alpha.md"), "older\n").unwrap();
+
+    assert!(recover_interrupted_saves(&root).is_empty());
+    assert_eq!(fs::read_to_string(root.join("Alpha.md")).unwrap(), "current\n");
+    assert_eq!(fs::read_to_string(root.join(".zephyr-old-Alpha.md")).unwrap(), "older\n");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// The replace is one rename on every platform: `fs::rename` replaces an
+/// existing file on Windows too (MoveFileExW with MOVEFILE_REPLACE_EXISTING).
+/// CI runs this crate on windows-latest, so the overwrite is checked there.
+#[test]
+fn a_replace_overwrites_the_target_in_one_step() {
+    let root = temp_vault("replace");
+    let target = root.join("Note.md");
+    let tmp = root.join(".zephyr-tmp-Note.md-1");
+    fs::write(&target, "old\n").unwrap();
+    fs::write(&tmp, "new\n").unwrap();
+
+    replace_file(&target, &tmp).unwrap();
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+    let names: Vec<String> =
+        fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+    assert_eq!(names, vec!["Note.md".to_string()]);
+
+    // Pinned in the source too: no platform branch that moves the note aside.
+    let source = include_str!("storage.rs");
+    let body = &source[source.find("pub fn replace_file").unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    assert!(!body.contains("cfg(windows)"), "replace_file must not have a Windows two-step path");
+    assert!(!body.contains("zephyr-old"), "replace_file must not move the original aside");
+    fs::remove_dir_all(&root).ok();
+}
