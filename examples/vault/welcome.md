@@ -5,7 +5,7 @@ tags: [start]
 
 # Welcome to Zephyr
 
-This vault links to [[projects]] and [[reading list]].
+This vault links to [[projects]] and [[reading-list|reading list]].
 
 ## Try these
 
