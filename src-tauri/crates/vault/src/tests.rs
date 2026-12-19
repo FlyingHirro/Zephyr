@@ -559,7 +559,8 @@ fn a_replace_overwrites_the_target_in_one_step() {
     assert_eq!(names, vec!["Note.md".to_string()]);
 
     // Pinned in the source too: no platform branch that moves the note aside.
-    let source = include_str!("storage.rs");
+    // A Windows checkout has CRLF line endings.
+    let source = include_str!("storage.rs").replace("\r\n", "\n");
     let body = &source[source.find("pub fn replace_file").unwrap()..];
     let body = &body[..body.find("\n}\n").unwrap()];
     assert!(!body.contains("cfg(windows)"), "replace_file must not have a Windows two-step path");
