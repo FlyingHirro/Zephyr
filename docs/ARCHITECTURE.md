@@ -229,6 +229,16 @@ python dev/screenshots.py            # regenerate docs/screenshots/
 
 Never point the server at `examples/vault`: anything that touches the editor autosaves. A new command needs nothing here: once it is in `commands()`, the dev server serves it.
 
+### Real-WebView self-test
+
+The browser suites run the page in Chromium, which is not the WebView users get. `cargo build --features webview-selftest --bin zephyr` builds the app with `tests/webview/selftest.js` injected into its own WebView (`src-tauri/src/selftest.rs`). The script opens a vault, opens a note, types into CodeMirror, waits for the autosave on disk, makes an outside change and checks the conflict dialog and its overwrite, renders the preview, and fails on any error, unhandled rejection or CSP violation the engine reports. The app prints each step and exits 0 or 1. The only other difference from the shipped app: `open_vault` takes `ZEPHYR_SELFTEST_VAULT` instead of the folder picker. Releases never build the feature.
+
+```bash
+ZEPHYR_WEBVIEW_SELFTEST=1 python -m unittest discover -s tests -p test_webview_selftest.py   # opens a window
+```
+
+CI runs it on Linux (WebKitGTK, under Xvfb), Windows (WebView2) and macOS (WKWebView).
+
 ### Test suites
 
 ```bash

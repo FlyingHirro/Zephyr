@@ -37,6 +37,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (the dev server, feature dev-server)
         run: cargo clippy --workspace --all-targets --features dev-server --locked -- -D warnings
+      - name: clippy (the real-WebView self-test, feature webview-selftest)
+        run: cargo clippy --workspace --all-targets --features webview-selftest --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   vault:
@@ -102,3 +104,46 @@ jobs:
           ZEPHYR_DEV_SERVER: src-tauri/target/debug/zephyr-dev-server
       - name: Layout check
         run: python dev/layout-check.py
+
+  webview:
+    # The real app in each platform's own WebView (WebKitGTK, WebView2, WKWebView):
+    # every other browser suite runs the page in Chromium. The self-test build
+    # drives the interface from inside the WebView and exits 0 or 1
+    # (src-tauri/src/selftest.rs, tests/webview/selftest.js).
+    name: Real WebView (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: System libraries for Tauri, and Xvfb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libxdo-dev xvfb
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: webview-selftest
+      - name: Build the self-test app
+        working-directory: src-tauri
+        run: cargo build --features webview-selftest --bin zephyr --locked
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Self-test (Linux, under Xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a python -m unittest discover -s tests -p test_webview_selftest.py -v
+        env:
+          ZEPHYR_WEBVIEW_SELFTEST: "1"
+          ZEPHYR_SELFTEST_APP: src-tauri/target/debug/zephyr
+      - name: Self-test (Windows, macOS)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: python -m unittest discover -s tests -p test_webview_selftest.py -v
+        env:
+          ZEPHYR_WEBVIEW_SELFTEST: "1"
+          ZEPHYR_SELFTEST_APP: src-tauri/target/debug/zephyr${{ runner.os == 'Windows' && '.exe' || '' }}

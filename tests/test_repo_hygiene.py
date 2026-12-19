@@ -60,6 +60,7 @@ class RepoHygieneTest(unittest.TestCase):
         self.assertNotIn("prerelease: false", release)
         self.assertIn("SHA256SUMS", release, "the release should carry a checksum file")
         self.assertIn("sha256sum", release)
+        self.assertNotIn("webview-selftest", release, "the self-test build must never be released")
 
 
 if __name__ == "__main__":

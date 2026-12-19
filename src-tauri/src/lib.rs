@@ -37,6 +37,8 @@ pub mod dev_server;
 mod files;
 mod graph;
 mod metadata;
+#[cfg(feature = "webview-selftest")]
+mod selftest;
 mod state;
 mod watcher;
 
@@ -57,8 +59,12 @@ use state::*;
 use watcher::*;
 
 pub fn run() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(feature = "webview-selftest")]
+    let builder = builder.plugin(selftest::plugin()).invoke_handler(selftest::with_commands(commands()));
+    #[cfg(not(feature = "webview-selftest"))]
+    let builder = builder.invoke_handler(commands());
+    builder
         // Dev measurement hook (dev/measure-startup.sh): with ZEPHYR_STARTUP_PROBE
         // set, report when the page has finished loading. Silent otherwise.
         .on_page_load(|_webview, payload| {
@@ -83,7 +89,6 @@ pub fn run() {
                 let _ = window.app_handle().emit("close-requested", ());
             }
         })
-        .invoke_handler(commands())
         .manage(AppState::default())
         .run(tauri::generate_context!())
         .expect("error while running Zephyr");

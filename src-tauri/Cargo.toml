@@ -33,6 +33,9 @@ custom-protocol = ["tauri/custom-protocol"]
 # The browser tests' server (src/dev_server.rs): the app's commands on Tauri's
 # mock runtime behind a small std::net HTTP front. Never part of the app build.
 dev-server = ["tauri/test"]
+# The real-WebView self-test (src/selftest.rs, tests/test_webview_selftest.py).
+# Never part of a release build.
+webview-selftest = []
 
 [[bin]]
 name = "zephyr-dev-server"
