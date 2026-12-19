@@ -150,7 +150,7 @@ A frontend CommonMark library would add a runtime dependency and an HTML sanitiz
 - A `|` in a code span or written `\|` no longer splits a table cell, and the delimiter row sets each column's alignment.
 - A link's `"title"` is a title, and an address may hold balanced parentheses.
 
-Still not supported: setext headings, indented code blocks, link reference definitions and loose-list paragraphs.
+Added after the 2026-12-19 review: setext headings (a paragraph underlined with `===` or `---`), indented code blocks (four spaces or a tab at the start of a block; they cannot interrupt a paragraph), and reference links (`[text][label]`, `[text][]`, and a bare `[label]` when the note defines it; definitions are collected outside fences, render as nothing, and `[^1]:` footnotes are not definitions). A Mermaid diagram outside the flowchart subset shows its source under a note instead of vanishing. The Outline and the index still read `#` headings only, so a setext heading is not in the Outline. Still not supported: loose-list paragraphs.
 
 **Graph view** (`Ctrl+G`). The physics runs in Rust (`graph_seed`, `graph_tick`, `graph_stop`). A spatial hash puts nodes into 200 px cells so repulsion only reads neighbouring cells, and `rayon` spreads the force math across cores. Springs stay serial because they write two nodes at once. The backend accepts up to 4000 nodes and keeps the busiest above that. The canvas only draws: each frame takes the flat coordinate array from `graph_tick`, and a dragged node is pinned by index. If the backend is unreachable, the page falls back to its own simulation.
 

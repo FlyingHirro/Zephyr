@@ -219,3 +219,59 @@ check('a block inside an item or a quote is never frontmatter',
   M.parse('> ---\n> a: b\n> ---\n'));
 check('items that drift by a space or two stay one list',
   M.parse('- a\n - b\n  - c\n - d\n') === '<ul><li>a</li><li>b</li><li>c</li><li>d</li></ul>', M.parse('- a\n - b\n  - c\n - d\n'));
+
+// ---------- 2026-12-19 review: setext headings, reference links, indented code, Mermaid ----------
+
+// B52: a diagram the subset cannot draw used to vanish. It shows its source
+// under a note instead, so nothing the person wrote disappears.
+{
+  const seq = M.parse('```mermaid\nsequenceDiagram\n  Alice->>Bob: Hi <b>\n```');
+  check('B52: an unsupported Mermaid diagram shows a note and its source',
+    seq.includes('class="mermaid mermaid-unsupported"') && seq.includes('not supported')
+      && seq.includes('<pre><code>sequenceDiagram\n  Alice-&gt;&gt;Bob: Hi &lt;b&gt;</code></pre>'), seq);
+  const empty = M.parse('```mermaid\ngraph TD\n```');
+  check('B52: a flowchart with no nodes shows its source too', empty.includes('mermaid-unsupported') && empty.includes('graph TD'), empty);
+  check('B52: a supported flowchart is still drawn', M.parse('```mermaid\ngraph TD\nA-->B\n```').includes('<svg'));
+}
+
+check('setext: === under a paragraph makes an h1',
+  M.parse('Title\n=====\n\ntext') === '<h1 id="title">Title</h1><p>text</p>', M.parse('Title\n=====\n\ntext'));
+check('setext: --- under a paragraph makes an h2, every line of it',
+  M.parse('Two\nlines\n---') === '<h2 id="two-lines">Two<br />lines</h2>', M.parse('Two\nlines\n---'));
+check('setext: --- after a blank line is still a rule',
+  M.parse('text\n\n---') === '<p>text</p><hr />', M.parse('text\n\n---'));
+
+{
+  const md = '[Zephyr][home], [collapsed][] and [Home].\n\n![logo][img]\n\n[home]: https://example.com/z "The site"\n[collapsed]: <https://example.com/c>\n[img]: https://example.com/l.png\n';
+  const html = M.parse(md);
+  check('reference: [text][id] links to its definition, with the title',
+    html.includes('<a href="https://example.com/z" title="The site">Zephyr</a>'), html);
+  check('reference: [text][] and [text] use the text as the label, case-insensitively',
+    html.includes('<a href="https://example.com/c">collapsed</a>') && html.includes('<a href="https://example.com/z" title="The site">Home</a>'), html);
+  check('reference: an image reference', html.includes('<img src="https://example.com/l.png" alt="logo" />'), html);
+  check('reference: definition lines are not shown', !html.includes('[home]:') && !html.includes('example.com/c&gt;'), html);
+  const undef = M.parse('See [nothing] and [x][missing].');
+  check('reference: an undefined label stays text', undef === '<p>See [nothing] and [x][missing].</p>', undef);
+  const unsafe = M.parse('[bad][b]\n\n[b]: javascript:alert(1)');
+  check('reference: an unsafe address leaves only the label', unsafe === '<p>bad</p>', unsafe);
+  const fenced = M.parse('```\n[a]: https://example.com\n```\n\n[a]');
+  check('reference: a definition inside a fence is code, not a definition',
+    fenced.startsWith('<pre><code>[a]: https:') && fenced.endsWith('<p>[a]</p>'), fenced);
+  check('reference: wiki-links and tasks are untouched by definitions',
+    M.parse('[[Home]]\n\n- [x] done\n\n[home]: https://e.com\n[x]: https://e.com').includes('data-note="Home"')
+      && M.parse('- [x] done\n\n[x]: https://e.com').includes('task-box done'));
+}
+
+check('indented code: four spaces after a blank line is a code block',
+  M.parse('text\n\n    let a = 1;\n      b <c>\n\nafter') === '<p>text</p><pre><code>let a = 1;\n  b &lt;c&gt;</code></pre><p>after</p>',
+  M.parse('text\n\n    let a = 1;\n      b <c>\n\nafter'));
+check('indented code: a tab counts as four spaces',
+  M.parse('\tx = 1') === '<pre><code>x = 1</code></pre>', M.parse('\tx = 1'));
+check('indented code: it cannot interrupt a paragraph',
+  M.parse('text\n    more') === '<p>text<br />    more</p>', M.parse('text\n    more'));
+check('indented code: a blank line inside the block stays in it',
+  M.parse('    a\n\n    b') === '<pre><code>a\n\nb</code></pre>', M.parse('    a\n\n    b'));
+check('indented code: a nested list under an item is still a list',
+  M.parse('- a\n    - b') === '<ul><li>a<ul><li>b</li></ul></li></ul>', M.parse('- a\n    - b'));
+check('indented code: a # line inside it is not a heading',
+  !M.parse('    # not a heading').includes('<h1'), M.parse('    # not a heading'));
