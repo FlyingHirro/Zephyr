@@ -54,6 +54,42 @@ class RepoHygieneTest(unittest.TestCase):
         for words in ("alpha", "unsigned", "back up"):
             self.assertIn(words, top, f"the README's opening should say {words!r}")
 
+    def test_the_readme_states_its_limits(self):
+        # 2026-12-20 review: the README called the Mermaid and LaTeX support
+        # "flowcharts" and "math" with no word that both are partial, never
+        # said what Zephyr does not do, and left the .rpm out of the downloads.
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        lower = readme.lower()
+        self.assertIn("## what it is not", lower)
+        for missing in ("sync", "mobile", "plugin"):
+            section = lower.split("## what it is not", 1)[1].split("\n## ", 1)[0]
+            self.assertIn(missing, section, f"'What it is not' should mention {missing!r}")
+        features = lower.split("## features", 1)[1].split("\n## ", 1)[0]
+        self.assertRegex(features, r"subset[^\n]*mermaid|mermaid[^\n]*subset")
+        self.assertIn(".rpm", readme)
+
+    def test_the_readme_quotes_no_startup_time_measured_before_the_editor(self):
+        # The 0.37 s figure predates CodeMirror (ARCHITECTURE.md said so) while
+        # the README advertised it as current.
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("0.37 s", readme)
+        perf = (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8").split("## Performance", 1)[1]
+        startup = next(line for line in perf.splitlines() if line.startswith("- **Startup:**"))
+        self.assertNotIn("before the CodeMirror editor", startup)
+
+    def test_python_test_dependencies_live_in_one_file_ci_installs(self):
+        # The browser suites needed packages listed only in prose and in CI.
+        reqs = ROOT / "tests" / "requirements.txt"
+        self.assertTrue(reqs.is_file(), "tests/requirements.txt is missing")
+        names = {line.split(">")[0].split("=")[0].split("<")[0].strip().lower()
+                 for line in reqs.read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.startswith("#")}
+        self.assertIn("playwright", names)
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("pip install -r tests/requirements.txt", ci)
+        self.assertNotIn("pip install pytest playwright", ci)
+        self.assertIn("tests/requirements.txt", (ROOT / "docs" / "ARCHITECTURE.md").read_text(encoding="utf-8"))
+
     def test_releases_are_published_as_pre_releases_with_checksums(self):
         release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         self.assertIn("prerelease: true", release)

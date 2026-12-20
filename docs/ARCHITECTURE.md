@@ -203,7 +203,7 @@ You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be
   - **Debian/Ubuntu**: `libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libsoup-3.0-dev librsvg2-dev`.
   - **Arch**: `webkit2gtk-4.1 libxdo gtk3 libsoup3 openssl`.
 - The Tauri CLI: `cargo install tauri-cli --locked`.
-- For the browser tests: Python 3.11+, `pip install pytest playwright` and `python -m playwright install chromium`, plus Node 22+.
+- For the browser tests: Python 3.11+, `python -m pip install -r tests/requirements.txt` and `python -m playwright install chromium`, plus Node 22+.
 
 ```bash
 cd src-tauri && cargo tauri dev        # run in dev mode
@@ -260,8 +260,8 @@ CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warni
 
 Measured on one development machine (Arch Linux, Hyprland/Wayland, 16 threads, WebKitGTK 2.54.4, release build). Treat these as orders of magnitude, not a specification.
 
-- **Startup:** about **0.37 s** from launch until the window has loaded its UI (median of 5, no vault open), measured before the CodeMirror editor (P4.3). `dev/measure-startup.sh` repeats the measurement. In headless Chromium the editor bundle takes about 40 ms to import and 10 ms to create, which startup now pays once. In return a 1 MB note opens in about 28 ms, where the textarea took about 230 ms, because CodeMirror only lays out the lines on screen.
-- **Memory** with no vault open: about **223 MB PSS** (440 MB RSS) across three processes: the app, WebKit's page process and WebKit's network process. Most of this is WebKitGTK and the shared GTK libraries, not Zephyr. PSS divides shared libraries between processes, while RSS counts them in full for each process (RSS is the number `top` shows). On Linux, `WEBKIT_DISABLE_DMABUF_RENDERER=1` saved about 40 MB PSS at the cost of more CPU spent drawing.
+- **Startup:** about **0.26 s** from launch until the window has loaded its UI, editor included (median of 5, no vault open, measured on 2026-12-20 on an AMD Ryzen 7 5700X3D). The script checks for the loaded page every 50 ms, so read it as ±0.05 s. `dev/measure-startup.sh` repeats the measurement. In headless Chromium the editor bundle takes about 40 ms to import and 10 ms to create. In return a 1 MB note opens in about 28 ms, where the old textarea took about 230 ms, because CodeMirror only lays out the lines on screen.
+- **Memory** with no vault open: about **212 MB PSS** (407 MB RSS, measured with startup above) across three processes: the app, WebKit's page process and WebKit's network process. Most of this is WebKitGTK and the shared GTK libraries, not Zephyr. PSS divides shared libraries between processes, while RSS counts them in full for each process (RSS is the number `top` shows). On Linux, `WEBKIT_DISABLE_DMABUF_RENDERER=1` saved about 40 MB PSS at the cost of more CPU spent drawing.
 - **Mixed vaults at scale** (`dev/bench/make_vault.py`: folders, frontmatter, links, tasks, tags and canvases), release build, median of 3, on an AMD Ryzen 7 5700X3D:
 
   | | 1,200 notes | 10,000 notes |
