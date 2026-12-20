@@ -1,0 +1,7 @@
+# Python packages for the browser and integration suites (`python -m pytest tests`,
+# or `python -m unittest discover -s tests`). Install with
+#   python -m pip install -r tests/requirements.txt
+#   python -m playwright install chromium
+# CI installs from this file too, so the two cannot drift apart.
+playwright>=1.49
+pytest>=8
