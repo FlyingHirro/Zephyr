@@ -119,7 +119,31 @@ fn newest_temp_for(dir: &Path, name: &str) -> Option<PathBuf> {
 /// MOVEFILE_REPLACE_EXISTING), so the note's path always holds either the old
 /// bytes or the new ones, never nothing.
 pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
-    fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))
+    fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))?;
+    sync_parent(target);
+    Ok(())
+}
+
+/// Syncs the folder that holds `target`, so the directory entry the rename just
+/// changed reaches the disk too; without it a power cut soon after a save can
+/// bring back the old entry, and with it the old bytes. Unix only: Windows
+/// cannot open a folder as a file through std, and NTFS journals the rename.
+/// Best effort: the new bytes are already in place, so a failure here is not a
+/// failed save.
+fn sync_parent(target: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = target.parent() {
+        if fault("dirsync").is_err() {
+            return;
+        }
+        if let Ok(folder) = fs::File::open(dir) {
+            let _ = folder.sync_all();
+            #[cfg(test)]
+            SYNCED_DIRS.with(|d| d.borrow_mut().push(dir.to_path_buf()));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = target;
 }
 
 // Test-only fault injection: a test names one step of write_via_temp and the
@@ -128,6 +152,8 @@ pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    /// Folders `sync_parent` synced on this thread, for the tests.
+    pub(crate) static SYNCED_DIRS: std::cell::RefCell<Vec<std::path::PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[inline(always)]

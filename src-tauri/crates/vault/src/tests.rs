@@ -567,3 +567,42 @@ fn a_replace_overwrites_the_target_in_one_step() {
     assert!(!body.contains("zephyr-old"), "replace_file must not move the original aside");
     fs::remove_dir_all(&root).ok();
 }
+
+/// storage: after the rename, the folder holding the note is synced too (on
+/// Unix), or a power cut soon after a save can bring back the old directory
+/// entry and with it the old bytes. 2026-12-20 review: "the parent directory
+/// is not fsynced after the rename".
+#[cfg(unix)]
+#[test]
+fn a_save_syncs_the_folder_that_holds_the_note() {
+    let root = temp_vault("dirsync");
+    fs::create_dir_all(root.join("Projects")).unwrap();
+    let path = root.join("Projects").join("Note.md");
+    fs::write(&path, "old\n").unwrap();
+    let store = Store::default();
+    storage::SYNCED_DIRS.with(|d| d.borrow_mut().clear());
+    let out = save_locked(&root, &store, &path, "new\n", Some(&revision_of(b"old\n"))).unwrap();
+    assert_eq!(out.status, "saved");
+    let synced = storage::SYNCED_DIRS.with(|d| d.borrow().clone());
+    assert_eq!(synced, vec![root.join("Projects")], "the note's own folder is synced, once");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// storage: the folder sync comes after the new bytes are in place, so when it
+/// fails the save still counts as saved: reporting a failure would journal a
+/// draft that is already on disk and tell the person their note was not saved.
+#[cfg(unix)]
+#[test]
+fn a_failed_folder_sync_does_not_fail_a_save_that_landed() {
+    let root = temp_vault("dirsync-fail");
+    let path = root.join("Note.md");
+    fs::write(&path, "old\n").unwrap();
+    let store = Store::default();
+    storage::FAIL_AT.with(|f| f.set(Some("dirsync")));
+    let out = save_locked(&root, &store, &path, "new\n", Some(&revision_of(b"old\n")));
+    storage::FAIL_AT.with(|f| f.set(None));
+    assert_eq!(out.unwrap().status, "saved");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+    assert!(journal_read_at(&root, &path).unwrap().is_none(), "nothing to recover");
+    fs::remove_dir_all(&root).ok();
+}
