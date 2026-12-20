@@ -6,31 +6,25 @@ brand name spilling onto the vault buttons, the header hairlines sitting above w
 they belong, and the two side bars being resizable.
 
     python dev/layout-check.py        (needs the playwright package)
+
+The page runs against the Rust dev server over a throwaway vault with one note
+open: with nothing open the pane shows the welcome screen, not the editor.
 """
-import functools
-import http.server
-import threading
+import contextlib
+import sys
+import tempfile
 from pathlib import Path
 
-SRC = Path(__file__).resolve().parent.parent / 'src'
-
-
-class Quiet(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-
-def serve():
-    srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0),
-                                          functools.partial(Quiet, directory=str(SRC)))
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return f'http://127.0.0.1:{srv.server_port}/index.html', srv
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tests'))
+NOTE = '# Layout\n\n' + '\n\n'.join(f'Paragraph {i}: the quick brown fox jumps over the lazy dog.' for i in range(1, 30)) + '\n'
 
 
 def main():
     from playwright.sync_api import sync_playwright
 
-    url, srv = serve()
+    from devserver import DevServer
+
     fails = []
 
     def check(name, ok, detail=''):
@@ -38,10 +32,17 @@ def main():
         if not ok:
             fails.append(name)
 
-    with sync_playwright() as pw:
+    with contextlib.ExitStack() as stack:
+        vault = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        (vault / 'Layout.md').write_text(NOTE, encoding='utf-8')
+        server = stack.enter_context(DevServer(vault))
+        pw = stack.enter_context(sync_playwright())
         browser = pw.chromium.launch()
         page = browser.new_page(viewport={'width': 1100, 'height': 720})
-        page.goto(url)
+        page.goto(server.url)
+        page.click('#open-folder')
+        page.locator('.tree-name', has_text='Layout').click()
+        page.wait_for_selector('#editor-host .cm-line')
         page.wait_for_timeout(350)
 
         def box(sel):
@@ -179,7 +180,6 @@ def main():
               f"editor {pair['left']:.0f}px + preview {pair['right']:.0f}px of a {pair['wrap']:.0f}px pane")
 
         browser.close()
-        srv.shutdown()
 
     print('\n' + ('ALL OK' if not fails else f'{len(fails)} FAILED: ' + ', '.join(fails)))
     return 1 if fails else 0

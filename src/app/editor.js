@@ -453,8 +453,9 @@ function updateEditorStats() {
 // Where the caret is, and what is selected: the numbers people actually
 // ask "how many words have I highlighted" about.
 function updateCaret() {
+    // A canvas has no caret; the figures before it already say "canvas".
     if (state.canvas) {
-        $('stat-caret').textContent = 'canvas';
+        $('stat-caret').textContent = '';
         $('stat-sel').textContent = '';
         $('stat-sel-sep').classList.toggle('hidden', true);
         return;
