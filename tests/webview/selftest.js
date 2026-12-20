@@ -47,10 +47,11 @@
     }
     const press = (key, opts = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...opts }));
 
+    // A body may return { skip: why } when this platform cannot run the step.
     async function step(name, body) {
         try {
-            await body();
-            steps.push(`ok   ${name}`);
+            const result = await body();
+            steps.push(result && result.skip ? `skip ${name}: ${result.skip}` : `ok   ${name}`);
         } catch (e) {
             steps.push(`FAIL ${name}: ${e.message}`);
             throw e;
@@ -103,6 +104,37 @@
                 const p = document.querySelector('#preview');
                 return p && p.querySelector('h1') && p.querySelector('a.wikilink') && p.querySelector('.mermaid-unsupported');
             });
+        });
+        // B68: with the window's drag-drop handler on, WebView2 never let an
+        // HTML5 drag start. Only a real mouse goes through the platform's drag
+        // loop, so the driver moves it (selftest.rs, selftest_drag). What the
+        // page saw on the way tells a missing mouse apart from a broken drag.
+        await step('a card dragged with the real mouse moves to another column', async () => {
+            const beta = `${vault}${sep}Beta.md`;
+            document.querySelector('#toggle-board').click();
+            const card = await until('the overdue card', () => [...document.querySelectorAll('.board-col[data-col="overdue"] .board-card')]
+                .find((c) => c.textContent.includes('Ship the selftest')));
+            const target = await until('the Today column', () => document.querySelector('.board-col[data-col="today"] .board-body'));
+            // A press on the card itself: a person's mouse elsewhere on a
+            // developer's desktop must not read as the driver's.
+            const seen = { mouse: false, dragstart: false, drop: false };
+            card.addEventListener('mousedown', () => { seen.mouse = true; }, true);
+            document.addEventListener('dragstart', () => { seen.dragstart = true; }, true);
+            document.addEventListener('drop', () => { seen.drop = true; }, true);
+            card.scrollIntoView({ block: 'center', inline: 'center' });
+            await sleep(150);
+            const a = card.getBoundingClientRect();
+            const b = target.getBoundingClientRect();
+            const driven = await invoke('selftest_drag', {
+                from: [a.x + a.width / 2, a.y + a.height / 2],
+                to: [b.x + b.width / 2, b.y + Math.min(b.height / 2, 80)],
+            });
+            if (!driven) return { skip: 'no driver moves the real mouse on this platform' };
+            try {
+                await until('the moved card on disk', async () => !(await invoke('read_file', { path: beta })).content.includes('2020-01-02'), 15000);
+            } catch (e) {
+                throw new Error(`${e.message} (mouse pressed on the card: ${seen.mouse}, dragstart: ${seen.dragstart}, drop: ${seen.drop})`);
+            }
         });
         await step('nothing was refused or thrown on the way', async () => {
             if (problems.length) throw new Error(problems.join('; '));
