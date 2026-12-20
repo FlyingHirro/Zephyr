@@ -1,6 +1,6 @@
 [package]
 name = "zephyr-vault"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 description = "Zephyr's vault on disk: storage, index, search and task edits, shared by the app and zephyr-cli"
