@@ -112,19 +112,46 @@
         await step('a card dragged with the real mouse moves to another column', async () => {
             const beta = `${vault}${sep}Beta.md`;
             document.querySelector('#toggle-board').click();
-            const card = await until('the overdue card', () => [...document.querySelectorAll('.board-col[data-col="overdue"] .board-card')]
-                .find((c) => c.textContent.includes('Ship the selftest')));
-            const target = await until('the Today column', () => document.querySelector('.board-col[data-col="today"] .board-body'));
+            // The board renders again as the index refreshes, so a card found
+            // early can be gone from the page by the time it is measured (CI on
+            // Windows measured 0x0 and dragged from the window's corner). Find
+            // both ends again until they have a size and stay put.
+            const findCard = () => [...document.querySelectorAll('.board-col[data-col="overdue"] .board-card')]
+                .find((c) => c.textContent.includes('Ship the selftest'));
+            const findTarget = () => document.querySelector('.board-col[data-col="today"] .board-body');
+            await until('the overdue card', findCard);
+            findCard().scrollIntoView({ block: 'center', inline: 'center' });
+            const placed = () => {
+                const card = findCard();
+                const target = findTarget();
+                if (!card || !target) return null;
+                const a = card.getBoundingClientRect();
+                const b = target.getBoundingClientRect();
+                return a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0 ? { card, a, b } : null;
+            };
+            let spot = null;
+            const where = () => {
+                const view = document.querySelector('#board-view');
+                const r = view ? view.getBoundingClientRect() : null;
+                return `window ${innerWidth}x${innerHeight}, board view ${view ? (view.classList.contains('hidden') ? 'hidden' : 'shown') : 'missing'}`
+                    + (r ? ` at ${Math.round(r.width)}x${Math.round(r.height)}` : '');
+            };
+            await until(`the card and the Today column, laid out and still (${where()})`, async () => {
+                const first = placed();
+                await sleep(300);
+                const again = placed();
+                if (!first || !again || first.card !== again.card) return false;
+                const moved = Math.abs(first.a.x - again.a.x) + Math.abs(first.a.y - again.a.y) + Math.abs(first.b.x - again.b.x);
+                spot = again;
+                return moved < 1;
+            });
             // A press on the card itself: a person's mouse elsewhere on a
             // developer's desktop must not read as the driver's.
             const seen = { mouse: false, dragstart: false, drop: false };
-            card.addEventListener('mousedown', () => { seen.mouse = true; }, true);
+            spot.card.addEventListener('mousedown', () => { seen.mouse = true; }, true);
             document.addEventListener('dragstart', () => { seen.dragstart = true; }, true);
             document.addEventListener('drop', () => { seen.drop = true; }, true);
-            card.scrollIntoView({ block: 'center', inline: 'center' });
-            await sleep(150);
-            const a = card.getBoundingClientRect();
-            const b = target.getBoundingClientRect();
+            const { a, b } = spot;
             const driven = await invoke('selftest_drag', {
                 from: [a.x + a.width / 2, a.y + a.height / 2],
                 to: [b.x + b.width / 2, b.y + Math.min(b.height / 2, 80)],
@@ -133,7 +160,7 @@
             try {
                 await until('the moved card on disk', async () => !(await invoke('read_file', { path: beta })).content.includes('2020-01-02'), 15000);
             } catch (e) {
-                throw new Error(`${e.message} (mouse pressed on the card: ${seen.mouse}, dragstart: ${seen.dragstart}, drop: ${seen.drop})`);
+                throw new Error(`${e.message} (dragged from ${Math.round(a.x + a.width / 2)},${Math.round(a.y + a.height / 2)} in the page; mouse pressed on the card: ${seen.mouse}, dragstart: ${seen.dragstart}, drop: ${seen.drop})`);
             }
         });
         await step('nothing was refused or thrown on the way', async () => {
