@@ -8,6 +8,11 @@
 //!
 //! The only other difference from the shipped app: `open_vault` takes
 //! `ZEPHYR_SELFTEST_VAULT` instead of showing the folder picker.
+//!
+//! A page script cannot make a real drag: a synthetic `DragEvent` skips the
+//! platform's own drag-and-drop loop, which is where Windows broke the board
+//! (B68). So for the board step the app prints where to drag, in screen pixels,
+//! and the test driver moves the real mouse (`ZEPHYR_SELFTEST_DRIVER=1`).
 
 use crate::*;
 use std::io::Write;
@@ -53,7 +58,7 @@ pub(crate) fn with_commands<R: tauri::Runtime>(
 }
 
 fn own_commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
-    tauri::generate_handler![selftest_report, selftest_touch, selftest_vault]
+    tauri::generate_handler![selftest_report, selftest_touch, selftest_vault, selftest_drag]
 }
 
 /// The folder the self-test opened, as the page got it from `open_vault`.
@@ -80,4 +85,26 @@ fn selftest_report<R: tauri::Runtime>(app: tauri::AppHandle<R>, ok: bool, steps:
 fn selftest_touch(path: String, text: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let path = vault_path(&state, &path)?;
     fs::write(&path, text).map_err(|e| e.to_string())
+}
+
+/// Asks the test driver for a real mouse drag between two points of the page
+/// (CSS pixels from the top left of the window's content). Prints them in
+/// physical screen pixels and returns true, or returns false when no driver
+/// moves the mouse on this platform.
+#[tauri::command]
+fn selftest_drag<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    from: (f64, f64),
+    to: (f64, f64),
+) -> Result<bool, String> {
+    if std::env::var("ZEPHYR_SELFTEST_DRIVER").as_deref() != Ok("1") {
+        return Ok(false);
+    }
+    let origin = window.inner_position().map_err(|e| e.to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let at = |(x, y): (f64, f64)| (origin.x + (x * scale).round() as i32, origin.y + (y * scale).round() as i32);
+    let (a, b) = (at(from), at(to));
+    println!("selftest-drag: {} {} {} {}", a.0, a.1, b.0, b.1);
+    std::io::stdout().flush().ok();
+    Ok(true)
 }
