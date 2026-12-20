@@ -32,6 +32,8 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 
 Press `Ctrl+Shift+K` in the app for the full list of commands and their shortcuts.
 
+**New to Zephyr?** The [user guide](docs/USER_GUIDE.md) starts with a ten-minute tutorial and then covers every feature, with a full shortcut reference.
+
 ## What it is not
 
 - **No sync.** Zephyr reads and writes a folder on your disk and nothing else. You can keep that folder in a sync tool or a git repository yourself; Zephyr notices changes made outside it, but working alongside sync tools has not been tested.
