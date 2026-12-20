@@ -52,7 +52,7 @@ class LinkResolutionTest(BrowserHarness):
             self.open_hub_preview(page, expect)
             page.locator("#preview .wikilink").nth(4).click()
             expect(page.locator("#modal-title")).to_have_text("Which note?")
-            page.locator("#modal-extra button", has_text="Projects/Plan.md").click()
+            page.locator("#modal button", has_text="Projects/Plan.md").click()
             expect(page.locator("#preview")).to_contain_text("project plan")
 
         self.run_page(self.FILES, body)

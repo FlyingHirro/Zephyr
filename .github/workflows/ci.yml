@@ -102,8 +102,21 @@ jobs:
         run: python -m pytest tests -q
         env:
           ZEPHYR_DEV_SERVER: src-tauri/target/debug/zephyr-dev-server
+          # tests/test_gui_review.py saves a screenshot of every view here.
+          ZEPHYR_SHOTS: ${{ runner.temp }}/shots
+      # The probes catch what can be measured; the screenshots are for a person.
+      - name: Screenshots of every view
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/shots
+          if-no-files-found: ignore
+          retention-days: 14
       - name: Layout check
         run: python dev/layout-check.py
+        env:
+          ZEPHYR_DEV_SERVER: src-tauri/target/debug/zephyr-dev-server
 
   webview:
     # The real app in each platform's own WebView (WebKitGTK, WebView2, WKWebView):

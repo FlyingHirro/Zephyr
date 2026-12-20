@@ -133,9 +133,12 @@ function applyView() {
     canvasName.classList.toggle('hidden', !canvasOn);
     tableView.classList.toggle('hidden', !tableOn);
     boardView.classList.toggle('hidden', !boardOn);
-    editor.classList.toggle('hidden', !paneOn || state.view === 'preview');
-    preview.classList.toggle('hidden', !paneOn || state.view === 'edit');
-    emptyState.classList.toggle('hidden', !paneOn || !!state.file);
+    // With nothing open the welcome screen owns the pane. The editor shares its
+    // grid cell and comes later in the page, so left visible it painted over it.
+    const welcome = paneOn && !state.file;
+    editor.classList.toggle('hidden', !paneOn || welcome || state.view === 'preview');
+    preview.classList.toggle('hidden', !paneOn || welcome || state.view === 'edit');
+    emptyState.classList.toggle('hidden', !welcome);
     button('empty-note').disabled = !state.root;
     button('empty-switch').disabled = !state.root;
     button('empty-canvas').disabled = !state.root;
@@ -170,6 +173,13 @@ function applyView() {
     } else if (S.graph) {
         S.graph.pause();
     }
+    // The graph, the board and the table are about the whole vault: the header
+    // names the view, and the note's title, save state and editor figures step
+    // aside until a note is back on screen (they used to stay, describing it).
+    const vaultView = graphOn ? 'Graph' : boardOn ? 'Kanban board' : tableOn ? 'Database' : '';
+    document.body.classList.toggle('vault-view', !!vaultView);
+    $('view-title').textContent = vaultView;
+    $('view-title').classList.toggle('hidden', !vaultView);
     document.body.classList.toggle('wide-view', !!prefs.wideViews && (tableOn || boardOn));
     if (tableOn) renderTable();
     if (boardOn) renderBoard();
@@ -187,7 +197,16 @@ function setView(view) {
 }
 
 function togglePreview() { setView(state.view === 'preview' ? 'edit' : 'preview'); }
-function toggleSplit() { setView(state.view === 'split' ? 'edit' : 'split'); }
+// Below 980 px the split's preview half is hidden (style.css), so a split there
+// looked exactly like the editor. Say why instead of switching to it.
+const SPLIT_MIN = 980;
+function toggleSplit() {
+    if (state.view !== 'split' && window.matchMedia(`(max-width: ${SPLIT_MIN}px)`).matches) {
+        notice(`Split view needs a window wider than ${SPLIT_MIN} px`);
+        return;
+    }
+    setView(state.view === 'split' ? 'edit' : 'split');
+}
 function toggleTable() { setView(state.view === 'table' ? 'edit' : 'table'); }
 function toggleBoard() { setView(state.view === 'board' ? 'edit' : 'board'); }
 

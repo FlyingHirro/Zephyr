@@ -85,7 +85,8 @@ function confirmBox(title, message) {
 }
 
 // A dialog with real choices: each button answers with its action, Cancel answers
-// null. The first action is the primary button so the dialog still reads normally.
+// null. The first action is the primary button and the rest sit above it, each
+// once (the first used to be listed twice), destructive ones in the danger colour.
 function modalChoice(title, bodyNode, actions) {
     if (closeDialog) closeDialog();
     return new Promise((resolve) => {
@@ -107,7 +108,7 @@ function modalChoice(title, bodyNode, actions) {
             closeDialog = null;
             resolve(value);
         };
-        actions.forEach((action) => {
+        actions.slice(1).forEach((action) => {
             const button = el('button', 'ghost-btn' + (action.danger ? ' danger' : ''), action.label);
             button.onclick = () => close(action);
             extra.appendChild(button);

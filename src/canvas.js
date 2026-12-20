@@ -60,14 +60,21 @@ function create(canvas, handlers) {
     let snap = false;
     const snapTo = (v) => (snap ? Math.round(v / GRID) * GRID : Math.round(v));
 
+    // A board opened while its canvas is still hidden measures 0 here. It used to
+    // fall back to 120x120, which the pane then stretched (blurred) and fit()
+    // framed for a 120 px box. Now a hidden canvas is left alone, the observer
+    // below measures again once it has a size, and a fit waits for that.
+    let fitWhenShown = false;
     function resize() {
         const rect = canvas.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
         dpr = window.devicePixelRatio || 1;
-        W = Math.max(120, rect.width);
-        H = Math.max(120, rect.height);
+        W = rect.width;
+        H = rect.height;
         canvas.width = Math.round(W * dpr);
         canvas.height = Math.round(H * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (fitWhenShown) { fitWhenShown = false; fit(); }
         draw();
     }
 
@@ -625,7 +632,9 @@ function create(canvas, handlers) {
         };
         selected = null; selEdge = null; hover = null; hoverHandle = false;
         resizer = null; connect = null;
-        fit();
+        resize();
+        if (W && H && canvas.getBoundingClientRect().width) fit();
+        else fitWhenShown = true;
         draw();
     }
 
@@ -725,6 +734,8 @@ function create(canvas, handlers) {
     function setLocked(on) { locked = !!on; if (locked) { drag = null; resizer = null; connect = null; draw(); } }
 
     window.addEventListener('resize', resize);
+    // Shown, hidden, or the pane resized by a divider: no window event for those.
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => resize()).observe(canvas);
     resize();
 
     return {

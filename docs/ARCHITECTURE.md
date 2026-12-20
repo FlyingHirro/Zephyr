@@ -250,6 +250,8 @@ python dev/layout-check.py                 # the Chromium layout checks on their
 npx -p typescript tsc -p jsconfig.json     # the JSDoc type check (no build: it only checks)
 ```
 
+**What a person sees** (`tests/test_gui_review.py`, `tests/test_contrast.py`): the visual check walks every view (welcome screen, editor, preview, split, graph, board, database, canvas, palette, settings, the conflict dialog) at a wide and a narrow window and in each theme, and asserts what a screenshot can hide: the view's own element is on top at its centre, nothing scrolls sideways, the header's buttons stay inside the header and apart, and every canvas is drawn at the size it is shown. With `ZEPHYR_SHOTS=<folder>` it saves a screenshot of each view; CI keeps them as the run's `screenshots` artifact for two weeks. The contrast test reads the three themes from `style.css` and holds every text colour to WCAG AA (4.5:1) on every background.
+
 The frontend's types are JSDoc, checked by TypeScript through `jsconfig.json` (`checkJs`): the IPC payloads in `src/core/ipc.js`, the app state in `src/app/state.js` and the page elements in `src/app/dom.js`. `types/globals.d.ts` declares `window.__TAURI__` for the checker only.
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, or the system `cc` elsewhere. `cargo check --all-targets` type-checks without linking.

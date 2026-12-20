@@ -582,11 +582,11 @@ const GRAPH_PALETTES = {
         tip: 'rgba(4, 6, 10, 0.92)', tipText: '#c8d5e0', tipMuted: 'rgba(200, 213, 224, 0.62)'
     },
     light: {
-        bg: '#f7f8fa', edge: 'rgba(90, 110, 124, 0.28)', edgeLit: 'rgba(31, 143, 124, 0.8)',
-        node: 'rgba(90, 110, 124, 0.5)', nodeLit: '#2f9d8b', active: '#1f8f7c',
+        bg: '#f7f8fa', edge: 'rgba(90, 110, 124, 0.28)', edgeLit: 'rgba(25, 115, 99, 0.8)',
+        node: 'rgba(90, 110, 124, 0.5)', nodeLit: '#2f9d8b', active: '#197363',
         nodeDim: 'rgba(90, 110, 124, 0.16)', edgeDim: 'rgba(90, 110, 124, 0.08)',
-        unresolved: 'rgba(168, 114, 44, 0.45)', unresolvedEdge: 'rgba(168, 114, 44, 0.65)',
-        text: 'rgba(29, 36, 44, 0.75)', textLit: '#1f8f7c',
+        unresolved: 'rgba(138, 93, 36, 0.45)', unresolvedEdge: 'rgba(138, 93, 36, 0.65)',
+        text: 'rgba(29, 36, 44, 0.75)', textLit: '#197363',
         tip: 'rgba(236, 238, 242, 0.92)', tipText: '#1d242c', tipMuted: 'rgba(29, 36, 44, 0.6)'
     }
 };
@@ -602,10 +602,10 @@ const CANVAS_PALETTES = {
     },
     light: {
         bg: '#f7f8fa', grid: 'rgba(29, 36, 44, 0.07)', fill: 'rgba(29, 36, 44, 0.04)',
-        stroke: 'rgba(29, 36, 44, 0.35)', text: '#1d242c', linkText: '#1f8f7c',
-        sel: '#1f8f7c', selFill: 'rgba(31, 143, 124, 0.12)', hover: 'rgba(168, 114, 44, 0.6)',
-        handle: '#5a6a7c', handleHover: '#a8722c',
-        edge: 'rgba(29, 36, 44, 0.4)', edgeLit: '#1f8f7c', label: '#5a6a7c', connect: '#a8722c'
+        stroke: 'rgba(29, 36, 44, 0.35)', text: '#1d242c', linkText: '#197363',
+        sel: '#197363', selFill: 'rgba(25, 115, 99, 0.12)', hover: 'rgba(138, 93, 36, 0.6)',
+        handle: '#475462', handleHover: '#8a5d24',
+        edge: 'rgba(29, 36, 44, 0.4)', edgeLit: '#197363', label: '#475462', connect: '#8a5d24'
     }
 };
 
