@@ -85,10 +85,69 @@ jobs:
           releaseDraft: true
           prerelease: true
 
-  checksums:
-    # One SHA256SUMS for every installer, added once all three builds are attached.
-    name: Checksums
+  arch:
+    # A real Arch installer (0.2.4): the same app, packaged the way Arch
+    # installs things — a .pkg.tar.zst built with makepkg inside an Arch
+    # container, installed with `pacman -U` or a double-click in pamac/octopi.
+    # The .desktop entry and icon come from the package, so the launcher story
+    # is the deb/rpm one; the AppImage-from-Downloads detour stops being the
+    # only Linux option. AUR/PKGBUILD adoption stays a later, optional step.
+    name: Build (Arch Linux)
     needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and package in an Arch container
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          docker run --rm -e TAG="$tag" -e REPO="$GITHUB_REPOSITORY" -v "$PWD":/src -w /src \
+            archlinux:latest bash -ec '
+              pacman -Sy --noconfirm archlinux-keyring
+              pacman -S --noconfirm --needed base-devel sudo git curl rust \
+                webkit2gtk-4.1 gtk3 libsoup3
+              # The frontend is embedded by tauri-build at compile time (no
+              # build step), so a plain cargo build is the whole app.
+              cargo build --release --manifest-path src-tauri/Cargo.toml
+              # A quoted heredoc keeps $pkgdir for makepkg to read; the two
+              # placeholders are the only substitutions.
+              cat > PKGBUILD <<\PKGBUILD
+          pkgname=zephyr
+          pkgver=__TAG__
+          pkgrel=1
+          pkgdesc="A lightweight, local-first Markdown notes app"
+          arch=(x86_64)
+          url="https://github.com/__REPO__"
+          license=(MIT)
+          depends=(gcc-libs glib2 webkit2gtk-4.1)
+          options=(!strip !debug)
+          source=()
+          build() { :; }
+          package() {
+            install -Dm755 /src/src-tauri/target/release/zephyr "$pkgdir/usr/bin/zephyr"
+            install -Dm644 /src/packaging/arch/zephyr.desktop \
+              "$pkgdir/usr/share/applications/zephyr.desktop"
+            install -Dm644 /src/src-tauri/icons/32x32.png \
+              "$pkgdir/usr/share/icons/hicolor/32x32/apps/zephyr.png"
+            install -Dm644 /src/src-tauri/icons/128x128.png \
+              "$pkgdir/usr/share/icons/hicolor/128x128/apps/zephyr.png"
+          }
+          PKGBUILD
+              sed -i "s/__TAG__/$TAG/; s|__REPO__|$REPO|" PKGBUILD
+              # makepkg refuses root: build as an unprivileged user.
+              useradd -m builder
+              chown -R builder /src
+              su builder -c "cd /src && PKEXT=%.pkg.tar.zst makepkg --nocheck --force"
+              ls -l /src/zephyr-$TAG-*.pkg.tar.zst
+            '
+      - name: Attach the package to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" src-tauri/zephyr-*.pkg.tar.zst --repo "$GITHUB_REPOSITORY" --clobber
+
+  checksums:
+    # One SHA256SUMS for every installer, added once all builds are attached.
+    name: Checksums
+    needs: [build, arch]
     runs-on: ubuntu-22.04
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

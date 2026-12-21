@@ -10,6 +10,23 @@ function check(label, condition, detail) {
   test(label, () => { assert.ok(condition, detail ? `${label} -> ${detail}` : label); });
 }
 
+// 0.2.4: the two CommonMark gaps the milestone named, each pinned by the spec's
+// own examples (dev/commonmark-score.mjs measures the whole spec; these are the
+// ones the fix ships with).
+const spec = (md) => M.parse(md).trim();
+check('spec: an escaped asterisk is not emphasis', spec('\\*not emphasized*') === '<p>*not emphasized*</p>', spec('\\*not emphasized*'));
+check('spec: a backslash before a letter stays a backslash', spec('foo\\bar') === '<p>foo\\bar</p>', spec('foo\\bar'));
+check('spec: a doubled backslash is one backslash', spec('\\\\') === '<p>\\</p>', spec('\\\\'));
+check('spec: an escaped ampersand is not a character reference',
+  spec('\\&#42;') === '<p>&amp;#42;</p>', spec('\\&#42;'));
+check('spec: &amp; shows as & once', spec('AT&amp;T') === '<p>AT&amp;T</p>', spec('AT&amp;T'));
+check('spec: &lt;title&gt; shows as <title>', spec('&lt;title&gt;') === '<p>&lt;title&gt;</p>', spec('&lt;title&gt;'));
+check('spec: numeric references decode, upper or lower x',
+  spec('&#35;') === '<p>#</p>' && spec('&#X22;') === '<p>&quot;</p>' && spec('&#1234;') === '<p>Ӓ</p>',
+  spec('&#X22; &#1234;'));
+check('spec: an unknown reference stays text', spec('&NotAnEntity;') === '<p>&amp;NotAnEntity;</p>', spec('&NotAnEntity;'));
+check('spec: a bare ampersand is still an ampersand', spec('R&D') === '<p>R&amp;D</p>', spec('R&D'));
+
 const src = [
   '# Title',
   '',
