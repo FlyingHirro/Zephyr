@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Zephyr
+GenericName=Notes
+Comment=A lightweight, local-first Markdown notes app
+Exec=zephyr
+Icon=zephyr
+Terminal=false
+Categories=Office;TextEditor;
+Keywords=notes;markdown;vault;
+StartupWMClass=zephyr

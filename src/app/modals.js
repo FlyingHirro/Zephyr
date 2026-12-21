@@ -29,7 +29,7 @@ function icon(use) {
     return svg;
 }
 
-function modal(title, bodyNode, okLabel, danger) {
+function modal(title, bodyNode, okLabel, danger, read) {
     // One dialog at a time: a new one (a window close, say) cancels the one on
     // screen, so its caller gets null and unwinds instead of waiting forever.
     if (closeDialog) closeDialog();
@@ -54,7 +54,9 @@ function modal(title, bodyNode, okLabel, danger) {
         };
         $('modal-ok').onclick = () => {
             const input = body.querySelector('input');
-            close(input ? input.value : true);
+            // `read` lets a dialog answer with more than the text field (the
+            // new-note dialog also answers with the folder it targets).
+            close(read ? read(body) : (input ? input.value : true));
         };
         $('modal-cancel').onclick = () => close(null);
         const input = body.querySelector('input');
@@ -78,6 +80,37 @@ function ask(title, initial, okLabel) {
     input.value = initial || '';
     input.spellcheck = false;
     return modal(title, input, okLabel || 'Create');
+}
+
+// The new-note dialog (0.2.4): a name, a line saying where the note will land
+// and a dropdown of every folder in the vault to change that. Answers
+// { name, folder } (folder: a vault-relative path with forward slashes, or ""
+// for the vault root), or null when cancelled.
+function askTarget(title, initial, folders, selected) {
+    const body = el('div');
+    const input = el('input');
+    input.value = initial || '';
+    input.spellcheck = false;
+    const where = el('div', 'ask-where');
+    const select = el('select', 'ask-folder');
+    const dirs = ['', ...(folders || [])];
+    for (const dir of dirs) {
+        const option = el('option', undefined, dir ? dir.replace(/\//g, ' / ') : 'Vault root');
+        option.value = dir;
+        select.appendChild(option);
+    }
+    select.value = dirs.includes(selected) ? selected : '';
+    const say = () => {
+        where.textContent = select.value
+            ? `The note lands into ${select.value.replace(/\//g, ' / ')}.`
+            : 'The note lands into the vault root.';
+    };
+    select.addEventListener('change', say);
+    say();
+    body.appendChild(input);
+    body.appendChild(where);
+    body.appendChild(select);
+    return modal(title, body, 'Create', false, () => ({ name: input.value, folder: select.value }));
 }
 
 function confirmBox(title, message) {
@@ -158,13 +191,17 @@ const vaultBase = () => (state.root || '').replace(/[\\/]+$/, '');
 const vaultSep = () => (state.root && state.root.includes('/') ? '/' : '\\');
 // Wiki-links may name a subfolder ([[Projects/Alpha]]): keep the folder
 // parts, sanitize each segment, and let the backend create the directory.
-const joinVault = (name) => {
+const joinVault = (name, dest) => {
+    // `dest` is the chosen target folder (vault-relative, forward slashes):
+    // the note lands inside it, and its folders come along on create.
+    const dirs = dest ? String(dest).split('/').map(s => s.trim()).filter(Boolean) : [];
     const parts = String(name).replace(/\.md$/i, '').split(/[\\/]/)
         .map(s => s.trim().replace(/[:*?"<>|]/g, '').trim())
         .filter(Boolean);
-    if (!parts.length) return null;
-    return vaultBase() + vaultSep() + parts.join(vaultSep()) + '.md';
+    const all = [...dirs, ...parts];
+    if (!all.length) return null;
+    return vaultBase() + vaultSep() + all.join(vaultSep()) + '.md';
 };
 
-export { el, icon, modal, ask, confirmBox, modalChoice, comparePane, fail, noticeTimer, notice, closeDialog,
+export { el, icon, modal, ask, askTarget, confirmBox, modalChoice, comparePane, fail, noticeTimer, notice, closeDialog,
     baseName, relPath, vaultBase, vaultSep, joinVault };
