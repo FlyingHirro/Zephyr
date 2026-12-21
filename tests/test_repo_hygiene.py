@@ -98,6 +98,26 @@ class RepoHygieneTest(unittest.TestCase):
         self.assertIn("sha256sum", release)
         self.assertNotIn("webview-selftest", release, "the self-test build must never be released")
 
+    def test_the_arch_installer_job_ships_a_real_package(self):
+        # 0.2.4: the release workflow grew an Arch job, and a broken PKGBUILD
+        # would only surface at tag time, months after the edit. Pin the pieces
+        # that make the package installable: a quoted heredoc (makepkg must
+        # read $pkgdir; the shell must not expand it), the desktop entry inside
+        # the package, the unprivileged build makepkg insists on, and the
+        # upload that attaches the .pkg.tar.zst before checksums runs.
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("archlinux:latest", release)
+        self.assertIn("<<\\PKGBUILD", release, "the heredoc must be quoted: $pkgdir belongs to makepkg")
+        self.assertIn('sed -i "s/__TAG__/$TAG/; s|__REPO__|$REPO|" PKGBUILD', release)
+        self.assertIn("packaging/arch/zephyr.desktop", release, "the package carries the launcher entry")
+        self.assertIn("su builder -c", release, "makepkg refuses to run as root")
+        self.assertIn("makepkg", release)
+        self.assertIn("gh release upload", release)
+        self.assertIn("needs: [build, arch]", release, "checksums must wait for the Arch package")
+        desktop = (ROOT / "packaging" / "arch" / "zephyr.desktop").read_text(encoding="utf-8")
+        self.assertIn("[Desktop Entry]", desktop)
+        self.assertIn("Exec=zephyr", desktop)
+
 
 if __name__ == "__main__":
     unittest.main()
