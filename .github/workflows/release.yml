@@ -142,7 +142,10 @@ jobs:
       - name: Attach the package to the draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$GITHUB_REF_NAME" src-tauri/zephyr-*.pkg.tar.zst --repo "$GITHUB_REPOSITORY" --clobber
+        # makepkg ran with the repo root as its working directory (the Arch
+        # container mounts it at /src), so the package lands here, not under
+        # src-tauri/.
+        run: gh release upload "$GITHUB_REF_NAME" zephyr-*.pkg.tar.zst --repo "$GITHUB_REPOSITORY" --clobber
 
   checksums:
     # One SHA256SUMS for every installer, added once all builds are attached.
