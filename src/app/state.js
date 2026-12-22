@@ -46,6 +46,8 @@ const S = {
  * @property {VaultIndex|null} index
  * @property {CanvasDoc|null} canvas  while a .canvas file is open
  * @property {CanvasEntry[]} canvases
+ * @property {{path: string, name: string}[]} folders  every folder in the vault, empty ones included (list_folders)
+ * @property {string} selFolder   the folder new notes target: a vault-relative path, "" = the vault root
  * @property {string|null} tagFilter
  * @property {number} tasksShown
  * @property {boolean} panelPeek
@@ -61,6 +63,8 @@ const state = {
     index: null,
     canvas: null,      // CanvasDoc while a .canvas file is open, else null
     canvases: [],      // canvas files in the vault, from list_canvas
+    folders: [],       // every folder on disk, from list_folders (B89: empty ones too)
+    selFolder: '',     // the target folder for new notes ("" = the vault root)
     tagFilter: null,   // tag chosen in the Tags panel (or by clicking a #tag)
     tasksShown: 300,   // rows the Tasks panel draws before "Show more"
     panelPeek: false,  // right panel shown in full preview after a #tag click

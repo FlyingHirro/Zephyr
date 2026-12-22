@@ -47,7 +47,10 @@ function fakeDisk(files, kept = new Map()) {
         },
         async create(req) {
             calls.create.push(req);
-            if (req.path in files) return { status: 'conflict', message: 'that file already exists' };
+            // The real create_file rejects when the file exists (notes.rs). The
+            // fake used to answer with a status instead, which hid the reject
+            // path the page has to survive (B93).
+            if (req.path in files) throw new Error('File already exists');
             files[req.path] = body(req);
             return { status: 'created', revision: rev(files[req.path]) };
         },
@@ -220,11 +223,82 @@ test('a deleted file keeps its draft and can be written back', async () => {
     assert.equal(session.dirty, false);
     assert.equal(session.state, 'clean');
     assert.equal(session.diskRevision, rev('one\n'));
-    // Re-creating over a file that appeared in the meantime is refused.
+    // Re-creating over a file that appeared in the meantime is refused — and
+    // it is not a dead end (B93): the file is read, the normal conflict opens,
+    // and the newer bytes are untouched.
     docs.touch(session, 'again\n');
     disk.files['Alpha.md'] = 'someone else wrote this\n';
-    assert.equal((await docs.recreate(session, disk)).status, 'missing');
-    assert.equal(disk.files['Alpha.md'], 'someone else wrote this\n');
+    const clash = await docs.recreate(session, disk);
+    assert.equal(clash.status, 'conflict');
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.diskRevision, rev('someone else wrote this\n'));
+    assert.equal(disk.files['Alpha.md'], 'someone else wrote this\n', 'the newer file is untouched');
+});
+
+test('B93: a save never sends a null revision to a file that exists', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    // The state the old recreate() left behind: blocked, with no known disk
+    // version. An ordinary save used to send expectedRevision null, which
+    // drops the version check and replaces the newer file silently.
+    session.state = 'blocked';
+    session.diskRevision = null;
+    session.lastError = 'File already exists';
+    docs.touch(session, 'my draft\n');
+    const attempt = await docs.save(session, disk);
+    assert.equal(attempt.status, 'conflict', 'the file is read and the normal conflict opens');
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.diskRevision, rev('one\n'), 'the dialog shows the version actually on disk');
+    assert.equal(disk.files['Alpha.md'], 'one\n', 'the file on disk is untouched');
+    assert.equal(disk.calls.write.length, 0, 'no write went out with a null revision');
+});
+
+// B97: while a conflict is open the dialog promises the draft is kept in the
+// journal, but nothing was journaled unless a save had already failed — and
+// typing afterwards never reached the journal at all. A crash lost the newer
+// sentences, and the watcher's "deleted outside" path journaled nothing.
+function journaling(disk, writes) {
+    disk.journalWrite = async (req) => {
+        writes.push(req);
+        disk.kept.set(req.path, req.content);
+        return { status: 'ok' };
+    };
+}
+
+test('B97: a conflict journals the draft, and typing during it journals again', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const writes = [];
+    journaling(disk, writes);
+    const session = opened('Alpha.md', 'one\n', disk);
+    disk.files['Alpha.md'] = 'theirs\n';            // the outside change
+    docs.touch(session, 'mine so far\n');
+    await docs.markConflict(session, disk, 'something changed outside');
+    assert.equal(session.state, 'conflict');
+    assert.equal(writes.length, 1, 'the draft is journaled when the conflict opens');
+    assert.equal(writes[0].content, 'mine so far\n', 'the journal holds the draft, not the disk');
+    // More typing while the dialog is open: the journal must follow.
+    docs.touch(session, 'mine so far\nplus five more sentences\n');
+    const attempt = await docs.save(session, disk);
+    assert.equal(attempt.status, 'blocked', 'a conflict still blocks the save');
+    assert.equal(writes.length, 2, 'the later edit was journaled too');
+    assert.equal(writes[1].content, 'mine so far\nplus five more sentences\n');
+    assert.equal(disk.files['Alpha.md'], 'theirs\n', 'the outside version is untouched');
+    // Typing the same bytes again does not journal a third time.
+    await docs.save(session, disk);
+    assert.equal(writes.length, 2, 'an unchanged draft is not journaled twice');
+});
+
+test('B97: the watcher\'s markMissing journals the draft too', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const writes = [];
+    journaling(disk, writes);
+    const session = opened('Alpha.md', 'one\n', disk);
+    docs.touch(session, 'draft that must survive\n');
+    delete disk.files['Alpha.md'];
+    await docs.markMissing(session, 'gone', disk);
+    assert.equal(session.state, 'missing');
+    assert.equal(writes.length, 1, 'the draft is journaled the moment the file is found gone');
+    assert.equal(writes[0].content, 'draft that must survive\n');
 });
 
 test('a failed read leaves the document where it was', async () => {

@@ -608,6 +608,10 @@ function create(canvas, handlers) {
     // document, including types and shapes this editor does not draw, so saving
     // an untouched board returns the same bytes it read.
     function setData(next) {
+        // A deletion belongs to the board it happened on (B96): loading another
+        // board clears the undo slot, or Ctrl+Z pastes the old card — and its
+        // edge — into the new one, where the edge fails the save.
+        lastDeleted = null;
         // Everything the file carries above the node list - the `canvas` version,
         // a `meta` object, anything else - is kept as-is, so saving an untouched
         // board returns the same shape it read.

@@ -10,7 +10,7 @@ import { $, boardView, diskBadge, drawingCanvas, graphCanvas, invoke, tableView,
 import { LIST_PAGE, prefs, S, state, store } from './state.js';
 import { graphSim, transport } from './ipc.js';
 import { saveSession, togglePin, toggleZen } from './layout.js';
-import { ask, baseName, el, fail, notice, relPath, vaultBase, vaultSep } from './modals.js';
+import { ask, askText, baseName, el, fail, notice, relPath, vaultBase, vaultSep } from './modals.js';
 import { createNote, folderOf, navigate, refresh, renderTree } from './sidebar.js';
 import { refreshSaveBadge, resolveConflict, saveDocument, scrollEditorToLine, updateEditorStats } from './editor.js';
 import { applyView, pickNote, renderLinks, resolveLink } from './preview.js';
@@ -92,8 +92,10 @@ function ensureDrawing() {
                 S.drawing.addNode(x, y, text);
                 touchCanvas();
             }),
-            onEdit: (node) => ask('Edit node', node.text, 'Save').then((text) => {
-                if (text === null) return;
+            // B90: a card's text holds whole lines — a single-line input
+            // stripped them — and an unchanged Save must not rewrite the file.
+            onEdit: (node) => askText('Edit node', node.text, 'Save').then((text) => {
+                if (text === null || text === node.text) return;
                 node.text = text;
                 S.drawing.redraw();
                 touchCanvas();

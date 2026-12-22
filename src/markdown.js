@@ -800,6 +800,22 @@ function parseInline(text) {
     s = s.replace(/\$\$([^$]+)\$\$/g, (_, c) => hold(`<span class="math math-block">${latex(c.trim())}</span>`));
     s = s.replace(/\$([^$\s][^$]*?)\$/g, (_, c) => hold(`<span class="math">${latex(c)}</span>`));
 
+    // Backslash escapes (CommonMark, 0.2.4): a backslash before ASCII
+    // punctuation is that character, never syntax — `\*not emphasized*` is
+    // literal. Held, so the emphasis rules below cannot see the character.
+    s = s.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, (_, c) => hold(esc(c)));
+    // Character references: the five named ones and the numeric ones, decoded
+    // to the character they name; esc() below re-escapes it, so `&amp;` shows
+    // as "&" exactly once. An unknown or out-of-range reference stays text.
+    const NAMED_REFS = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0' };
+    s = s.replace(/&(amp|lt|gt|quot|apos|nbsp|#\d{1,7}|#[xX][0-9a-fA-F]{1,6});/g, (whole, name) => {
+        if (NAMED_REFS[name]) return NAMED_REFS[name];
+        const hex = name[1] === 'x' || name[1] === 'X';
+        const code = parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+        if (code === 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return whole;
+        return String.fromCodePoint(code);
+    });
+
     s = esc(s);
 
     s = s.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');

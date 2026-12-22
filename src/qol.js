@@ -87,15 +87,33 @@ function findMatches(text, needle, opts) {
     const o = opts || {};
     const t = String(text), n = String(needle);
     if (!n) return [];
-    const hay = o.caseSensitive ? t : t.toLowerCase();
-    const want = o.caseSensitive ? n : n.toLowerCase();
     const limit = o.limit || 5000;
     const out = [];
-    let at = hay.indexOf(want);
-    while (at >= 0) {
-        out.push({ start: at, end: at + want.length });
+    if (o.caseSensitive) {
+        let at = t.indexOf(n);
+        while (at >= 0) {
+            out.push({ start: at, end: at + n.length });
+            if (out.length >= limit) break;
+            at = t.indexOf(n, at + n.length);
+        }
+        return out;
+    }
+    // Case-insensitive without lowercasing the whole text (B95): some letters
+    // grow when lowercased — the Turkish dotted capital I becomes an i plus a
+    // combining dot — and a grown letter shifts every offset after it, so
+    // Replace wrote a letter off for every match behind it. The fold compares
+    // one character at a time, so the offsets never move.
+    outer: for (let i = 0; i + n.length <= t.length; i++) {
+        for (let j = 0; j < n.length; j++) {
+            const a = t[i + j].toLowerCase(), b = n[j].toLowerCase();
+            if (a === b) continue;
+            // Letters whose lowercase form has another length still match on
+            // their first code point, so İ finds i.
+            if (a.length === 1 && b.length === 1) continue outer;
+            if (a.codePointAt(0) !== b.codePointAt(0)) continue outer;
+        }
+        out.push({ start: i, end: i + n.length });
         if (out.length >= limit) break;
-        at = hay.indexOf(want, at + want.length);
     }
     return out;
 }
@@ -793,7 +811,13 @@ function tableCells(line) {
     while (i < line.length) {
         if (line[i] !== '|') { i++; continue; }
         let j = i + 1;
-        while (j < line.length && line[j] !== '|') j++;
+        while (j < line.length) {
+            // A `\|` is content, not a border (B94): skipping only to the next
+            // pipe made every escaped-pipe cell split in two.
+            if (line[j] === '\\') { j += 2; continue; }
+            if (line[j] === '|') break;
+            j++;
+        }
         if (j < line.length) cells.push({ raw: line.slice(i + 1, j), start: i + 1, end: j });
         i = j;
     }
@@ -807,7 +831,10 @@ function tableBlockAt(text, index) {
     if (!TABLE_LINE.test(line) || TABLE_SEPARATOR.test(line)) return null;
     const cells = tableCells(line);
     if (cells.length < 2) return null;
-    const column = cells.findIndex((c) => index >= c.start && index <= c.end);
+    // The caret is a document offset; the cell offsets live inside the line.
+    // Comparing them directly found no cell below the first line (B94).
+    const at = index - bounds.start;
+    const column = cells.findIndex((c) => at >= c.start && at <= c.end);
     if (column === -1) return null;
     const cell = cells[column];
     return {

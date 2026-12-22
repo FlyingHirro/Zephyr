@@ -3,7 +3,7 @@
 A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a folder you choose, and Zephyr adds wiki-links, a graph, tasks and a kanban board on top of them without a database, a cloud account, telemetry or Electron.
 
 > [!WARNING]
-> **Alpha.** Zephyr is a personal project, built on and used on Linux and occasionally on Windows; the macOS build is untested. The installers are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn before the first run, and each release carries a `SHA256SUMS` file to check them against. Your notes stay plain files, but **back up your notes folder** before trying it.
+> **Alpha.** Zephyr is a personal project, built on and actively used on Linux and Windows; the macOS build is untested. The installers are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn before the first run, and each release carries a `SHA256SUMS` file to check them against. Your notes stay plain files, but **back up your notes folder** before trying it.
 
 ![Zephyr's editor and preview side by side](docs/screenshots/editor.png)
 

@@ -32,15 +32,42 @@ fn a_save_checks_the_version_it_thinks_it_read() {
     let journaled = journal_read_at(&vault, &note).unwrap().expect("draft kept");
     assert_eq!(journaled.content, "four\n");
 
-    // Overwriting deliberately clears the journal.
+    // A deliberate overwrite of *different* bytes does not erase a kept draft
+    // (B91): the journal holds "four\n", the save lands "five\n" — the entry
+    // stays until the draft's own bytes reach the disk or the user discards it.
     let forced = save_at(&state.store, &note, "five\n", None).unwrap();
     assert_eq!(forced.status, "saved");
-    assert!(journal_read_at(&vault, &note).unwrap().is_none());
+    let kept = journal_read_at(&vault, &note).unwrap().expect("the kept draft survives an unrelated save");
+    assert_eq!(kept.content, "four\n");
     assert_eq!(fs::read_to_string(&note).unwrap(), "five\n");
 
     // Same bytes as the disk: reported as saved without touching anything.
     let noop = save_at(&state.store, &note, "five\n", Some(&revision_of(b"five\n"))).unwrap();
     assert_eq!(noop.status, "saved");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn an_unrelated_save_does_not_erase_a_kept_draft() {
+    let root = temp_vault("journal-kept");
+    let note = root.join("Alpha.md");
+    write(&note, "one\n");
+    let state = vault_state(&root);
+    let vault = root.canonicalize().unwrap();
+    // A save that could not land kept the draft in the journal.
+    journal_write(&vault, &note, "the draft\n", "disk changed").unwrap();
+    // An ordinary save of other text lands: the draft must stay (B91).
+    let saved = save_at(&state.store, &note, "other text\n", Some(&revision_of(b"one\n"))).unwrap();
+    assert_eq!(saved.status, "saved");
+    let kept = journal_read_at(&vault, &note).unwrap().expect("the draft was erased by an unrelated save");
+    assert_eq!(kept.content, "the draft\n");
+    // A save of the draft's own bytes lands it on disk: now the entry goes.
+    let landed = save_at(&state.store, &note, "the draft\n", Some(&revision_of(b"other text\n"))).unwrap();
+    assert_eq!(landed.status, "saved");
+    assert!(
+        journal_read_at(&vault, &note).unwrap().is_none(),
+        "the journal clears when the draft's own bytes reach the disk"
+    );
     fs::remove_dir_all(&root).ok();
 }
 
@@ -346,9 +373,11 @@ fn recovery_drafts_mirror_the_vault_layout() {
     journal_write(&vault, &flat, "flat draft\n", "disk changed").unwrap();
     assert_eq!(journal_entries(&vault).len(), 2, "one entry per document");
 
-    // A save of the flat note clears its own journal and must leave the other alone.
+    // A save of the flat note's own draft clears its own journal entry and must
+    // leave the other alone (B91: a save of different bytes keeps the entry —
+    // see an_unrelated_save_does_not_erase_a_kept_draft).
     let state = vault_state(&root);
-    assert_eq!(save_at(&state.store, &flat, "flat now\n", None).unwrap().status, "saved");
+    assert_eq!(save_at(&state.store, &flat, "flat draft\n", None).unwrap().status, "saved");
     let listed = journal_entries(&vault);
     assert_eq!(listed.len(), 1, "the nested draft vanished: {listed:?}");
     assert_eq!(listed[0].content, "nested draft\n");

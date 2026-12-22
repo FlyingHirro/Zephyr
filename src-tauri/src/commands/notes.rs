@@ -89,6 +89,37 @@ pub fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<St
     Ok(trash.to_string_lossy().to_string())
 }
 
+/// Every folder in the vault, empty ones included (B89): the tree draws the
+/// disk, not just the note index.
+#[tauri::command(async)]
+pub fn list_folders(root: String, state: tauri::State<'_, AppState>) -> Result<Vec<FolderEntry>, String> {
+    let root = vault_path(&state, &root)?;
+    let root = root.as_path();
+    if !root.is_dir() {
+        return Err(format!("Not a directory: {}", root.display()));
+    }
+    folders_in(root)
+}
+
+/// A new folder in the vault, created only where nothing is yet.
+#[tauri::command]
+pub fn create_folder(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    create_folder_at(&state, &path)
+}
+
+/// Moves a note or a folder into another folder ("" = the vault root),
+/// answering the new absolute path. Nothing is overwritten.
+#[tauri::command]
+pub fn move_path(path: String, dest: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    move_path_in(&state, &path, &dest)
+}
+
+/// Renames a folder in place; files keep using rename_note.
+#[tauri::command]
+pub fn rename_folder(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    rename_folder_at(&state, &path, &new_name)
+}
+
 #[tauri::command]
 pub fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     vault_path(&state, &path)?;

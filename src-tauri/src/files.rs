@@ -72,6 +72,155 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) 
     Ok(target.to_string_lossy().to_string())
 }
 
+/// One folder in the vault: `path` is relative to the vault with forward
+/// slashes on every platform, the shape the page's tree and drop targets use.
+#[derive(Serialize, Clone)]
+pub struct FolderEntry {
+    pub path: String,
+    pub name: String,
+}
+
+/// Every folder in the vault, empty ones included (B89), with `.trash`,
+/// `.attachments`, dot-folders and the other ignored names kept out exactly
+/// like the index's walk does. Sorted by path.
+pub(crate) fn folders_in(vault: &Path) -> Result<Vec<FolderEntry>, String> {
+    let mut out = Vec::new();
+    for entry in WalkDir::new(vault)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !(e.file_type().is_dir() && is_ignored(e.path())))
+    {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_dir() || entry.path() == vault {
+            continue;
+        }
+        let rel = entry.path().strip_prefix(vault).map_err(|e| e.to_string())?;
+        let path = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect::<Vec<_>>().join("/");
+        let name = entry.file_name().to_string_lossy().to_string();
+        out.push(FolderEntry { path, name });
+    }
+    out.sort_by_key(|a| a.path.to_lowercase());
+    Ok(out)
+}
+
+/// A new folder inside the vault. It is created, never reused: a folder that
+/// is already there is an error, like `create_file` on an existing note.
+pub(crate) fn create_folder_at(state: &AppState, path: &str) -> Result<(), String> {
+    let path = vault_path(state, path)?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    if path.exists() {
+        return Err("That folder already exists".to_string());
+    }
+    // Parents come along like create_file's: "Notes/2026" works under a vault
+    // that has no Notes yet. The target itself was just checked to be free.
+    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    mark_path_changed(&state.store.changes, &path);
+    Ok(())
+}
+
+/// A folder's new name: like a file's, only the name changes — no separators,
+/// not empty, not only dots.
+fn folder_name(typed: &str) -> Result<String, String> {
+    let name = typed.trim().to_string();
+    if name.is_empty() {
+        return Err("Empty name".to_string());
+    }
+    if name.contains(['/', '\\']) {
+        return Err("Name must not contain path separators".to_string());
+    }
+    if name.trim_matches('.').is_empty() {
+        return Err("Name must not be only dots".to_string());
+    }
+    Ok(name)
+}
+
+/// Renames a folder in place. Files go through `rename_note`; this never
+/// overwrites, and a full rescan follows because every path under the folder
+/// changed.
+pub(crate) fn rename_folder_at(state: &AppState, path: &str, new_name: &str) -> Result<String, String> {
+    let old = vault_path(state, path)?;
+    let name = folder_name(new_name)?;
+    if !old.is_dir() {
+        return Err("Only folders can be renamed here".to_string());
+    }
+    let parent = old.parent().ok_or_else(|| "No parent directory".to_string())?;
+    let target = parent.join(&name);
+    if target == old {
+        return Ok(path.to_string());
+    }
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    if target.exists() {
+        return Err(format!("A file or folder named {name} already exists — nothing was renamed"));
+    }
+    fs::rename(&old, &target).map_err(|e| e.to_string())?;
+    mark_changed(&state.store.changes);
+    Ok(target.to_string_lossy().to_string())
+}
+
+/// Moves a note or a whole folder into `dest` (a vault-relative folder, or ""
+/// for the vault root), keeping its name. Answers the new absolute path.
+/// A collision, a move onto itself and a folder moved into its own subtree
+/// are all refused with nothing changed.
+pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<String, String> {
+    let src = vault_path(state, path)?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    // `dest` is vault-relative with forward slashes; every component must be
+    // plain, so ".." cannot walk out and an ignored folder cannot hide a target.
+    let dest_dir = if dest.trim().is_empty() {
+        vault.clone()
+    } else {
+        let mut target = vault.clone();
+        for part in dest.split('/') {
+            if part.is_empty() || part == "." || part == ".." || is_ignored(Path::new(part)) {
+                return Err(format!("Refused to move into {dest}"));
+            }
+            target = target.join(part);
+        }
+        target
+    };
+    // Nothing under the trash, journal or attachments moves by hand: those are
+    // the app's own folders, and the tree never shows them.
+    if src
+        .strip_prefix(&vault)
+        .map_err(|_| format!("{} is not inside the vault", src.display()))?
+        .components()
+        .next()
+        .is_some_and(|c| is_ignored(Path::new(c.as_os_str())))
+    {
+        return Err(format!("{} is in a folder Zephyr keeps for itself", src.display()));
+    }
+    if !src.exists() {
+        return Err(format!("{} is not there", src.display()));
+    }
+    let name = src.file_name().map(|n| n.to_string_lossy().to_string()).ok_or_else(|| "No file name".to_string())?;
+    let target = dest_dir.join(&name);
+    if src == target {
+        return Err(format!("{name} is already in that folder"));
+    }
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("A file or folder named {name} already exists there — nothing was moved"));
+    }
+    if src.is_dir() && target.starts_with(&src) {
+        return Err("A folder cannot move into itself".to_string());
+    }
+    // Under the write gate, so a move never lands between a save's version
+    // check and its replace — the same rule rename_note follows.
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("A file or folder named {name} already exists there — nothing was moved"));
+    }
+    fs::rename(&src, &target).map_err(|e| e.to_string())?;
+    if src.is_dir() {
+        // Every path under the folder moved: the next index is a full scan.
+        mark_changed(&state.store.changes);
+    } else {
+        mark_path_changed(&state.store.changes, &src);
+        mark_path_changed(&state.store.changes, &target);
+    }
+    Ok(target.to_string_lossy().to_string())
+}
+
 /// Two paths name one file (a case-only rename on a case-insensitive disk).
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
