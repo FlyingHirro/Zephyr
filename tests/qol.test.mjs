@@ -122,6 +122,26 @@ check('replaceAll counts every hit', all.count === 2, String(all.count));
 check('replaceAll rewrites the whole note', all.text === 'one 2 THREE four 2', all.text);
 check('replaceAll with no hits changes nothing', Q.replaceAll(body, 'zzz', 'x').text === body);
 
+// B95: a case-insensitive match must not change the text's length. The Turkish
+// dotted capital I lowercases to two code units, so the old "lowercase the
+// whole text and indexOf" shifted every offset after it by one, and Replace
+// wrote a letter off for every match behind it.
+test('B95: findMatches offsets survive a letter that grows when lowercased', () => {
+    const note = 'İstanbul eski otel';
+    const found = Q.findMatches(note, 'otel');
+    assert.equal(found.length, 1);
+    assert.equal(note.slice(found[0].start, found[0].end), 'otel', JSON.stringify(found));
+    const done = Q.replaceAll(note, 'otel', 'OTEL');
+    assert.equal(done.text, 'İstanbul eski OTEL', done.text);
+    assert.equal(done.count, 1);
+});
+
+test('B95: a dotted capital I still matches its plain lowercase', () => {
+    const found = Q.findMatches('İstanbul', 'istanbul');
+    assert.equal(found.length, 1);
+    assert.equal(found[0].start, 0);
+});
+
 // ---------- editor text edits ----------
 
 const text = 'alpha\nbeta\ngamma';
