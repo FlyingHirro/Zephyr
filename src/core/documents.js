@@ -313,8 +313,17 @@ async function save(session, transport, options) {
   // A conflict blocks an ordinary save. An overwrite is not a save retry: it is
   // the user's decision to put their draft on disk, so it is the one call that
   // may drop the version check while the disk disagrees.
-  if (!force && session.state === 'conflict') return { status: 'blocked', message: 'outside changes are still unresolved', path: session.path };
-  if (session.state === 'missing') return { status: 'blocked', message: session.lastError || 'the file is no longer on disk', path: session.path };
+  if (!force && session.state === 'conflict') {
+    // B97: typing during a conflict is never saved, so the journal entry from
+    // the first failed save would go stale. Keep it current — deduped, so the
+    // same bytes are never written twice.
+    await journalNow(session, transport, 'the draft grew while the conflict was unresolved');
+    return { status: 'blocked', message: 'outside changes are still unresolved', path: session.path };
+  }
+  if (session.state === 'missing') {
+    await journalNow(session, transport, 'the draft grew while the file was gone');
+    return { status: 'blocked', message: session.lastError || 'the file is no longer on disk', path: session.path };
+  }
   if (!session.dirty) return { status: 'clean', revision: session.diskRevision, path: session.path };
   if (session.writing) return { status: 'busy', message: 'that document is already being written', path: session.path };
   const sent = session.content;
@@ -483,13 +492,17 @@ async function keepCopy(session, transport) {
 
 /// The file is no longer on disk. The draft stays exactly where it is, and the
 /// only way forward is a deliberate choice: write it back, or close the document.
-function markMissing(session, message) {
+async function markMissing(session, message, transport) {
   if (!session) return null;
   session.state = 'missing';
   session.diskRevision = null;
   session.diskContent = null;
   session.lastError = message || 'the file is no longer on disk';
   clearFlush(session);
+  // B97: the watcher found the file gone before any save could journal it.
+  // The draft goes to the journal now, so a crash while the dialog is open
+  // cannot lose it.
+  await journalNow(session, transport, 'the file was deleted outside Zephyr; the draft is kept');
   return session;
 }
 
@@ -581,7 +594,13 @@ async function markConflict(session, transport, message) {
     clearFlush(session);
     return session;
   }
-  return conflictFrom(session, read, message);
+  const conflicted = conflictFrom(session, read, message);
+  // B97: the conflict dialog promises the draft is kept in the journal, but
+  // nothing was journaled unless a save had already failed — and typing
+  // afterwards never reached the journal at all. Journal it now, so a crash
+  // while the dialog is open cannot lose the draft.
+  await journalNow(session, transport, 'the file changed on disk; the draft is kept until you resolve it');
+  return conflicted;
 }
 
 /// Reads the disk again and adopts it: the draft is dropped, deliberately, and the
@@ -632,6 +651,19 @@ async function journalDraft(session, transport, message) {
   return outcome && outcome.status === 'ok'
     ? { status: 'journaled', path: session.path }
     : { status: 'blocked', message: (outcome && outcome.message) || 'the draft was not journaled', path: session.path };
+}
+
+/// Journal the draft unless the journal already holds exactly these bytes
+/// (B97): the conflict dialog and the watcher's "deleted outside" path both
+/// promise the draft survives, and typing afterwards must keep that promise
+/// true without rewriting the same bytes on every keystroke.
+async function journalNow(session, transport, message) {
+  if (!session || !transport || !transport.journalWrite) return null;
+  const text = textOf(session);
+  if (session.journaledText === text) return null;
+  const outcome = await journalDraft(session, transport, message);
+  if (outcome && outcome.status === 'journaled') session.journaledText = text;
+  return outcome;
 }
 
 /// The draft the backend kept when a save could not land.
