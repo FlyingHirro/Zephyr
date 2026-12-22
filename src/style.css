@@ -960,7 +960,7 @@ body.no-panel #resize-panel { display: none; }
 }
 
 .modal-body { padding: 16px 18px; font-size: 13px; color: var(--muted); line-height: 1.7; }
-.modal-body input {
+.modal-body input, .modal-body textarea {
     width: 100%;
     background: var(--surface-2);
     border: 1px solid var(--line);
@@ -972,7 +972,7 @@ body.no-panel #resize-panel { display: none; }
     outline: none;
     margin-top: 10px;
 }
-.modal-body input:focus { border-color: var(--accent); }
+.modal-body input:focus, .modal-body textarea:focus { border-color: var(--accent); }
 .modal-extra { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 18px 12px; }
 .modal-extra:empty { display: none; }
 

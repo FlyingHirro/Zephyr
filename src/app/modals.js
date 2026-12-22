@@ -53,23 +53,29 @@ function modal(title, bodyNode, okLabel, danger, read) {
             resolve(value);
         };
         $('modal-ok').onclick = () => {
-            const input = body.querySelector('input');
+            const input = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */
+                (body.querySelector('input, textarea'));
             // `read` lets a dialog answer with more than the text field (the
             // new-note dialog also answers with the folder it targets).
             close(read ? read(body) : (input ? input.value : true));
         };
         $('modal-cancel').onclick = () => close(null);
-        const input = body.querySelector('input');
-        if (input) {
-            input.focus();
-            input.select();
+        const field = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */
+            (body.querySelector('input, textarea'));
+        if (field) {
+            field.focus();
+            field.select();
             // Enter is what everyone presses to say "yes": it confirms the
-            // dialog instead of doing nothing at all.
-            input.addEventListener('keydown', (ev) => {
-                if (ev.key !== 'Enter' || ev.isComposing) return;
-                ev.preventDefault();
-                $('modal-ok').click();
-            });
+            // dialog instead of doing nothing at all. In a textarea Enter is
+            // a newline, so only a single-line field confirms (B90).
+            const input = field instanceof HTMLTextAreaElement ? null : field;
+            if (input) {
+                input.addEventListener('keydown', (ev) => {
+                    if (ev.key !== 'Enter' || ev.isComposing) return;
+                    ev.preventDefault();
+                    $('modal-ok').click();
+                });
+            }
         }
         closeDialog = () => close(null);
     });
@@ -80,6 +86,17 @@ function ask(title, initial, okLabel) {
     input.value = initial || '';
     input.spellcheck = false;
     return modal(title, input, okLabel || 'Create');
+}
+
+// Multi-line ask (B90): a canvas card's text holds whole lines, and a
+// single-line input strips their newlines. Enter types a newline there;
+// Save is the button.
+function askText(title, initial, okLabel) {
+    const input = el('textarea');
+    input.value = initial || '';
+    input.rows = 6;
+    input.spellcheck = false;
+    return modal(title, input, okLabel || 'Save');
 }
 
 // The new-note dialog (0.2.4): a name, a line saying where the note will land
@@ -203,5 +220,5 @@ const joinVault = (name, dest) => {
     return vaultBase() + vaultSep() + all.join(vaultSep()) + '.md';
 };
 
-export { el, icon, modal, ask, askTarget, confirmBox, modalChoice, comparePane, fail, noticeTimer, notice, closeDialog,
+export { el, icon, modal, ask, askText, askTarget, confirmBox, modalChoice, comparePane, fail, noticeTimer, notice, closeDialog,
     baseName, relPath, vaultBase, vaultSep, joinVault };
