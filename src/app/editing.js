@@ -63,8 +63,18 @@ function stepFind(dir) {
 }
 
 function replaceCurrent() {
-    if (!findHits.length) { fail('Nothing to replace.'); return; }
-    const hit = findHits[Math.max(0, findSel)];
+    if (!findInput.value) { fail('Nothing to replace.'); return; }
+    // The note may have changed since the last search (B95): the bar's
+    // positions go stale the moment a keystroke lands in the editor, and
+    // replacing an old offset writes inside a neighbouring word. Search again
+    // now and replace the match under the caret — the one the bar highlights —
+    // not a position from an older text.
+    findHits = Q.findMatches(editor.value, findInput.value, findOpts());
+    if (!findHits.length) { findSel = -1; drawFindCount(); fail('Nothing to replace.'); return; }
+    let idx = findHits.findIndex((h) => h.start === editor.selectionStart && h.end === editor.selectionEnd);
+    if (idx === -1) idx = Q.matchAround(findHits, editor.selectionStart, 1);
+    findSel = idx;
+    const hit = findHits[idx];
     const r = Q.replaceOne(editor.value, hit, replaceInput.value);
     editor.value = r.text;
     editor.selectionStart = editor.selectionEnd = r.caret;
