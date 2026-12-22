@@ -332,6 +332,26 @@ async function save(session, transport, options) {
   const expected = force && session.conflictRevision != null
     ? session.conflictRevision
     : session.diskRevision;
+  // A null expected revision means Zephyr does not know what is on disk (the
+  // file went missing and came back, B93). Never send it: a write with no
+  // version replaces bytes nobody saw. Resolve the disk state first — a file
+  // that exists again opens the normal conflict, and a file that is still
+  // gone lets the backend journal the draft and answer "missing".
+  if (!force && expected == null) {
+    let read = null;
+    try { read = await transport.read({ path: session.path }); } catch (_) { read = null; }
+    if (read) {
+      session.writing = false;
+      conflictFrom(session, read, 'the file changed on disk while Zephyr could not see it');
+      return {
+        status: 'conflict',
+        message: session.lastError,
+        diskRevision: session.diskRevision,
+        diskContent: session.diskContent,
+        path: session.path,
+      };
+    }
+  }
   const send = transport.write(payload(session, expected));
   session.writePromise = send;
   let outcome;
@@ -481,9 +501,9 @@ async function recreate(session, transport) {
   try {
     outcome = await transport.create(payload(session, null));
   } catch (err) {
-    session.state = 'blocked';
-    session.lastError = (err && err.message) || String(err);
-    return { status: 'blocked', message: session.lastError, path: session.path };
+    // The real command rejects when the file exists (B93); the reject is not
+    // a dead end, it is handled below like any other failed create.
+    outcome = { status: 'blocked', message: (err && err.message) || String(err) };
   }
   if (outcome && (outcome.status === 'created' || outcome.status === 'saved')) {
     session.savedRevision = String(outcome.revision || revisionOf(textOf(session)));
@@ -496,6 +516,22 @@ async function recreate(session, transport) {
     session.lastError = null;
     clearFlush(session);
     return { status: 'created', revision: session.savedRevision, path: session.path };
+  }
+  // The create failed. The file may have come back while Zephyr could not see
+  // it (a git checkout, say): read what is there now and open the normal
+  // conflict, so the draft is never written over bytes nobody saw and the
+  // session never carries a null disk revision into the next save (B93).
+  let read = null;
+  try { read = await transport.read({ path: session.path }); } catch (_) { read = null; }
+  if (read) {
+    conflictFrom(session, read, (outcome && outcome.message) || 'the file came back on disk');
+    return {
+      status: 'conflict',
+      message: session.lastError,
+      diskRevision: session.diskRevision,
+      diskContent: session.diskContent,
+      path: session.path,
+    };
   }
   session.state = 'missing';
   session.lastError = (outcome && outcome.message) || 'the file could not be written back';
