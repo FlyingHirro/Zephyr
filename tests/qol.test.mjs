@@ -859,6 +859,32 @@ test('replaceTableCell swaps one cell and keeps the pipes', () => {
     assert.equal(Q.replaceTableCell(tableDoc, cell.start, cell.end, 'two\nlines'), '| a | two lines |\n|---|---|\n| 1 | 2 |\n');
 });
 
+// B94: the caret offset is a document offset; the cell offsets live inside the
+// line. Comparing them directly made every table below the first line answer
+// "not a table cell", and a row with an escaped pipe gained a column.
+const tableBelow = 'intro text\n| a | b |\n|---|---|\n| 1 | 2 |\n';
+
+test('B94: tableBlockAt finds the cell below the first line', () => {
+    const cell = Q.tableBlockAt(tableBelow, 17);   // the 'b' of the second line
+    assert.ok(cell, 'the caret is inside a cell');
+    assert.equal(cell.column, 1);
+    assert.equal(cell.value, 'b');
+    assert.equal(cell.start, 16);
+    assert.equal(cell.end, 19);
+    assert.equal(cell.line, 2);
+});
+
+test('B94: an escaped pipe stays inside its cell', () => {
+    const cells = Q.tableCells('| a \\| b | c |');
+    assert.equal(cells.length, 2);
+    assert.equal(cells[0].raw, ' a \\| b ');
+    assert.equal(cells[1].raw, ' c ');
+    const cell = Q.tableBlockAt('| a \\| b | c |\n', 11);   // the 'c'
+    assert.ok(cell);
+    assert.equal(cell.column, 1);
+    assert.equal(cell.value, 'c');
+});
+
 test('tableAt reports the whole table around the caret', () => {
     const block = Q.tableAt(tableDoc, 6);
     assert.ok(block);

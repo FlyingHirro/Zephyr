@@ -793,7 +793,13 @@ function tableCells(line) {
     while (i < line.length) {
         if (line[i] !== '|') { i++; continue; }
         let j = i + 1;
-        while (j < line.length && line[j] !== '|') j++;
+        while (j < line.length) {
+            // A `\|` is content, not a border (B94): skipping only to the next
+            // pipe made every escaped-pipe cell split in two.
+            if (line[j] === '\\') { j += 2; continue; }
+            if (line[j] === '|') break;
+            j++;
+        }
         if (j < line.length) cells.push({ raw: line.slice(i + 1, j), start: i + 1, end: j });
         i = j;
     }
@@ -807,7 +813,10 @@ function tableBlockAt(text, index) {
     if (!TABLE_LINE.test(line) || TABLE_SEPARATOR.test(line)) return null;
     const cells = tableCells(line);
     if (cells.length < 2) return null;
-    const column = cells.findIndex((c) => index >= c.start && index <= c.end);
+    // The caret is a document offset; the cell offsets live inside the line.
+    // Comparing them directly found no cell below the first line (B94).
+    const at = index - bounds.start;
+    const column = cells.findIndex((c) => at >= c.start && at <= c.end);
     if (column === -1) return null;
     const cell = cells[column];
     return {
