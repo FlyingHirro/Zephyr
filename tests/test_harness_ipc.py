@@ -180,11 +180,20 @@ class HarnessIPCTest(DevServerCase):
         path = self.vault / "Alpha.md"
         mine = self.invoke("read_file", {"path": str(path)})["result"]
         self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nchanged outside.\n"})
+        # A draft that could not land is journaled...
+        clash = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nmy draft\n",
+                                           "expectedRevision": mine["revision"]})["result"]
+        self.assertEqual(clash["status"], "conflict")
+        # ...and a deliberate overwrite of *different* bytes does not erase it
+        # (B91): only the draft's own bytes landing, or an explicit discard,
+        # retires the entry.
         forced = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nmine wins\n",
                                             "expectedRevision": None})["result"]
         self.assertEqual(forced["status"], "saved")
         self.assertIn("mine wins", path.read_text(encoding="utf-8"))
-        self.assertIsNone(self.invoke("journal_read", {"path": str(path)})["result"])
+        kept = self.invoke("journal_read", {"path": str(path)})["result"]
+        self.assertIsNotNone(kept, "the forced overwrite erased a draft it never landed")
+        self.assertIn("my draft", kept["content"])
 
     def test_create_file_is_exclusive(self):
         made = self.invoke("create_file", {"path": str(self.vault / "New.md"), "content": "# New\n"})
