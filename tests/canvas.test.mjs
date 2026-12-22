@@ -415,3 +415,24 @@ function fakeCanvas() {
         handles.some(r => Math.abs(r.x + 5 - drawnCorner.x) < 0.5 && Math.abs(r.y + 5 - drawnCorner.y) < 0.5),
         JSON.stringify({ handles, drawnCorner }));
 }
+// B96: a deletion belongs to the board it happened on. Loading another board
+// must clear the delete-undo slot, or Ctrl+Z on board B pastes board A's card
+// into B — and with its edge, B is stuck on a failed save.
+{
+    const f = fakeCanvas();
+    const view = CanvasView.create(f.canvas, { onChange: () => {} });
+    view.setData({
+        nodes: [
+            { id: 'a1', type: 'text', x: 0, y: 0, width: 120, height: 60, text: 'Alpha' },
+            { id: 'a2', type: 'text', x: 300, y: 0, width: 120, height: 60, text: 'Beta' }
+        ],
+        edges: [{ id: 'e1', fromId: 'a1', toId: 'a2' }]
+    });
+    view.removeNode('a1');
+    view.setData({ nodes: [{ id: 'b1', type: 'text', x: 0, y: 0, width: 120, height: 60, text: 'Gamma' }], edges: [] });
+    f.fire('keydown', { ctrlKey: true, key: 'z' });
+    const data = view.getData();
+    check('B96: loading a board clears the delete-undo slot',
+        data.nodes.length === 1 && data.nodes[0].id === 'b1' && data.edges.length === 0,
+        JSON.stringify(data));
+}
