@@ -6,7 +6,8 @@ import { $, canvasNameBtn, canvasNameInput, drawingCanvas, editor, fileTitle, fi
 import { LIST_PAGE, prefs, S, state, store } from './state.js';
 import { transport } from './ipc.js';
 import { applyChrome, restoreSession, saveSession } from './layout.js';
-import { ask, baseName, confirmBox, el, fail, icon, joinVault, modalChoice, notice, relPath } from './modals.js';
+import { ask, askTarget, baseName, confirmBox, el, fail, icon, joinVault, modalChoice, notice, relPath,
+    vaultBase, vaultSep } from './modals.js';
 import { checkDisk, lockEditor, navigation, refreshSaveBadge, resolveConflict, scrollEditorToLine, setDiskBadge,
     settleEverything, updateCaret, updateEditorStats, writeDocument } from './editor.js';
 import { applyView, assetUrls, renderLinks, renderPreview } from './preview.js';
@@ -60,6 +61,8 @@ async function pickVault() {
     state.prevView = 'edit';
     state.index = null;
     state.canvases = [];
+    state.folders = [];
+    state.selFolder = '';
     database.reset();              // a new vault gets a fresh try, even after a failure
     state.tagFilter = null;
     state.tasksShown = LIST_PAGE;
@@ -103,11 +106,14 @@ function refresh(force) {
 async function refreshOnce(force) {
     const root = state.root;
     if (!root) return;
-    let index, canvases;
+    let index, canvases, folders;
     try {
         index = await invoke('vault_index', { root, force: !!force });
         // Canvas files sit beside the notes but are not part of the .md index.
         canvases = await invoke('list_canvas', { root }).catch(() => []);
+        // B89: the tree shows the disk, not just the notes — every folder, the
+        // empty ones included. A vault that cannot list folders still indexes.
+        folders = await invoke('list_folders', { root }).catch(() => []);
     } catch (e) {
         if (state.root === root) fail(e);
         return;
@@ -120,6 +126,9 @@ async function refreshOnce(force) {
         || state.index.generated_ms !== index.generated_ms;
     state.index = index;
     state.canvases = canvases;
+    state.folders = folders;
+    // A selected folder that moved away or was renamed stops being selected.
+    if (state.selFolder && !folders.some((f) => f.path === state.selFolder)) state.selFolder = '';
     if (rebuilt) invalidateMeta();
     // The Rust watcher starts here and is idempotent per vault, so a
     // re-open costs nothing. It is what makes vault-changed real.
@@ -159,6 +168,10 @@ function treeRow(f, canvas, pinned) {
         ? f.path
         : `${f.path}\n${f.words} words · ${f.tags.length ? f.tags.join(' ') : 'no tags'}`;
     row.onclick = () => navigate(f.path);
+    row.draggable = true;
+    row.addEventListener('dragstart', (ev) => startTreeDrag(ev, f.path));
+    row.addEventListener('dragend', endTreeDrag);
+    row.addEventListener('contextmenu', (ev) => showTreeMenu(ev, { kind: 'file', path: f.path }));
     return row;
 }
 
@@ -178,6 +191,12 @@ function renderTree() {
     // The same colour the graph will use, so a folder is recognisable in both places.
     const chosen = Q.folderColors(store, state.root);
     const folders = new Map();
+    // B89: the disk decides which folders exist; the notes only fill them in.
+    // A folder with no note anywhere inside still shows, so it can be selected,
+    // dropped into or renamed like any other.
+    for (const entry of state.folders || []) {
+        if (!folders.has(entry.path)) folders.set(entry.path, []);
+    }
     for (const f of state.index.files) {
         const dir = folderOf(f.path);
         if (!folders.has(dir)) folders.set(dir, []);
@@ -186,8 +205,19 @@ function renderTree() {
     for (const dir of [...folders.keys()].sort()) {
         const items = folders.get(dir).sort(sort);
         if (dir) {
-            const head = el('div', 'tree-dir' + (collapsed.has(dir) ? ' collapsed' : ''));
-            head.appendChild(el('span', 'tree-caret', collapsed.has(dir) ? '▸' : '▾'));
+            const head = el('div', 'tree-dir' + (collapsed.has(dir) ? ' collapsed' : '')
+                + (state.selFolder === dir ? ' selected' : ''));
+            head.dataset.dir = dir;
+            const caret = el('span', 'tree-caret', collapsed.has(dir) ? '▸' : '▾');
+            caret.title = collapsed.has(dir) ? 'Expand this folder' : 'Collapse this folder';
+            caret.onclick = (ev) => {
+                ev.stopPropagation();       // the caret folds; the row selects
+                const i = prefs.collapsed.indexOf(dir);
+                if (i >= 0) prefs.collapsed.splice(i, 1); else prefs.collapsed.push(dir);
+                Q.savePrefs(store, prefs);
+                renderTree();
+            };
+            head.appendChild(caret);
             if (prefs.graphFolderColors) {
                 const dot = el('span', 'folder-dot');
                 dot.style.background = Q.folderColorFor(dir, chosen, prefs.paletteSeed);
@@ -196,13 +226,12 @@ function renderTree() {
             }
             head.appendChild(el('span', undefined, dir.replace(/\//g, ' / ')));
             head.appendChild(el('span', 'tree-count', String(items.length)));
-            head.title = collapsed.has(dir) ? 'Expand this folder' : 'Collapse this folder';
-            head.onclick = () => {
-                const i = prefs.collapsed.indexOf(dir);
-                if (i >= 0) prefs.collapsed.splice(i, 1); else prefs.collapsed.push(dir);
-                Q.savePrefs(store, prefs);
-                renderTree();
-            };
+            head.title = 'New notes land here — right-click for more';
+            head.onclick = () => selectFolder(dir);
+            head.draggable = true;
+            head.addEventListener('dragstart', (ev) => startTreeDrag(ev, absOf(dir)));
+            head.addEventListener('dragend', endTreeDrag);
+            head.addEventListener('contextmenu', (ev) => showTreeMenu(ev, { kind: 'folder', path: absOf(dir) }));
             tree.appendChild(head);
         }
         if (collapsed.has(dir)) continue;
@@ -214,6 +243,253 @@ function renderTree() {
     }
     const anyCollapsed = [...folders.keys()].some(d => d && collapsed.has(d));
     $('tree-collapse').classList.toggle('active', anyCollapsed);
+}
+
+// ---------- selecting, dragging and the tree's own menu (0.2.4) ----------
+// The tree is where the files live, so it is also where they are managed: a
+// folder click picks the target for new notes, rows and folders drag onto
+// folders to move, and a right-click opens one menu for both kinds.
+
+// A tree folder key ("Projects/Deep") as the absolute path the commands take.
+function absOf(dir) {
+    return dir ? vaultBase() + vaultSep() + dir.split('/').join(vaultSep()) : state.root;
+}
+
+function selectFolder(dir) {
+    state.selFolder = dir;
+    for (const head of tree.querySelectorAll('.tree-dir.selected')) head.classList.remove('selected');
+    const heads = /** @type {NodeListOf<HTMLElement>} */ (tree.querySelectorAll('.tree-dir'));
+    for (const head of heads) {
+        if (head.dataset.dir === dir) head.classList.add('selected');
+    }
+}
+
+// ---------- drag to move ----------
+// HTML5 drag-and-drop inside the page; the move itself is the backend's
+// move_path, under its write gate. The payload lives in a module variable
+// because dragover cannot read the dataTransfer (browsers protect it until
+// the drop), and the dataTransfer carries a copy for the platform's sake.
+let dragPath = null;
+function startTreeDrag(ev, path) {
+    dragPath = path;
+    ev.dataTransfer.setData('text/plain', path);
+    ev.dataTransfer.effectAllowed = 'move';
+}
+function endTreeDrag() {
+    dragPath = null;
+    tree.classList.remove('drop-root');
+    for (const head of tree.querySelectorAll('.tree-dir.drop-target')) head.classList.remove('drop-target');
+}
+
+function wireTreeDropTargets() {
+    tree.addEventListener('dragover', (ev) => {
+        if (!dragPath) return;
+        ev.preventDefault();                    // this tree takes drops
+        ev.dataTransfer.dropEffect = 'move';
+        const head = ev.target instanceof Element ? ev.target.closest('.tree-dir') : null;
+        for (const other of tree.querySelectorAll('.tree-dir.drop-target')) {
+            if (other !== head) other.classList.remove('drop-target');
+        }
+        if (head) head.classList.add('drop-target');
+        // Empty tree space means the vault root.
+        tree.classList.toggle('drop-root', !head && !(ev.target instanceof Element && ev.target.closest('.tree-item')));
+    });
+    tree.addEventListener('drop', (ev) => {
+        if (!dragPath) return;
+        ev.preventDefault();
+        const onRow = ev.target instanceof Element && ev.target.closest('.tree-item');
+        const head = /** @type {HTMLElement|null} */ (
+            onRow ? null : (ev.target instanceof Element ? ev.target.closest('.tree-dir') : null));
+        const path = dragPath;
+        endTreeDrag();
+        if (onRow) return;                      // dropped on a note: no folder means no move
+        movePathTo(path, head ? head.dataset.dir : '');
+    });
+    tree.addEventListener('dragleave', (ev) => {
+        if (ev.target === tree) tree.classList.remove('drop-root');
+    });
+}
+
+// Pins, recents and the remembered session follow a file — or everything
+// under a folder — to its new path, the bookkeeping a header rename does.
+function followPath(oldPath, newPath) {
+    const sep = vaultSep();
+    const affected = (p) => p === oldPath || p.startsWith(oldPath + sep);
+    const rewrite = (p) => newPath + p.slice(oldPath.length);
+    for (const p of Q.recentPaths(store, state.root).filter(affected)) Q.renamePath(store, state.root, p, rewrite(p));
+    for (const p of [...Q.pins(store, state.root)].filter(affected)) Q.renamePath(store, state.root, p, rewrite(p));
+    const remembered = Q.loadSession(store, state.root);
+    if (remembered && remembered.file && affected(remembered.file)) {
+        Q.renamePath(store, state.root, remembered.file, rewrite(remembered.file));
+    }
+    return { affected, rewrite };
+}
+
+// One move for notes, canvases and folders: the backend rewrites the path on
+// disk under the write gate; the page settles any dirty document first (the
+// rename rule), follows the bookkeeping, and reopens what was open.
+async function movePathTo(path, destDir) {
+    if (!state.root || !path) return;
+    if (folderOf(path) === destDir) return;     // already there: a drop is not an error
+    const isFolder = (state.folders || []).some((f) => absOf(f.path) === path);
+    if (isFolder && destDir === relPath(path)) return;   // a folder onto its own head
+    // A dirty document in the way is saved first, exactly like renaming it:
+    // the move only ever moves bytes that are on disk.
+    if (state.file && (state.file === path || state.file.startsWith(path + vaultSep()))) {
+        const session = docs.current(state.file);
+        if (session && (session.dirty || session.state !== 'clean')) {
+            const settled = docs.current(state.file);
+            if (!settled) return;
+            docs.clearFlush(settled);
+            const result = await writeDocument(settled, { lock: true });
+            if (result.status !== 'saved' && result.status !== 'clean') {
+                fail('Nothing was moved until the save resolved.');
+                await resolveConflict(settled);
+                return;
+            }
+            if (settled.dirty || settled.edits !== settled.savedEdits) {
+                fail('You typed while the save was landing — nothing was moved.');
+                return;
+            }
+        }
+    }
+    try {
+        const moved = await invoke('move_path', { path, dest: destDir });
+        const movedBook = followPath(path, moved);
+        let reopen = null;
+        if (state.file && movedBook.affected(state.file)) {
+            const open = docs.current(state.file);
+            reopen = movedBook.rewrite(state.file);
+            if (open) docs.close(open.path);
+            state.file = null;
+            state.canvas = null;
+            editor.load('');
+            fileTitle.textContent = '—';
+            document.title = 'Zephyr';
+            refreshSaveBadge();
+            setDiskBadge(false);
+            state.view = state.view === 'graph' ? 'edit' : state.view;
+        }
+        if (state.selFolder && movedBook.affected(absOf(state.selFolder))) state.selFolder = '';
+        assetUrls.clear();
+        await refresh(true);
+        if (reopen) await navigate(reopen);
+        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`);
+    } catch (e) { fail(e); }
+}
+
+// ---------- the one right-click menu ----------
+// The same menu for notes and folders, items per target; every action goes
+// through the path the shortcuts and buttons already use. One Escape closes
+// it and nothing else (the lesson the overlays taught).
+let treeMenu = null, treeMenuAway = null;
+function closeTreeMenu() {
+    if (!treeMenu) return;
+    const node = treeMenu;
+    treeMenu = null;
+    if (treeMenuAway) document.removeEventListener('mousedown', treeMenuAway);
+    treeMenuAway = null;
+    node.remove();
+}
+
+function showTreeMenu(ev, target) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeTreeMenu();
+    if (target.kind === 'folder') selectFolder(relPath(target.path));
+    const menu = el('div', 'actions-menu tree-menu');
+    menu.setAttribute('role', 'menu');
+    const item = (label, run, danger) => {
+        const button = el('button', 'menu-item' + (danger ? ' danger' : ''), label);
+        button.type = 'button';
+        button.setAttribute('role', 'menuitem');
+        button.onclick = () => { closeTreeMenu(); run(); };
+        menu.appendChild(button);
+        return button;
+    };
+    if (target.kind === 'folder') {
+        item('New note here…', () => newNoteFlow(relPath(target.path)));
+        item('New folder here…', () => newFolderFlow(relPath(target.path)));
+        item('Rename…', () => renameTarget(target));
+        item('Move to trash', () => deleteTarget(target), true);
+    } else {
+        item('Rename…', () => renameTarget(target));
+        item('Move to trash', () => deleteTarget(target), true);
+    }
+    document.body.appendChild(menu);
+    treeMenu = menu;
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = Math.max(4, Math.min(ev.clientX, window.innerWidth - rect.width - 8)) + 'px';
+    menu.style.top = Math.max(4, Math.min(ev.clientY, window.innerHeight - rect.height - 8)) + 'px';
+    menu.addEventListener('keydown', (menuEv) => {
+        if (menuEv.key === 'Escape') {
+            menuEv.preventDefault();
+            menuEv.stopPropagation();          // one Escape closes the menu, nothing below it
+            closeTreeMenu();
+        }
+    });
+    const first = menu.querySelector('button');
+    if (first) first.focus();
+    treeMenuAway = (downEv) => { if (treeMenu && !treeMenu.contains(downEv.target)) closeTreeMenu(); };
+    document.addEventListener('mousedown', treeMenuAway);
+}
+
+// ---------- create / rename / delete targets ----------
+
+async function renameTarget(target) {
+    if (!state.root) return;
+    // An open note renames through the header's own transaction, draft and all.
+    if (target.kind !== 'folder' && target.path === state.file) { startRename(); return; }
+    const name = await ask(target.kind === 'folder' ? 'Rename folder' : 'Rename note',
+        baseName(target.path), 'Rename');
+    if (name === null) return;
+    try {
+        const moved = target.kind === 'folder'
+            ? await invoke('rename_folder', { path: target.path, newName: name })
+            : await invoke('rename_note', { path: target.path, newName: name });
+        let reopen = null;
+        if (state.file && (state.file === target.path || state.file.startsWith(target.path + vaultSep()))) {
+            const open = docs.current(state.file);
+            reopen = moved + state.file.slice(target.path.length);
+            if (open) docs.close(open.path);
+            state.file = null;
+            state.canvas = null;
+        }
+        followPath(target.path, moved);
+        await refresh(true);
+        if (reopen) await navigate(reopen);
+        notice(`renamed to “${baseName(moved)}”`);
+    } catch (e) { fail(e); }
+}
+
+async function deleteTarget(target) {
+    if (!state.root) return;
+    // The open note goes through deleteFlow: the draft decision and the trash
+    // transaction it owns. Anything else only needs the same trash, not the draft.
+    if (target.path === state.file) { deleteFlow(); return; }
+    const ok = await confirmBox('Move to trash',
+        `Move “${baseName(target.path)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+    if (!ok) return;
+    try {
+        const trash = await invoke('delete_file', { path: target.path });
+        await refresh(true);
+        notice(`moved to ${relPath(trash)}`);
+    } catch (e) { fail(e); }
+}
+
+async function newFolderFlow(destDir) {
+    if (!state.root) { fail('Open a vault first (Ctrl+O).'); return; }
+    const name = await ask('New folder', 'New folder');
+    if (name === null) return;
+    const clean = String(name).trim().replace(/[:*?"<>|]/g, '').replace(/[/\\]/g, '').trim();
+    if (!clean) { fail('That name is not usable.'); return; }
+    const parts = destDir ? destDir.split('/').filter(Boolean) : [];
+    const path = vaultBase() + vaultSep() + [...parts, clean].join(vaultSep());
+    try {
+        await invoke('create_folder', { path });
+        state.selFolder = [...parts, clean].join('/');
+        await refresh(true);
+    } catch (e) { fail(e); }
 }
 
 // Opening a note only moves the highlight, unless the tree is ordered by what
@@ -291,21 +567,29 @@ function cycleTreeSort() {
 
 // ---------- create / rename / delete ----------
 
-async function createNote(name, content) {
+async function createNote(name, content, dest) {
     if (!state.root) { fail('Open a vault first (Ctrl+O).'); return; }
-    const path = joinVault(name || '');
+    const path = joinVault(name || '', dest);
     if (!path) { fail('That name is not usable.'); return; }
     try {
         await invoke('create_file', { path, content: content || '' });
+        if (dest) state.selFolder = dest;
         await refresh(true);
         await navigate(path);
     } catch (e) { fail(e); }
 }
 
-async function newNoteFlow() {
-    const name = await ask('New note', 'Untitled');
-    if (name === null) return;
-    await createNote(name, `# ${name.trim()}\n\n`);
+// The new-note dialog targets the selected folder (0.2.4): it says where the
+// note will land and offers every folder in the vault to change that. `folder`
+// overrides the selection (the tree menu's "New note here…"); onclick callers
+// that pass the event are ignored, not mistaken for a folder.
+async function newNoteFlow(folder) {
+    if (typeof folder !== 'string') folder = state.selFolder || '';
+    const dirs = (state.folders || []).map((f) => f.path);
+    const target = await askTarget('New note', 'Untitled', dirs, folder);
+    if (!target) return;
+    const title = baseName(target.name) || 'Untitled';
+    await createNote(target.name, `# ${title}\n\n`, target.folder);
 }
 
 function startRename() {
@@ -529,16 +813,20 @@ function runPendingSync() {
 // Wiring that touches the page, run by main.js once every module has loaded.
 function init() {
     $('tree-collapse').onclick = () => {
-        const dirs = state.index
-            ? [...new Set(state.index.files.map(f => folderOf(f.path)).filter(Boolean))]
-            : [];
-        prefs.collapsed = prefs.collapsed.length ? [] : dirs;
+        const dirs = new Set((state.folders || []).map((f) => f.path));
+        if (state.index) for (const f of state.index.files) {
+            const dir = folderOf(f.path);
+            if (dir) dirs.add(dir);
+        }
+        prefs.collapsed = prefs.collapsed.length ? [] : [...dirs];
         Q.savePrefs(store, prefs);
         renderTree();
     };
+    wireTreeDropTargets();
 }
 
 export { treeSorter, pickVault, refreshing, refreshAgain, refreshForce, refresh, refreshOnce, renderStats, treeRows,
     treeRow, folderOf, renderTree, markTreeActive, navigate, applyDocument, TREE_ORDER, cycleTreeSort, createNote,
     newNoteFlow, startRename, commitRename, renameCurrent, startCanvasRename, commitCanvasRename, deleteFlow,
-    searchSeq, runSearch, syncPending, requestSync, runPendingSync, init };
+    searchSeq, runSearch, syncPending, requestSync, runPendingSync, selectFolder, absOf, movePathTo, showTreeMenu,
+    closeTreeMenu, newFolderFlow, renameTarget, deleteTarget, init };

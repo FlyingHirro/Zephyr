@@ -180,11 +180,20 @@ class HarnessIPCTest(DevServerCase):
         path = self.vault / "Alpha.md"
         mine = self.invoke("read_file", {"path": str(path)})["result"]
         self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nchanged outside.\n"})
+        # A draft that could not land is journaled...
+        clash = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nmy draft\n",
+                                           "expectedRevision": mine["revision"]})["result"]
+        self.assertEqual(clash["status"], "conflict")
+        # ...and a deliberate overwrite of *different* bytes does not erase it
+        # (B91): only the draft's own bytes landing, or an explicit discard,
+        # retires the entry.
         forced = self.invoke("write_file", {"path": str(path), "content": "# Alpha\n\nmine wins\n",
                                             "expectedRevision": None})["result"]
         self.assertEqual(forced["status"], "saved")
         self.assertIn("mine wins", path.read_text(encoding="utf-8"))
-        self.assertIsNone(self.invoke("journal_read", {"path": str(path)})["result"])
+        kept = self.invoke("journal_read", {"path": str(path)})["result"]
+        self.assertIsNotNone(kept, "the forced overwrite erased a draft it never landed")
+        self.assertIn("my draft", kept["content"])
 
     def test_create_file_is_exclusive(self):
         made = self.invoke("create_file", {"path": str(self.vault / "New.md"), "content": "# New\n"})
@@ -578,11 +587,19 @@ class FeatureIPCTest(DevServerCase):
         stored = Path(saved["result"]["path"])
         self.assertTrue(stored.is_file())
         self.assertEqual(stored.read_bytes(), png)
-        # A second paste in the same second must not overwrite the first.
+        # A second paste never overwrites the first. The name it gets depends on
+        # the clock: the same second collides and takes a -1 suffix; a later
+        # second gets its own stamp. The suffix is pinned deterministically in
+        # Rust (an_attachment_never_overwrites_a_file_already_there), so the
+        # probe pins the invariant instead of betting on which second lands.
         second = self.invoke("save_attachment", {"note": note, "name": "screenshot.png",
                                                 "data": base64.b64encode(png).decode("ascii")})
-        self.assertEqual(Path(second["result"]["path"]), stored.with_name(stored.stem + "-1.png"))
-        self.assertEqual(stored.read_bytes(), png)
+        second_path = Path(second["result"]["path"])
+        self.assertNotEqual(second_path, stored, "the second paste reuses the first's name")
+        self.assertEqual(second_path.parent, stored.parent, "both land beside the note")
+        self.assertTrue(second_path.is_file())
+        self.assertEqual(second_path.read_bytes(), png)
+        self.assertEqual(stored.read_bytes(), png, "the first paste is untouched")
         # Attachments are not notes: they stay out of the tree and the index.
         names = {entry["name"] for entry in self.invoke("list_dir", {"dir": str(self.vault)})["result"]}
         self.assertNotIn(self.limits["attachment_dir"], names)

@@ -271,6 +271,18 @@ pub fn journal_clear(vault: &Path, target: &Path) {
     }
 }
 
+/// Clear the journal entry only when the save just landed the draft's own bytes
+/// (B91): an unrelated save — a conflict draft kept under one name, a forced
+/// overwrite of different text — must not erase a kept draft. The entry goes
+/// away when the user discards it, or when its text finally reaches the disk.
+pub fn journal_clear_if_saved(vault: &Path, target: &Path, content: &str) {
+    if let Ok(Some(entry)) = journal_read_at(vault, target) {
+        if entry.content == content {
+            journal_clear(vault, target);
+        }
+    }
+}
+
 /// Every journaled draft in the vault, by path.
 pub fn journal_entries(vault: &Path) -> Vec<JournalEntry> {
     let dir = vault.join(JOURNAL_DIR);
@@ -335,7 +347,7 @@ pub fn save_locked(
         return Ok(conflict_outcome(&disk, &disk_rev, &mine, warning));
     }
     if disk == bytes {
-        journal_clear(vault, path);
+        journal_clear_if_saved(vault, path, content);
         return Ok(WriteOutcome {
             status: "saved".to_string(),
             revision: disk_rev.clone(),
@@ -360,7 +372,7 @@ pub fn save_locked(
             None => e,
         });
     }
-    journal_clear(vault, path);
+    journal_clear_if_saved(vault, path, content);
     mark_path_changed(&state.changes, path);
     Ok(WriteOutcome {
         status: "saved".to_string(),

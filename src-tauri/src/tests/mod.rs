@@ -7,6 +7,7 @@ use std::time::Instant;
 
 mod attachments;
 mod canvas;
+mod files;
 mod graph;
 mod index;
 mod metadata;

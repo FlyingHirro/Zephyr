@@ -49,8 +49,10 @@ class ReliabilityMirrorTest(DevServerCase):
         self.assertEqual(len(listed), 2, f"one entry swallowed the other: {listed}")
         self.assertEqual({e["content"] for e in listed}, {"nested draft\n", "flat draft\n"})
 
+        # B91: a save retires an entry only when it lands the entry's own
+        # bytes — saving the flat note's other text keeps its draft.
         saved = self.invoke("write_file", {"path": str(self.vault / "Projects-Gamma.md"),
-                                           "content": "flat now\n"})
+                                           "content": "flat draft\n"})
         self.assertEqual(saved["result"]["status"], "saved")
         left = self.invoke("journal_list")["result"]
         self.assertEqual([e["content"] for e in left], ["nested draft\n"],

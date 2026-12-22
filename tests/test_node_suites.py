@@ -21,6 +21,7 @@ NODE_FILES = [
     "tests/graph.test.mjs",
     "tests/markdown.test.mjs",
     "tests/qol.test.mjs",
+    "tests/sidebar.test.mjs",
     "tests/dates.test.mjs",
     "tests/ipc.test.mjs",
     "tests/navigation.test.mjs",
@@ -77,6 +78,15 @@ REQUIRED = {
     "tests/qol.test.mjs": [
         "one navigation path opens a note or a canvas and refreshes every panel",
         "renaming updates the window title",
+    ],
+    "tests/sidebar.test.mjs": [
+        # 0.2.4: the tree's file-management rules, pinned in the source.
+        "the tree asks the disk for its folders",
+        "folders the disk reports exist even with no notes",
+        "a folder click selects the new-note target",
+        "a dirty document is saved before it moves",
+        "one Escape closes the menu and nothing below",
+        "the new-note dialog offers every folder",
     ],
     "tests/graph.test.mjs": [
         "a dangling edge is tolerated",

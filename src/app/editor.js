@@ -177,7 +177,9 @@ async function checkDisk() {
     if (docs.current(state.file) !== session) return;
     if (!disk.exists) {
         if (session.dirty) {
-            docs.markMissing(session, `${baseName(state.file)} was deleted outside Zephyr. Your draft is still here.`);
+            // B97: pass the transport so the draft is journaled the moment the
+            // file is found gone — the dialog's promise needs the journal behind it.
+            await docs.markMissing(session, `${baseName(state.file)} was deleted outside Zephyr. Your draft is still here.`, transport);
             refreshSaveBadge();
             await resolveConflict(session);
         } else {

@@ -122,6 +122,26 @@ check('replaceAll counts every hit', all.count === 2, String(all.count));
 check('replaceAll rewrites the whole note', all.text === 'one 2 THREE four 2', all.text);
 check('replaceAll with no hits changes nothing', Q.replaceAll(body, 'zzz', 'x').text === body);
 
+// B95: a case-insensitive match must not change the text's length. The Turkish
+// dotted capital I lowercases to two code units, so the old "lowercase the
+// whole text and indexOf" shifted every offset after it by one, and Replace
+// wrote a letter off for every match behind it.
+test('B95: findMatches offsets survive a letter that grows when lowercased', () => {
+    const note = 'İstanbul eski otel';
+    const found = Q.findMatches(note, 'otel');
+    assert.equal(found.length, 1);
+    assert.equal(note.slice(found[0].start, found[0].end), 'otel', JSON.stringify(found));
+    const done = Q.replaceAll(note, 'otel', 'OTEL');
+    assert.equal(done.text, 'İstanbul eski OTEL', done.text);
+    assert.equal(done.count, 1);
+});
+
+test('B95: a dotted capital I still matches its plain lowercase', () => {
+    const found = Q.findMatches('İstanbul', 'istanbul');
+    assert.equal(found.length, 1);
+    assert.equal(found[0].start, 0);
+});
+
 // ---------- editor text edits ----------
 
 const text = 'alpha\nbeta\ngamma';
@@ -857,6 +877,32 @@ test('replaceTableCell swaps one cell and keeps the pipes', () => {
     assert.equal(Q.replaceTableCell(tableDoc, cell.start, cell.end, 'three'), '| a | three |\n|---|---|\n| 1 | 2 |\n');
     assert.equal(Q.replaceTableCell(tableDoc, cell.start, cell.end, 'three|four'), '| a | three\\|four |\n|---|---|\n| 1 | 2 |\n');
     assert.equal(Q.replaceTableCell(tableDoc, cell.start, cell.end, 'two\nlines'), '| a | two lines |\n|---|---|\n| 1 | 2 |\n');
+});
+
+// B94: the caret offset is a document offset; the cell offsets live inside the
+// line. Comparing them directly made every table below the first line answer
+// "not a table cell", and a row with an escaped pipe gained a column.
+const tableBelow = 'intro text\n| a | b |\n|---|---|\n| 1 | 2 |\n';
+
+test('B94: tableBlockAt finds the cell below the first line', () => {
+    const cell = Q.tableBlockAt(tableBelow, 17);   // the 'b' of the second line
+    assert.ok(cell, 'the caret is inside a cell');
+    assert.equal(cell.column, 1);
+    assert.equal(cell.value, 'b');
+    assert.equal(cell.start, 16);
+    assert.equal(cell.end, 19);
+    assert.equal(cell.line, 2);
+});
+
+test('B94: an escaped pipe stays inside its cell', () => {
+    const cells = Q.tableCells('| a \\| b | c |');
+    assert.equal(cells.length, 2);
+    assert.equal(cells[0].raw, ' a \\| b ');
+    assert.equal(cells[1].raw, ' c ');
+    const cell = Q.tableBlockAt('| a \\| b | c |\n', 11);   // the 'c'
+    assert.ok(cell);
+    assert.equal(cell.column, 1);
+    assert.equal(cell.value, 'c');
 });
 
 test('tableAt reports the whole table around the caret', () => {
