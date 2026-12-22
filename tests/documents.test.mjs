@@ -47,7 +47,10 @@ function fakeDisk(files, kept = new Map()) {
         },
         async create(req) {
             calls.create.push(req);
-            if (req.path in files) return { status: 'conflict', message: 'that file already exists' };
+            // The real create_file rejects when the file exists (notes.rs). The
+            // fake used to answer with a status instead, which hid the reject
+            // path the page has to survive (B93).
+            if (req.path in files) throw new Error('File already exists');
             files[req.path] = body(req);
             return { status: 'created', revision: rev(files[req.path]) };
         },
@@ -220,11 +223,34 @@ test('a deleted file keeps its draft and can be written back', async () => {
     assert.equal(session.dirty, false);
     assert.equal(session.state, 'clean');
     assert.equal(session.diskRevision, rev('one\n'));
-    // Re-creating over a file that appeared in the meantime is refused.
+    // Re-creating over a file that appeared in the meantime is refused — and
+    // it is not a dead end (B93): the file is read, the normal conflict opens,
+    // and the newer bytes are untouched.
     docs.touch(session, 'again\n');
     disk.files['Alpha.md'] = 'someone else wrote this\n';
-    assert.equal((await docs.recreate(session, disk)).status, 'missing');
-    assert.equal(disk.files['Alpha.md'], 'someone else wrote this\n');
+    const clash = await docs.recreate(session, disk);
+    assert.equal(clash.status, 'conflict');
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.diskRevision, rev('someone else wrote this\n'));
+    assert.equal(disk.files['Alpha.md'], 'someone else wrote this\n', 'the newer file is untouched');
+});
+
+test('B93: a save never sends a null revision to a file that exists', async () => {
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = opened('Alpha.md', 'one\n', disk);
+    // The state the old recreate() left behind: blocked, with no known disk
+    // version. An ordinary save used to send expectedRevision null, which
+    // drops the version check and replaces the newer file silently.
+    session.state = 'blocked';
+    session.diskRevision = null;
+    session.lastError = 'File already exists';
+    docs.touch(session, 'my draft\n');
+    const attempt = await docs.save(session, disk);
+    assert.equal(attempt.status, 'conflict', 'the file is read and the normal conflict opens');
+    assert.equal(session.state, 'conflict');
+    assert.equal(session.diskRevision, rev('one\n'), 'the dialog shows the version actually on disk');
+    assert.equal(disk.files['Alpha.md'], 'one\n', 'the file on disk is untouched');
+    assert.equal(disk.calls.write.length, 0, 'no write went out with a null revision');
 });
 
 test('a failed read leaves the document where it was', async () => {
