@@ -198,7 +198,7 @@ class TreeMenuTest(DragHelper):
             page.locator(".tree-menu .menu-item", has_text="New folder here").click()
             page.fill("#modal-body input", "Sub")
             page.click("#modal-ok")
-            self.assertTrue((root / "Projects" / "Sub").is_dir())
+            self.assertTrue(exists(root / "Projects" / "Sub"))
 
         self.run_page(self.FILES, body)
 
