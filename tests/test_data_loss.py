@@ -46,9 +46,12 @@ class CloseWithUnsavedTextTest(BrowserHarness, CloseStateMixin):
             expect(page.locator("#modal-title")).to_have_text("Unsaved changes")
             page.locator("#modal button", has_text="Save them all").click()
             expect(page.locator("#modal")).to_be_hidden()
+            # The close is authorized only after every write has landed, so wait
+            # for that before reading the disk: on a loaded runner the write can
+            # still be in flight when the dialog closes (CI caught this race).
+            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
             self.assertEqual((root / "Alpha.md").read_text(encoding="utf-8"), "unsaved words",
                              "the close went through without the draft on disk")
-            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
 
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
@@ -65,9 +68,12 @@ class CloseWithUnsavedTextTest(BrowserHarness, CloseStateMixin):
             expect(page.locator("#modal-body")).to_contain_text("Projects/Gamma.md")
             page.locator("#modal button", has_text="Save them all").click()
             expect(page.locator("#modal")).to_be_hidden()
+            # Wait for the authorized close — it comes only after the write has
+            # landed — before reading the disk; a loaded runner can still have
+            # the write in flight when the dialog closes.
+            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
             self.assertEqual((root / "Projects" / "Gamma.md").read_text(encoding="utf-8"),
                              "unsaved words")
-            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
 
         self.run_page({"Alpha.md": b"alpha body\n", "Projects/Gamma.md": b"gamma body\n"}, body)
 
