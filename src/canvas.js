@@ -8,7 +8,7 @@ const PALETTE = { '1': '#e2707a', '2': '#f0b564', '3': '#56cbb8', '4': '#9ec7f0'
 // Same idea as the graph: setTheme merges overrides onto these defaults, so a
 // light theme repaints the canvas without touching the document.
 const DARK_THEME = {
-    bg: '#0e1116', grid: 'rgba(139, 154, 171, 0.12)',
+    bg: '#0e1116', grid: 'rgba(139, 154, 171, 0.3)',
     fill: 'rgba(27, 34, 43, 0.92)', stroke: 'rgba(139, 154, 171, 0.6)',
     text: 'rgba(219, 227, 234, 0.88)', linkText: '#9ad6cf',
     sel: '#56cbb8', selFill: 'rgba(86, 203, 184, 0.14)', hover: 'rgba(86, 203, 184, 0.6)',

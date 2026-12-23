@@ -496,3 +496,28 @@ farFire('mouseup', { clientX: kcorner.x - 500, clientY: kcorner.y - 500 });
 const shrunk = far.getData().nodes[0];
 check('B102 a resize below the minimum stops at the minimum',
     shrunk.width === 60 && shrunk.height === 30, `got ${shrunk.width}x${shrunk.height}`);
+
+// ---------- B102 follow-up: the grid dots stay visible ----------
+// Hiro's manual test: the dots "blend in too well with the rest of the board".
+// The grid is painted right after the background, so in the default theme it
+// is the first rgba colour draw() uses; its alpha has to clear a visibility
+// floor. The void and light palettes live in qol.js and are scanned below.
+painted.length = 0;
+api.setTheme({});
+const gridPainted = painted.find((c) => /^rgba\(/.test(c));
+const gridAlpha = gridPainted ? parseFloat(gridPainted.split(',').pop()) : 0;
+check('B102 the default grid dots clear the visibility floor', gridAlpha >= 0.15,
+    `grid alpha ${gridAlpha}`);
+
+const qolSrc = readFileSync(fileURLToPath(new URL('../src/qol.js', import.meta.url)), 'utf8');
+const palBlock = (qolSrc.match(/const CANVAS_PALETTES = \{[\s\S]*?\n\};/) || [''])[0];
+const paletteAlpha = (name) => {
+    const at = palBlock.indexOf(name + ':');
+    if (at < 0) return -1;
+    const m = palBlock.slice(at).match(/grid: 'rgba\(\d+, \d+, \d+, ([\d.]+)\)'/);
+    return m ? parseFloat(m[1]) : -1;
+};
+check('B102 the void palette grid clears the visibility floor', paletteAlpha('void') >= 0.15,
+    `alpha ${paletteAlpha('void')}`);
+check('B102 the light palette grid clears the visibility floor', paletteAlpha('light') >= 0.15,
+    `alpha ${paletteAlpha('light')}`);
