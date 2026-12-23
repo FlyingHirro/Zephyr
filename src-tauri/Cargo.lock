@@ -4788,7 +4788,7 @@ dependencies = [
 
 [[package]]
 name = "zephyr"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "notify",
  "rayon",
