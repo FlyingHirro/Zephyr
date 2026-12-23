@@ -5,7 +5,7 @@ import * as Navigation from '../core/navigation.js';
 import { $, diskBadge, editor, fileTitle, invoke, preview, saveState } from './dom.js';
 import { prefs, S, state } from './state.js';
 import { transport } from './ipc.js';
-import { baseName, comparePane, el, fail, modalChoice, notice } from './modals.js';
+import { baseName, comparePane, el, fail, modalChoice, notice, relPath } from './modals.js';
 import { refresh } from './sidebar.js';
 import { applyView, renderLinks, renderPreview } from './preview.js';
 import { ensureDrawing } from './views.js';
@@ -359,8 +359,12 @@ async function settleEverything(reason) {
     const pending = docs.dirty();
     if (!pending.length) return true;
     if (!prefs.autosaveMs) {
+        // Hiro's request: the count alone left the person guessing which
+        // notes were meant. The names go in, vault-relative so two files
+        // called Gamma.md in different folders stay distinct.
+        const names = pending.map((s) => relPath(s.path)).join(', ');
         const body = el('div', undefined,
-            `${reason}: ${pending.length} document${pending.length === 1 ? '' : 's'} still have unsaved changes.`);
+            `${reason}: ${pending.length} document${pending.length === 1 ? '' : 's'} still have unsaved changes: ${names}.`);
         const action = await modalChoice('Unsaved changes', body, [
             { kind: 'save', label: 'Save them all' },
             { kind: 'discard', label: 'Throw them away', danger: true },
