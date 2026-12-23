@@ -707,7 +707,10 @@ test('one navigation path opens a note or a canvas and refreshes every panel', (
 });
 
 test('re-picking the same vault puts you back where you left off', () => {
-    assert.ok(fnBody(appSrc, 'pickVault').includes('await restoreSession()'));
+    // The switch's body lives in adoptVault (B101/B115: the picker's answer and
+    // the remembered vault both go through it); pickVault must reach it.
+    assert.ok(fnBody(appSrc, 'adoptVault').includes('await restoreSession()'));
+    assert.ok(fnBody(appSrc, 'pickVault').includes('await adoptVault(chosen)'));
     assert.ok(fnBody(appSrc, 'setView').includes('saveSession()'), 'the view must be remembered too');
 });
 

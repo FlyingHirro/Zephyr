@@ -366,7 +366,7 @@ async function settleEverything(reason) {
             { kind: 'discard', label: 'Throw them away', danger: true },
         ]);
         if (!action) return false;
-        if (action.kind === 'discard') { discardAll(pending); return true; }
+        if (action.kind === 'discard') { await discardAll(pending); return true; }
     }
     // Every unresolved document gets its own decision, and the flush runs again
     // after them: resolving the first one is not permission to drop the rest.
@@ -398,7 +398,12 @@ async function settleEverything(reason) {
 // discard: the caller may still back out (a cancelled folder picker), and the note
 // on screen must stay a real, savable document rather than an editor with nothing
 // behind it. A file that is gone has no saved version to go back to, so it closes.
-function discardAll(sessions) {
+//
+// B100: the discard re-reads the disk (docs.discard), so a session that was in
+// conflict adopts the outside version instead of keeping its unverified revision —
+// the note on screen becomes what the disk holds, and the next save cannot
+// replace it silently.
+async function discardAll(sessions) {
     for (const session of sessions) {
         if (session.state === 'missing') {
             docs.close(session.path);
@@ -413,7 +418,7 @@ function discardAll(sessions) {
             }
             continue;
         }
-        docs.discard(session);
+        await docs.discard(session, transport);
         if (session.path === state.file) adopt(session);
     }
     refreshSaveBadge();
@@ -487,7 +492,22 @@ function jumpToAnchor(anchor) {
     if (head) scrollEditorToLine(head.line, true);
 }
 
+// B98: with autosave off, a reload or a crash keeps whatever the journal holds.
+// Dirty documents are journaled on an interval — deduped by the engine, so the
+// same bytes are never written twice — and a reload then costs at most one
+// interval of typing, recoverable from .zephyr-journal/.
+export const DRAFT_JOURNAL_MS = 10_000;
+function startDraftJournal() {
+    setInterval(() => {
+        for (const session of docs.dirty()) {
+            if (session.dirty && !session.readOnly) {
+                docs.journalNow(session, transport, 'draft kept while you type').catch(() => {});
+            }
+        }
+    }, DRAFT_JOURNAL_MS);
+}
+
 export { markSaved, markDirty, setDiskBadge, refreshSaveBadge, lockDepth, lockEditor, writeDocument, afterSave,
     saveDocument, saveNow, navigation, leaveChoice, checkDisk, adopt, showCompare, resolveConflict, resolveMissing,
     settleEverything, discardAll, requestClose, updateEditorStats, updateCaret, scrollEditorToLine,
-    jumpToAnchor };
+    jumpToAnchor, startDraftJournal };

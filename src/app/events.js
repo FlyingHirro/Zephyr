@@ -1,14 +1,14 @@
 // Zephyr — Keyboard and mouse wiring, the "more" menu, accessible rows, and the startup sequence.
 import * as Q from '../qol.js';
 import * as docs from '../core/documents.js';
-import { $, button, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, moreBtn, palette,
-    preview, renameInput, searchInput, settingsOverlay, switcher, switcherInput, TAURI, templateMenu } from './dom.js';
+import { $, button, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, invoke, moreBtn,
+    palette, preview, renameInput, searchInput, settingsOverlay, switcher, switcherInput, TAURI, templateMenu } from './dom.js';
 import { prefs, S, state, store } from './state.js';
 import { applyChrome, attachResizer, toggleZen } from './layout.js';
 import { closeDialog, el, notice } from './modals.js';
-import { commitCanvasRename, commitRename, deleteFlow, newNoteFlow, pickVault, requestSync, runPendingSync,
+import { adoptVault, commitCanvasRename, commitRename, deleteFlow, newNoteFlow, pickVault, requestSync, runPendingSync,
     runSearch, startCanvasRename, startRename } from './sidebar.js';
-import { refreshSaveBadge, requestClose, saveDocument, saveNow, updateCaret, updateEditorStats } from './editor.js';
+import { refreshSaveBadge, requestClose, saveDocument, saveNow, startDraftJournal, updateCaret, updateEditorStats } from './editor.js';
 import { applyView, renderPreview, setView, toggleBoard, toggleGraph, togglePreview, toggleSplit, toggleTable } from './preview.js';
 import { chipButton, newCanvasFlow, toggleFolderColors, toggleGraphLabels, toggleGraphUnresolved } from './views.js';
 import { renderOutline, switchTab } from './tabs.js';
@@ -396,6 +396,26 @@ function init() {
     // The fallback for a missed event (or a window without the event API): the
     // backend's freshness probe is stat-only, so asking costs no file reads.
     setInterval(requestSync, 15000);
+    // B98: dirty drafts are journaled on an interval, so a reload or a crash
+    // keeps the last interval of typing in .zephyr-journal/ instead of losing it.
+    startDraftJournal();
+    // B98: the WebView's own menu — and its Reload — were one right-click or
+    // one F5 away, and a reload dropped every unsaved draft. The page owns
+    // right-click (the tree draws its own menu), and F5 and Ctrl+R never
+    // reload the page. Ctrl+R still reaches the rename handler below:
+    // preventDefault stops the reload, not the page.
+    document.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
+    document.addEventListener('keydown', (ev) => {
+        if (ev.key === 'F5' || ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'r')) {
+            ev.preventDefault();
+        }
+    }, true);
+    // B115: the app remembers the vault it last opened. The backend answers
+    // with the stored path (or nothing) and the page reopens it — the page
+    // still cannot name a vault.
+    invoke('reopen_last_vault')
+        .then((root) => { if (root) return adoptVault(root); })
+        .catch(() => {});
 }
 
 export { HEADER_ACTIONS, hiddenActions, closeActionsMenu, openActionsMenu, NATIVE, actionable, wideChip, quiet,

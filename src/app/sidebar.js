@@ -48,8 +48,18 @@ async function pickVault() {
         return;
     }
     if (!chosen) return;
-    // Everything that belonged to the old vault is dropped at once: sessions,
-    // believed revisions, pending timers and caches.
+    // B101: the picker does not block the window. Text typed while it was
+    // open is newer than the settle above, so settle once more before the
+    // old vault's documents are dropped — otherwise those keystrokes are
+    // lost with the sessions below.
+    if (!(await settleEverything('Opening a different vault'))) return;
+    await adoptVault(chosen);
+}
+
+// Everything that belonged to the old vault is dropped at once: sessions,
+// believed revisions, pending timers and caches. The page never chooses the
+// folder, it only adopts the answer — the picker's, or the remembered one.
+async function adoptVault(chosen) {
     navigation.cancel();
     docs.closeAll();
     clearTimeout(S.searchTimer); clearTimeout(S.previewTimer);
@@ -522,6 +532,13 @@ async function navigate(path) {
 function applyDocument(path, session) {
     state.file = path;
     state.canvas = session.type === 'canvas' ? session.content : null;
+    // B118: opening a note leaves the board or the table behind it. The note
+    // is what was asked for; staying on the board made the click look like
+    // it failed, and the note sat behind the view until Esc.
+    if (!state.canvas && (state.view === 'board' || state.view === 'table')) {
+        state.view = 'edit';
+        state.prevView = 'edit';
+    }
     fileTitle.textContent = baseName(path);
     canvasNameBtn.textContent = baseName(path);
     document.title = 'Zephyr — ' + baseName(path);
@@ -576,7 +593,16 @@ async function createNote(name, content, dest) {
         if (dest) state.selFolder = dest;
         await refresh(true);
         await navigate(path);
+        // B117: the note was created from a dialog; without the focus the
+        // keystrokes that follow land on the page body and go nowhere.
+        focusEditorAfterOpen();
     } catch (e) { fail(e); }
+}
+
+// B117: after a navigation that started from a dialog or the switcher, the
+// editor takes the focus back so typing lands in the note that just opened.
+function focusEditorAfterOpen() {
+    if (state.file && !editor.classList.contains('hidden')) editor.focus();
 }
 
 // The new-note dialog targets the selected folder (0.2.4): it says where the
@@ -825,7 +851,7 @@ function init() {
     wireTreeDropTargets();
 }
 
-export { treeSorter, pickVault, refreshing, refreshAgain, refreshForce, refresh, refreshOnce, renderStats, treeRows,
+export { treeSorter, pickVault, adoptVault, refreshing, refreshAgain, refreshForce, refresh, refreshOnce, renderStats, treeRows,
     treeRow, folderOf, renderTree, markTreeActive, navigate, applyDocument, TREE_ORDER, cycleTreeSort, createNote,
     newNoteFlow, startRename, commitRename, renameCurrent, startCanvasRename, commitCanvasRename, deleteFlow,
     searchSeq, runSearch, syncPending, requestSync, runPendingSync, selectFolder, absOf, movePathTo, showTreeMenu,
