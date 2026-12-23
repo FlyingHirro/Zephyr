@@ -152,6 +152,9 @@ class OutsideChangeTest(BrowserHarness):
             expect(page.locator("#modal-title")).to_have_text("Outside change")
             page.locator("#modal button", has_text="Overwrite the disk").click()
             expect(page.locator("#modal")).to_be_hidden()
+            # The notice comes only after the overwrite has landed; reading the
+            # disk before that races the write on a loaded runner (CI caught it).
+            expect(page.locator("#stat-notice")).to_have_text("Overwritten deliberately")
             self.assertEqual((root / "Alpha.md").read_text(encoding="utf-8"), "my draft wins",
                              "the deliberate overwrite did not land")
 
