@@ -52,6 +52,25 @@ class CloseWithUnsavedTextTest(BrowserHarness, CloseStateMixin):
 
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
+    def test_the_dialog_names_the_files_it_means(self):
+        # Hiro's request: the dialog said only "1 document still have unsaved
+        # changes". It now names them — vault-relative, extension and all — so
+        # the person knows exactly what is about to be saved or thrown away.
+        def body(page, root, expect):
+            self.jump(page, "Gamma")
+            page.keyboard.press("Control+Shift+M")     # autosave off
+            page.fill("#editor", "unsaved words")
+            page.keyboard.press("Control+Shift+X")
+            expect(page.locator("#modal-title")).to_have_text("Unsaved changes")
+            expect(page.locator("#modal-body")).to_contain_text("Projects/Gamma.md")
+            page.locator("#modal button", has_text="Save them all").click()
+            expect(page.locator("#modal")).to_be_hidden()
+            self.assertEqual((root / "Projects" / "Gamma.md").read_text(encoding="utf-8"),
+                             "unsaved words")
+            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
+
+        self.run_page({"Alpha.md": b"alpha body\n", "Projects/Gamma.md": b"gamma body\n"}, body)
+
     def test_the_shortcut_honours_throwing_it_away(self):
         def body(page, root, expect):
             self.jump(page, "Alpha")
