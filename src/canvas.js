@@ -16,7 +16,11 @@ const DARK_THEME = {
     edge: 'rgba(139, 154, 171, 0.35)', edgeLit: '#56cbb8', label: 'rgba(219, 227, 234, 0.75)',
     connect: 'rgba(86, 203, 184, 0.85)'
 };
-const MIN_W = 60, MIN_H = 30, MAX_W = 1200, MAX_H = 900;
+// The floors a card keeps. There are no ceilings: a file may carry a 40000px
+// node or a card at 20000,20000, and reading a board never clamped it, so
+// dragging, nudging or resizing one must not either (B102) — that used to
+// teleport a far card to the clamp and shrink a big one to 1200x900.
+const MIN_W = 60, MIN_H = 30;
 // A board can carry geometry Zephyr never drew: an imported canvas may name a
 // 40000px node. Those numbers stay exactly as the file wrote them; only what is
 // painted is clamped, so a huge board still reads instead of being rewritten
@@ -409,8 +413,8 @@ function create(canvas, handlers) {
         if (resizer) {
             const n = nodeById(resizer.id);
             if (n) {
-                n.width = clamp(snap ? snapTo(resizer.w + (p.x - resizer.sx) / view.scale) : resizer.w + (p.x - resizer.sx) / view.scale, MIN_W, MAX_W);
-                n.height = clamp(snap ? snapTo(resizer.h + (p.y - resizer.sy) / view.scale) : resizer.h + (p.y - resizer.sy) / view.scale, MIN_H, MAX_H);
+                n.width = Math.max(MIN_W, snap ? snapTo(resizer.w + (p.x - resizer.sx) / view.scale) : resizer.w + (p.x - resizer.sx) / view.scale);
+                n.height = Math.max(MIN_H, snap ? snapTo(resizer.h + (p.y - resizer.sy) / view.scale) : resizer.h + (p.y - resizer.sy) / view.scale);
                 resizer.moved = true;
                 h.onChange && h.onChange();
                 draw();
@@ -420,8 +424,8 @@ function create(canvas, handlers) {
         } else if (drag) {
             const n = nodeById(drag.id);
             if (n) {
-                n.x = clamp(snap ? snapTo(w.x - drag.dx) : w.x - drag.dx, -8000, 8000);
-                n.y = clamp(snap ? snapTo(w.y - drag.dy) : w.y - drag.dy, -8000, 8000);
+                n.x = snap ? snapTo(w.x - drag.dx) : w.x - drag.dx;
+                n.y = snap ? snapTo(w.y - drag.dy) : w.y - drag.dy;
                 drag.moved = true;
                 h.onChange && h.onChange();
                 draw();
@@ -684,8 +688,8 @@ function create(canvas, handlers) {
         if (!selected) return false;
         const n = nodeById(selected);
         if (!n) return false;
-        n.x = clamp(snap ? snapTo(n.x + dx) : n.x + dx, -8000, 8000);
-        n.y = clamp(snap ? snapTo(n.y + dy) : n.y + dy, -8000, 8000);
+        n.x = snap ? snapTo(n.x + dx) : n.x + dx;
+        n.y = snap ? snapTo(n.y + dy) : n.y + dy;
         h.onChange && h.onChange();
         draw();
         return true;

@@ -436,3 +436,63 @@ function fakeCanvas() {
         data.nodes.length === 1 && data.nodes[0].id === 'b1' && data.edges.length === 0,
         JSON.stringify(data));
 }
+// ---------- B102: a far card keeps its place when it is dragged ----------
+// The bug: drag, nudge and resize clamped coordinates to fixed limits, so a
+// card at 20000,20000 dragged 5 px was saved at 8000,8000 and a 1500x1000
+// card resized 3 px became 1200x900. The fix clamps the movement, not the
+// coordinates: reading a board never clamped, so editing one must not either.
+const farListeners = {};
+const farCanvas = {
+    getContext: () => ctx,
+    addEventListener: (type, fn) => { farListeners[type] = fn; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+    width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+};
+const far = CanvasView.create(farCanvas, { onChange: () => {} });
+const farFire = (type, ev) => farListeners[type]({ preventDefault: () => {}, ...ev });
+const farScreen = (wx, wy) => {
+    const c = far.camera();
+    return { x: (wx - c.x) * c.scale, y: (wy - c.y) * c.scale };
+};
+
+far.setData({ nodes: [{ id: 'f', type: 'text', x: 20000, y: 20000, width: 240, height: 60, text: 'far' }], edges: [] });
+const fcam = far.camera();
+const fcenter = farScreen(20000 + 120, 20000 + 30);
+farFire('mousedown', { clientX: fcenter.x, clientY: fcenter.y });
+farFire('mousemove', { clientX: fcenter.x + 5, clientY: fcenter.y + 5 });
+farFire('mouseup', { clientX: fcenter.x + 5, clientY: fcenter.y + 5 });
+const movedFar = far.getData().nodes[0];
+check('B102 a 5 px drag on a far card moves it 5 px, not to a clamp',
+    Math.abs(movedFar.x - (20000 + 5 / fcam.scale)) < 0.01 && Math.abs(movedFar.y - (20000 + 5 / fcam.scale)) < 0.01,
+    `got ${movedFar.x}, ${movedFar.y}`);
+
+// A card already larger than the old maximum keeps growing when resized.
+far.setData({ nodes: [{ id: 'g', type: 'text', x: 0, y: 0, width: 1500, height: 1000, text: 'big' }], edges: [] });
+const gcam = far.camera();
+far.select('g');
+const gcorner = farScreen(1500, 1000);
+farFire('mousedown', { clientX: gcorner.x, clientY: gcorner.y });
+farFire('mousemove', { clientX: gcorner.x + 3, clientY: gcorner.y + 3 });
+farFire('mouseup', { clientX: gcorner.x + 3, clientY: gcorner.y + 3 });
+const grownFar = far.getData().nodes[0];
+check('B102 resizing a 1500x1000 card by 3 px grows it, not shrinks it to a clamp',
+    Math.abs(grownFar.width - (1500 + 3 / gcam.scale)) < 0.01 && Math.abs(grownFar.height - (1000 + 3 / gcam.scale)) < 0.01,
+    `got ${grownFar.width}x${grownFar.height}`);
+
+// The arrow-key nudge follows the same rule: movement, not coordinates.
+far.setData({ nodes: [{ id: 'h', type: 'text', x: 20000, y: 20000, width: 240, height: 60, text: 'far' }], edges: [] });
+far.select('h');
+farFire('keydown', { key: 'ArrowRight', shiftKey: true });
+check('B102 nudging a far card moves it one pixel, not to a clamp',
+    far.getData().nodes[0].x === 20001, `got ${far.getData().nodes[0].x}`);
+
+// The minimums still hold: a resize below the floor stops there.
+far.setData({ nodes: [{ id: 'k', type: 'text', x: 0, y: 0, width: 100, height: 60, text: 'small' }], edges: [] });
+far.select('k');
+const kcorner = farScreen(100, 60);
+farFire('mousedown', { clientX: kcorner.x, clientY: kcorner.y });
+farFire('mousemove', { clientX: kcorner.x - 500, clientY: kcorner.y - 500 });
+farFire('mouseup', { clientX: kcorner.x - 500, clientY: kcorner.y - 500 });
+const shrunk = far.getData().nodes[0];
+check('B102 a resize below the minimum stops at the minimum',
+    shrunk.width === 60 && shrunk.height === 30, `got ${shrunk.width}x${shrunk.height}`);
