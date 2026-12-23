@@ -160,6 +160,74 @@ class FocusAfterOpenTest(BrowserHarness):
         self.run_page({"Alpha.md": b"alpha body\n", "Beta.md": b"beta body\n"}, body)
 
 
+class JournalRestoreTest(BrowserHarness):
+    def test_the_kept_draft_comes_back_into_the_editor(self):
+        # B98 follow-up (Hiro's test): the journal did its job — the text was
+        # in .zephyr-journal/ — but nothing brought it back. Opening a note
+        # with a kept draft now asks; Restore puts the draft back as unsaved
+        # text, and saving it lands the bytes and clears the entry.
+        def body(page, root, expect):
+            # The journal commands take the same absolute path the page uses;
+            # a relative one is refused as outside the vault.
+            self.server.call("journal_save", {
+                "path": str(root / "Alpha.md"),
+                "content": "alpha body\nDRAFT TEXT\n",
+                "message": "draft kept while you type",
+            })
+            self.jump(page, "Alpha")
+            expect(page.locator("#modal-title")).to_have_text("Kept draft")
+            page.locator("#modal button", has_text="Restore into the editor").click()
+            self.expect_text(page, "alpha body\nDRAFT TEXT\n")
+            expect(self.badge(page)).to_have_text("Unsaved…")
+            # The disk still holds the old version until the person saves.
+            self.assertEqual((root / "Alpha.md").read_text(encoding="utf-8"),
+                             "alpha body\n",
+                             "the restored draft hit the disk before the save")
+            page.keyboard.press("Control+s")
+            expect(self.badge(page)).to_contain_text("Saved")
+            self.assertEqual((root / "Alpha.md").read_text(encoding="utf-8"),
+                             "alpha body\nDRAFT TEXT\n",
+                             "the restored draft never reached the disk")
+            self.assertEqual(self.server.call("journal_list", {}), [],
+                             "the journal entry survived the save that landed its bytes")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+    def test_discarding_the_draft_leaves_the_note_as_it_is(self):
+        def body(page, root, expect):
+            self.server.call("journal_save", {
+                "path": str(root / "Alpha.md"), "content": "draft that is not on disk\n",
+                "message": "draft kept while you type",
+            })
+            self.jump(page, "Alpha")
+            expect(page.locator("#modal-title")).to_have_text("Kept draft")
+            page.locator("#modal button", has_text="Discard the draft").click()
+            self.expect_text(page, "alpha body\n")
+            expect(self.badge(page)).to_have_text("Opened")
+            self.assertEqual(self.server.call("journal_list", {}), [],
+                             "the discarded draft is still in the journal")
+            self.assertFalse((root / ".zephyr-journal" / "Alpha.md.zjournal").exists(),
+                             "the journal file survived the discard")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+    def test_escape_leaves_the_draft_for_another_day(self):
+        def body(page, root, expect):
+            self.server.call("journal_save", {
+                "path": str(root / "Alpha.md"), "content": "draft that is not on disk\n",
+                "message": "draft kept while you type",
+            })
+            self.jump(page, "Alpha")
+            expect(page.locator("#modal-title")).to_have_text("Kept draft")
+            page.keyboard.press("Escape")
+            expect(page.locator("#modal")).to_be_hidden()
+            self.expect_text(page, "alpha body\n")
+            self.assertEqual(len(self.server.call("journal_list", {})), 1,
+                             "an Escape threw the draft away")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+
 class BoardHidesNoteTest(BrowserHarness):
     def test_opening_a_note_leaves_the_board(self):
         # B118: clicking a card loaded the note behind the board, which stayed

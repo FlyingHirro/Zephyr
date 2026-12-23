@@ -74,6 +74,7 @@ async function adoptVault(chosen) {
     state.folders = [];
     state.selFolder = '';
     database.reset();              // a new vault gets a fresh try, even after a failure
+    dismissedDrafts.clear();       // a new vault gets its own draft questions
     state.tagFilter = null;
     state.tasksShown = LIST_PAGE;
     board.reset();
@@ -525,6 +526,16 @@ async function navigate(path) {
         type === 'canvas'
             ? { type: 'canvas', revision: read.revision, read_only: read.read_only, problems: read.problems }
             : { type: 'note', revision: read.revision, eol: read.eol, final_newline: read.final_newline });
+    // B98 follow-up (Hiro's test): the journal kept the draft, but nothing
+    // brought it back — the text sat in .zephyr-journal/ until someone found
+    // it under Settings. A kept draft now meets the note at the door:
+    // restore puts it back as unsaved text, discard throws it away, Escape
+    // leaves it for another day. There is no automatic winner — the same
+    // rule resolveJournal follows.
+    if (type === 'note' && !dismissedDrafts.has(path)) {
+        const draft = await keptDraftOf(path, read.content);
+        if (draft) await offerKeptDraft(path, session, draft);
+    }
     applyDocument(path, session);
     return true;
 }
@@ -602,6 +613,47 @@ async function createNote(name, content, dest) {
         // continues the body instead of unmaking the title.
         if (state.file === path) editor.selectionStart = editor.selectionEnd = editor.value.length;
     } catch (e) { fail(e); }
+}
+
+// B98 follow-up: the draft the journal kept for a path, when it differs from
+// what is on disk. A quiet read: no vault, no entry, or an entry that matches
+// the disk all mean "nothing to offer".
+async function keptDraftOf(path, diskContent) {
+    try {
+        const entry = await invoke('journal_read', { path });
+        if (!entry || entry.content === diskContent) return null;
+        return entry;
+    } catch (_) { return null; }
+}
+
+// Escape means "not now": the note opens as it is on disk and the draft stays
+// in the journal (and under Settings) until the person answers. The set is per
+// run and per vault, so a dismissed draft does not nag on every open.
+const dismissedDrafts = new Set();
+
+async function offerKeptDraft(path, session, entry) {
+    const body = el('div', undefined,
+        `Zephyr kept an unsaved draft of this note while you were typing ` +
+        `(${entry.message} · ${new Date(entry.saved_ms).toLocaleString()}). ` +
+        `The note opens as it is on disk; restoring puts the draft back in ` +
+        `the editor as unsaved text.`);
+    const action = await modalChoice('Kept draft', body, [
+        { kind: 'restore', label: 'Restore into the editor' },
+        { kind: 'discard', label: 'Discard the draft', danger: true },
+    ]);
+    if (action && action.kind === 'restore') {
+        // The draft becomes the buffer: one edit's worth of dirty state, so
+        // the save badge, the close guard and the save gate all treat it as
+        // the unsaved work it is. A file that changed since the draft was
+        // kept raises the ordinary conflict on the next sync — no silent win.
+        docs.touch(session, entry.content);
+        notice('Draft restored — Ctrl+S keeps it');
+    } else if (action && action.kind === 'discard') {
+        await invoke('journal_discard', { path }).catch(() => {});
+        notice('Kept draft discarded');
+    } else {
+        dismissedDrafts.add(path);
+    }
 }
 
 // B117: after a navigation that started from a dialog or the switcher, the
