@@ -227,7 +227,16 @@ function armAutosave(session, fn, ms) {
 /// "Throw the draft away", decided by the user: the draft is dropped, the session
 // stays open and savable. Closing a session is not a way to discard a draft - it
 // would leave an editable editor with nothing behind it.
-function discard(session) {
+//
+// B100: a discard must not keep the outside revision as "the one Zephyr read".
+// A conflict overwrites diskRevision with the unverified outside version, so a
+// discard that kept it would let the next save match that number and replace the
+// outside version silently. With a transport, the file is read again and adopted:
+// the buffer and the believed revision both become what the disk holds. Without
+// one the reset is synchronous and the revision stays as it was (the backend's
+// own check still guards it); when the re-read fails, no revision is kept at all,
+// so the next save resolves the disk state first instead of trusting a number.
+async function discard(session, transport) {
   if (!session) return null;
   clearFlush(session);
   // "Throw it away" means the draft is gone: the buffer goes back to the version
@@ -240,6 +249,25 @@ function discard(session) {
   session.savedAt = null;
   session.lastError = null;
   session.conflictRevision = null;
+  if (!transport || !transport.read) return session;
+  let read = null;
+  try { read = await transport.read({ path: session.path }); } catch (_) { read = null; }
+  if (!read) {
+    session.diskRevision = null;
+    session.diskContent = null;
+    return session;
+  }
+  // Bytes typed while the disk was being read are newer than anything this
+  // response describes: they stay, and the document goes back to conflict
+  // resolution instead of being overwritten by the version that arrived.
+  const live = current(session.path);
+  if (!live || live !== session) return session;
+  session.content = session.type === 'canvas' ? read.doc : read.content;
+  session.snapshot = session.content;
+  session.savedEdits = session.edits;
+  session.diskRevision = read.revision != null ? String(read.revision) : null;
+  session.eol = read.eol || session.eol;
+  if (read.final_newline !== undefined) session.finalNewline = !!read.final_newline;
   return session;
 }
 
