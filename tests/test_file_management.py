@@ -217,6 +217,26 @@ class TreeMenuTest(DragHelper):
 
         self.run_page(self.FILES, body)
 
+    def test_the_menu_sizes_to_its_content_not_the_window(self):
+        # Hiro's test: right-clicking a tree row stretched the box from the
+        # click point to the window's right edge. `.actions-menu` sets
+        # `right: 12px` further down the sheet than the `.tree-menu` reset —
+        # same specificity, later wins — so `left` (set inline at the click)
+        # and `right` both applied, and the box filled the space between.
+        def body(page, root, expect):
+            page.locator('.tree-item:has(.tree-name:text-is("Beta"))').click(button="right")
+            menu = page.locator(".tree-menu")
+            expect(menu).to_be_visible()
+            box = menu.bounding_box()
+            viewport = page.viewport_size
+            self.assertIsNotNone(box)
+            self.assertLess(box["width"], 320,
+                            f"the menu stretched to {box['width']}px — it sizes to its items, not the window")
+            self.assertLess(box["x"] + box["width"], viewport["width"] - 100,
+                            "the menu reaches for the window's right edge")
+
+        self.run_page(self.FILES, body)
+
 
 if __name__ == "__main__":
     unittest.main()
