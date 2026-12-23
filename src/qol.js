@@ -612,14 +612,14 @@ const GRAPH_PALETTES = {
 // Keys mirror canvas.js's DEFAULT_THEME, so no dark colour leaks through.
 const CANVAS_PALETTES = {
     void: {
-        bg: '#04060a', grid: 'rgba(200, 213, 224, 0.06)', fill: 'rgba(200, 213, 224, 0.05)',
+        bg: '#04060a', grid: 'rgba(200, 213, 224, 0.2)', fill: 'rgba(200, 213, 224, 0.05)',
         stroke: 'rgba(127, 146, 164, 0.55)', text: '#c8d5e0', linkText: '#8fe3d4',
         sel: '#4fd6bd', selFill: 'rgba(79, 214, 189, 0.13)', hover: 'rgba(242, 183, 107, 0.6)',
         handle: '#7f92a4', handleHover: '#f2b76b',
         edge: 'rgba(127, 146, 164, 0.5)', edgeLit: '#8fe3d4', label: '#7f92a4', connect: '#f2b76b'
     },
     light: {
-        bg: '#f7f8fa', grid: 'rgba(29, 36, 44, 0.07)', fill: 'rgba(29, 36, 44, 0.04)',
+        bg: '#f7f8fa', grid: 'rgba(29, 36, 44, 0.18)', fill: 'rgba(29, 36, 44, 0.04)',
         stroke: 'rgba(29, 36, 44, 0.35)', text: '#1d242c', linkText: '#197363',
         sel: '#197363', selFill: 'rgba(25, 115, 99, 0.12)', hover: 'rgba(138, 93, 36, 0.6)',
         handle: '#475462', handleHover: '#8a5d24',
