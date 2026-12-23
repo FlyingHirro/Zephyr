@@ -14,7 +14,7 @@ import * as Q from '../qol.js';
  *   baseName: (path: string) => string,
  *   barExtras: () => HTMLElement[],
  *   onOpen: (task: object) => void,
- *   onMove: (path: string, line: number, column: string) => Promise<void>,
+ *   onMove: (path: string, line: number, column: string, text: string) => Promise<void>,
  *   page: number,
  * }} deps
  */
@@ -86,8 +86,12 @@ function create(boardView, deps) {
                 cellEl.classList.remove('drop-on');
                 const path = ev.dataTransfer.getData('text/plain');
                 const line = Number(ev.dataTransfer.getData('text/zephyr-line') || 0);
+                // B103: the card's own text travels with the drag. A line number
+                // alone can name a different task after an outside edit moved
+                // things under the drag; the drop resolves by text, not by line.
+                const text = ev.dataTransfer.getData('text/zephyr-text');
                 if (!path || !line) return;
-                await deps.onMove(path, line, col.id);
+                await deps.onMove(path, line, col.id, text);
             });
             grid.appendChild(cellEl);
         }
@@ -128,6 +132,7 @@ function create(boardView, deps) {
         card.addEventListener('dragstart', (ev) => {
             ev.dataTransfer.setData('text/plain', t.file);
             ev.dataTransfer.setData('text/zephyr-line', String(t.line));
+            ev.dataTransfer.setData('text/zephyr-text', t.text || '');
             ev.dataTransfer.effectAllowed = 'move';
             card.classList.add('picked');
         });

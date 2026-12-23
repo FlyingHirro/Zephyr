@@ -229,8 +229,12 @@ function renderBoard() { board.render(state.index, todayIso()); }
 // The card stays where it was when the edit does not land.
 // The rules live in Q.boardMove, once: each column sets the box and the date
 // together, and a card dropped back into its own column changes nothing.
-async function moveTask(path, line, colId) {
-    const t = (state.index && state.index.tasks || []).find(x => x.file === path && x.line === line);
+// B103: the drop carries the card's own text. A line number alone can name a
+// different task after an outside edit moved things under the drag: resolve by
+// the text first (Q.taskForDrop), and the backend's expectedText check is the
+// last line of the same rule. A card whose text matches nothing is stale.
+async function moveTask(path, line, colId, text) {
+    const t = Q.taskForDrop((state.index && state.index.tasks) || [], path, line, text);
     if (!t) { notice('That card no longer matches the file'); await refresh(true); return; }
     const move = Q.boardMove(t, colId, todayIso());
     if (!move) { notice('Already in that column — nothing changed'); return; }
@@ -251,7 +255,7 @@ function setup() {
         el, chipButton, baseName,
         barExtras: () => [wideChip()],
         onOpen: (t) => navigate(t.file).then((ok) => { if (ok) scrollEditorToLine(t.line, true); }),
-        onMove: (path, line, column) => moveTask(path, line, column),
+        onMove: (path, line, column, text) => moveTask(path, line, column, text),
         page: LIST_PAGE,
     });
 }
