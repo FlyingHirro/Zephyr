@@ -126,6 +126,26 @@ class FocusAfterOpenTest(BrowserHarness):
 
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
+    def test_the_caret_lands_after_the_auto_title(self):
+        # B117 follow-up (Hiro's manual test): the new note carries its name
+        # as a title, but the caret sat at position 0 — typing landed before
+        # the title. It belongs after the title block, so typing continues
+        # the body instead of unmaking the title.
+        def body(page, root, expect):
+            expect(page.locator("#vault-stats")).to_contain_text("notes")
+            page.keyboard.press("Control+n")
+            expect(page.locator("#modal-title")).to_have_text("New note")
+            page.fill("#modal-body input", "Typed")
+            page.keyboard.press("Enter")
+            expect(page.locator("#current-file")).to_have_text("Typed")
+            page.keyboard.type("HELLO")
+            text = page.evaluate(self.EDITOR_TEXT)
+            self.assertTrue(text.startswith("# Typed"),
+                            f"typing landed before the auto-title: {text!r}")
+            self.assertIn("HELLO", text, "the keystrokes went nowhere")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
     def test_typing_after_the_quick_switcher_lands_in_the_note(self):
         def body(page, root, expect):
             self.jump(page, "Alpha")
