@@ -28,7 +28,7 @@ This file is for people working on Zephyr. It covers how the app is put together
 
 - **Local-first.** Notes are plain `.md` files on disk. There is no database and no cloud.
 - **No bloat.** If a feature needs a large dependency or a big jump in memory, it is dropped. There is no plugin system. The Rust side depends on Tauri plus three small crates: `notify` (the vault watcher), `rayon` (graph physics) and `yaml-rust2` (frontmatter, without its optional encoding support). The frontend's one runtime dependency is the editor, CodeMirror 6, shipped as a single prebuilt module (`src/vendor/cm6.js`, 310 KiB minified) so the app keeps no build step. The preview's Markdown, Mermaid and LaTeX are small home-grown subsets.
-- **No Electron.** The UI runs in the system WebView: WebKitGTK on Linux, WKWebView on macOS, WebView2 on Windows. Node only runs the tests and never ships.
+- **No Electron.** The UI runs in the system WebView: WebKitGTK on Linux, WebView2 on Windows. Node only runs the tests and never ships.
 - **Notes are untrusted input.** See [Security model](#security-model).
 
 ## Data integrity
@@ -208,7 +208,7 @@ You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be
 ```bash
 cd src-tauri && cargo tauri dev        # run in dev mode
 cd src-tauri && cargo tauri build      # release build and bundles
-./Zephyr.sh                            # rebuild and launch (Linux/macOS); Zephyr.bat on Windows
+./Zephyr.sh                            # rebuild and launch (Linux); Zephyr.bat on Windows
 ./Zephyr.sh --install                  # Linux: app-menu entry plus zephyr/zephyr-cli on PATH
 ```
 
@@ -231,13 +231,13 @@ Never point the server at `examples/vault`: anything that touches the editor aut
 
 ### Real-WebView self-test
 
-The browser suites run the page in Chromium, which is not the WebView users get. `cargo build --features webview-selftest --bin zephyr` builds the app with `tests/webview/selftest.js` injected into its own WebView (`src-tauri/src/selftest.rs`). The script opens a vault, opens a note, types into CodeMirror, waits for the autosave on disk, makes an outside change and checks the conflict dialog and its overwrite, renders the preview, drags a card across the board, and fails on any error, unhandled rejection or CSP violation the engine reports. A page script cannot make a real drag: a synthetic `DragEvent` skips the platform's own drag loop, which is where WebView2 broke the board (B68, `dragDropEnabled: false` is the fix). So for that step the app prints where to drag in screen pixels and the test driver moves the real mouse. It does so on Windows; on Linux and macOS the step reports itself skipped, and the drop logic is covered in Chromium. The app prints each step and exits 0 or 1. The only other difference from the shipped app: `open_vault` takes `ZEPHYR_SELFTEST_VAULT` instead of the folder picker. Releases never build the feature.
+The browser suites run the page in Chromium, which is not the WebView users get. `cargo build --features webview-selftest --bin zephyr` builds the app with `tests/webview/selftest.js` injected into its own WebView (`src-tauri/src/selftest.rs`). The script opens a vault, opens a note, types into CodeMirror, waits for the autosave on disk, makes an outside change and checks the conflict dialog and its overwrite, renders the preview, drags a card across the board, and fails on any error, unhandled rejection or CSP violation the engine reports. A page script cannot make a real drag: a synthetic `DragEvent` skips the platform's own drag loop, which is where WebView2 broke the board (B68, `dragDropEnabled: false` is the fix). So for that step the app prints where to drag in screen pixels and the test driver moves the real mouse. It does so on Windows; on Linux the step reports itself skipped, and the drop logic is covered in Chromium. The app prints each step and exits 0 or 1. The only other difference from the shipped app: `open_vault` takes `ZEPHYR_SELFTEST_VAULT` instead of the folder picker. Releases never build the feature.
 
 ```bash
 ZEPHYR_WEBVIEW_SELFTEST=1 python -m unittest discover -s tests -p test_webview_selftest.py   # opens a window
 ```
 
-CI runs it on Linux (WebKitGTK, under Xvfb), Windows (WebView2) and macOS (WKWebView).
+CI runs it on Linux (WebKitGTK, under Xvfb) and Windows (WebView2).
 
 ### Test suites
 
@@ -256,7 +256,7 @@ The frontend's types are JSDoc, checked by TypeScript through `jsconfig.json` (`
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, or the system `cc` elsewhere. `cargo check --all-targets` type-checks without linking.
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests, `tsc --noEmit` and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux, Windows and macOS are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests, `tsc --noEmit` and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux and Windows are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
 ## Performance
 
