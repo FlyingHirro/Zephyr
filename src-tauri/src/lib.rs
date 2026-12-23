@@ -99,6 +99,7 @@ pub fn run() {
 pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         open_vault,
+        reopen_last_vault,
         open_external,
         close_window,
         list_dir,

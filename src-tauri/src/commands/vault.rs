@@ -2,6 +2,7 @@
 //! metadata, and opening web links.
 
 use crate::*;
+use tauri::Manager;
 
 /// Shows the native folder picker and makes the chosen folder the vault.
 /// The picker runs here, not in the page, so the page cannot name a vault
@@ -15,10 +16,57 @@ pub async fn open_vault<R: tauri::Runtime>(
     if let Some(dir) = crate::selftest::vault() {
         return set_vault(&state, &dir).map(Some);
     }
-    let Some(picked) = app.dialog().file().set_title("Choose your notes folder").blocking_pick_folder() else {
+    // B101: the picker belongs to the window. An ownerless dialog let the
+    // window keep typing behind it, and the switch then dropped those drafts.
+    let mut picker = app.dialog().file().set_title("Choose your notes folder");
+    if let Some(window) = app.webview_windows().get("main") {
+        picker = picker.set_parent(window);
+    }
+    let Some(picked) = picker.blocking_pick_folder() else {
         return Ok(None);
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
+    let answer = set_vault(&state, &path)?;
+    // B115: remember the pick for the next launch. A failure here is not
+    // fatal — the vault is open; only the next launch will not find it.
+    if let Ok(dir) = app.path().app_config_dir() {
+        let _ = save_last_vault(&dir, &path);
+    }
+    Ok(Some(answer))
+}
+
+/// The file that remembers the last vault (B115), inside the app's config
+/// directory. The page never names a vault: the backend writes the path when
+/// the user picks one and reads it back at startup.
+fn last_vault_file(config: &Path) -> PathBuf {
+    config.join("zephyr.json")
+}
+
+pub(crate) fn save_last_vault(config: &Path, path: &Path) -> Result<(), String> {
+    fs::create_dir_all(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let body = serde_json::json!({ "last_vault": path.to_string_lossy() }).to_string();
+    fs::write(last_vault_file(config), body).map_err(|e| format!("{}: {e}", last_vault_file(config).display()))
+}
+
+pub(crate) fn load_last_vault(config: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(last_vault_file(config)).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("last_vault")?.as_str().map(PathBuf::from)
+}
+
+/// B115: reopen the vault the app remembered. The page asks without naming
+/// anything; a missing, corrupt or gone folder answers None and the app waits
+/// for the picker.
+#[tauri::command]
+pub async fn reopen_last_vault<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let Ok(dir) = app.path().app_config_dir() else { return Ok(None) };
+    let Some(path) = load_last_vault(&dir) else { return Ok(None) };
+    if !path.is_dir() {
+        return Ok(None);
+    }
     set_vault(&state, &path).map(Some)
 }
 

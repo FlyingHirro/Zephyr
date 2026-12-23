@@ -59,6 +59,9 @@ struct DevServer {
     src: PathBuf,
     csp: String,
     vault: Mutex<PathBuf>,
+    /// B115: what `reopen_last_vault` answers. Nothing is remembered unless a
+    /// test says so, so the browser suites keep their empty start.
+    last_vault: Mutex<Option<PathBuf>>,
     faults: Mutex<Faults>,
     counters: Mutex<Counters>,
     /// One command at a time, as the app's main thread runs them.
@@ -181,6 +184,15 @@ impl DevServer {
             // the page asks for open_vault, as in the app.
             "harness_vault" => {
                 *self.vault.lock().unwrap() = PathBuf::from(text("root"));
+                Ok(serde_json::Value::from(text("root")))
+            }
+            // B115: the remembered vault, as the real command answers it.
+            "reopen_last_vault" => Ok(match self.last_vault.lock().unwrap().clone() {
+                Some(path) => serde_json::Value::from(path.to_string_lossy().to_string()),
+                None => serde_json::Value::Null,
+            }),
+            "harness_last_vault" => {
+                *self.last_vault.lock().unwrap() = Some(PathBuf::from(text("root")));
                 Ok(serde_json::Value::from(text("root")))
             }
             "harness_state" => Ok(self.report(&state)),
@@ -504,6 +516,7 @@ pub fn main() -> Result<(), String> {
         src,
         csp,
         vault: Mutex::new(vault),
+        last_vault: Mutex::new(None),
         faults: Mutex::new(Faults::default()),
         counters: Mutex::new(Counters::default()),
         gate: Mutex::new(()),

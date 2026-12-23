@@ -14,6 +14,7 @@ mod metadata;
 mod perf;
 mod storage;
 mod tasks;
+mod vaultconfig;
 mod watcher;
 
 fn temp_vault(tag: &str) -> PathBuf {
