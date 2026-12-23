@@ -1051,6 +1051,18 @@ function boardMove(t, column, today) {
     }
 }
 
+// B103: which task a dropped card means. The drag carries the card's own text;
+// a line number alone can name a different task after an outside edit moved
+// things under the drag, so the text resolves first and the line is only a
+// fallback for a card with no text to carry. Text that matches nothing is
+// stale — not a guess at whatever now sits at that line.
+function taskForDrop(tasks, path, line, text) {
+    if (typeof text === 'string' && text !== '') {
+        return (tasks || []).find((t) => t.file === path && (t.text || '') === text) || null;
+    }
+    return (tasks || []).find((t) => t.file === path && t.line === line) || null;
+}
+
 function kanbanColumns(tasks, today) {
     const cols = { overdue: [], today: [], upcoming: [], backlog: [], done: [] };
     for (const t of tasks || []) cols[kanbanColumnOf(t, today)].push(t);
@@ -1102,4 +1114,4 @@ export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, f
     loadSession, readingTime, folderColors, setFolderColor, clearFolderColor, resetFolderColors,
     tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR, META_NAME_KEY,
     metaValue, metaSort, metaFilter, metaColumns, vaultFolders, KANBAN_COLUMNS, dueDate, taskLabel, validDate,
-    daySlice, kanbanColumns, kanbanColumnOf, boardMove, localDate, addDays };
+    daySlice, kanbanColumns, kanbanColumnOf, boardMove, taskForDrop, localDate, addDays };

@@ -1114,3 +1114,26 @@ const linkFixture = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/li
     assert.equal(c.size, 0);
   });
 }
+
+// ---------- B103: which task a dropped card means ----------
+// The bug: a drop trusted the old line number. A line added above the task
+// outside Zephyr moved it, the board redrew, and the drop ticked whatever now
+// sat at that line. The fix: the drag carries the card's own text, and the
+// drop resolves by text first — a line number is only a fallback for a card
+// that has no text to carry.
+
+const dropTasks = [
+  { file: '/v/A.md', line: 3, text: 'delete the backups', done: false },
+  { file: '/v/A.md', line: 7, text: 'pay rent', done: false },
+  { file: '/v/B.md', line: 7, text: 'pay rent', done: false }
+];
+check('B103 the carried text wins over a stale line number',
+  Q.taskForDrop(dropTasks, '/v/A.md', 3, 'pay rent').line === 7);
+check('B103 text that matches nothing is stale, not a guess',
+  Q.taskForDrop(dropTasks, '/v/A.md', 3, 'pay the electric bill') === null);
+check('B103 a card without text falls back to the line',
+  Q.taskForDrop(dropTasks, '/v/A.md', 3, '').line === 3);
+check('B103 the fallback never leaves the file',
+  Q.taskForDrop(dropTasks, '/v/C.md', 3, null) === null);
+check('B103 the text match never leaves the file either',
+  Q.taskForDrop(dropTasks, '/v/C.md', 7, 'pay rent') === null);
