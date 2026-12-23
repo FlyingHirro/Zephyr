@@ -596,6 +596,11 @@ async function createNote(name, content, dest) {
         // B117: the note was created from a dialog; without the focus the
         // keystrokes that follow land on the page body and go nowhere.
         focusEditorAfterOpen();
+        // B117 follow-up (Hiro's test): the caret sat at position 0, so a
+        // note created with its name as a title took typing before the
+        // title. The caret belongs at the end of the content — typing
+        // continues the body instead of unmaking the title.
+        if (state.file === path) editor.selectionStart = editor.selectionEnd = editor.value.length;
     } catch (e) { fail(e); }
 }
 
