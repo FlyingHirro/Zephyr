@@ -681,3 +681,62 @@ for (const c of textRules.revision) {
         assert.equal(rev(c.text), c.revision);
     });
 }
+
+// ---------- B100: "Throw them away" must not disarm the disk check ----------
+// The bug: a conflict kept the outside revision as "the one Zephyr read", so
+// after a discard the next save matched it and replaced the outside version
+// silently. The fix: a discard with a transport re-reads the disk and adopts
+// it; one that cannot read it keeps no believed revision at all.
+
+test('B100 discarding after a conflict adopts the disk version', async () => {
+    docs.closeAll();
+    const files = { '/v/A.md': 'first\n' };
+    const disk = fakeDisk(files);
+    const session = docs.open('/v/A.md', 'first\n', { revision: rev('first\n') });
+    files['/v/A.md'] = 'outside edit\n';                 // changed outside Zephyr
+    docs.touch(session, 'my draft\n');
+    const clash = await docs.save(session, disk);
+    assert.equal(clash.status, 'conflict');
+    await docs.discard(session, disk);
+    assert.equal(session.content, 'outside edit\n', 'the buffer is what the disk holds');
+    assert.equal(session.diskRevision, rev('outside edit\n'), 'the believed revision is the disk one');
+    assert.equal(session.conflictRevision, null);
+    assert.equal(session.dirty, false);
+    assert.equal(session.state, 'clean');
+    assert.equal(docs.current('/v/A.md'), session, 'discarding is not closing');
+    const again = await docs.save(session, disk);
+    assert.equal(again.status, 'clean', 'there is nothing left to write');
+    assert.equal(files['/v/A.md'], 'outside edit\n', 'the outside version survived');
+    assert.equal(disk.calls.write.length, 1, 'only the conflicted attempt wrote');
+});
+
+test('B100 a discard that cannot read the disk keeps no believed revision', async () => {
+    docs.closeAll();
+    const files = { '/v/A.md': 'first\n' };
+    const disk = fakeDisk(files);
+    const session = docs.open('/v/A.md', 'first\n', {});
+    files['/v/A.md'] = 'outside edit\n';
+    docs.touch(session, 'my draft\n');
+    await docs.save(session, disk);                       // conflict
+    let reads = 0;
+    const blind = {
+        ...disk,
+        read: async (req) => { reads += 1; if (reads === 1) throw new Error('the disk is busy'); return disk.read(req); }
+    };
+    await docs.discard(session, blind);
+    assert.equal(session.diskRevision, null, 'a revision Zephyr could not verify is not one it may keep');
+    docs.touch(session, 'typed again\n');
+    const result = await docs.save(session, blind);
+    assert.equal(result.status, 'conflict', 'the next save resolves the disk first instead of replacing it');
+    assert.equal(files['/v/A.md'], 'outside edit\n');
+});
+
+test('B100 a discard without a transport still drops the draft synchronously', () => {
+    docs.closeAll();
+    const disk = fakeDisk({ 'Alpha.md': 'one\n' });
+    const session = docs.open('Alpha.md', 'one\n', {});
+    docs.touch(session, 'draft\n');
+    docs.discard(session);
+    assert.equal(session.dirty, false);
+    assert.equal(session.content, 'one\n');
+});
