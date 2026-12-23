@@ -64,13 +64,13 @@ fn relevance(prev: &VaultIndex, root: &Path, path: &Path) -> Relevance {
 
 /// Whether the disk holds a file spelt exactly like this. On a disk that ignores
 /// case, `beta.md` opens `Beta.md`; the scan lists `Beta.md`, and so must we.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "windows")]
 fn spelt_exactly(path: &Path) -> bool {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
     fs::read_dir(dir).map(|it| it.filter_map(|e| e.ok()).any(|e| e.file_name() == name)).unwrap_or(false)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(target_os = "windows"))]
 fn spelt_exactly(_path: &Path) -> bool {
     true
 }

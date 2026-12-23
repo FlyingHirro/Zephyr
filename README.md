@@ -3,7 +3,7 @@
 A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a folder you choose, and Zephyr adds wiki-links, a graph, tasks and a kanban board on top of them without a database, a cloud account, telemetry or Electron.
 
 > [!WARNING]
-> **Alpha.** Zephyr is a personal project, built on and actively used on Linux and Windows; the macOS build is untested. The installers are unsigned, so Windows SmartScreen and macOS Gatekeeper will warn before the first run, and each release carries a `SHA256SUMS` file to check them against. Your notes stay plain files, but **back up your notes folder** before trying it.
+> **Alpha.** Zephyr is a personal project, built on and actively used on Linux and Windows. The installers are unsigned, so Windows SmartScreen will warn before the first run, and each release carries a `SHA256SUMS` file to check them against. Your notes stay plain files, but **back up your notes folder** before trying it.
 
 ![Zephyr's editor and preview side by side](docs/screenshots/editor.png)
 
@@ -44,7 +44,7 @@ Press `Ctrl+Shift+K` in the app for the full list of commands and their shortcut
 
 ## Install
 
-Download the build for your platform from [**GitHub Releases**](https://github.com/FlyingHirro/Zephyr/releases): an `.AppImage`, `.deb` or `.rpm` for Linux, an `.msi` or `.exe` for Windows, or a `.dmg` for macOS.
+Download the build for your platform from [**GitHub Releases**](https://github.com/FlyingHirro/Zephyr/releases): an `.AppImage`, `.deb` or `.rpm` for Linux, an `.msi` or `.exe` for Windows.
 
 ### Build from source
 
@@ -55,7 +55,7 @@ cd src-tauri
 cargo tauri build          # bundles land in src-tauri/target/release/bundle/
 ```
 
-On Linux or macOS, `./Zephyr.sh` rebuilds and launches the app, and `./Zephyr.sh --install` adds it to your app menu with `zephyr` and `zephyr-cli` on your PATH. On Windows, use `Zephyr.bat`.
+On Linux, `./Zephyr.sh` rebuilds and launches the app, and `./Zephyr.sh --install` adds it to your app menu with `zephyr` and `zephyr-cli` on your PATH. On Windows, use `Zephyr.bat`.
 
 ## Command line
 

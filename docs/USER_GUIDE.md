@@ -2,8 +2,6 @@
 
 This guide starts with a short tutorial that walks you through Zephyr's main ideas in about ten minutes. After that comes a reference section for each feature, followed by a full list of keyboard shortcuts.
 
-On macOS, `Cmd` works anywhere this guide says `Ctrl`.
-
 - [Tutorial: your first ten minutes](#tutorial-your-first-ten-minutes)
 - [Vaults and files](#vaults-and-files)
 - [Writing notes](#writing-notes)
@@ -385,7 +383,7 @@ Example: quick capture from anywhere.
 zephyr-cli add "Inbox/$(date +%F-%H%M)" "Call back about the lease"
 ```
 
-To put `zephyr-cli` on your PATH on Linux or macOS, run `./Zephyr.sh --install`.
+To put `zephyr-cli` on your PATH on Linux, run `./Zephyr.sh --install`.
 
 ---
 

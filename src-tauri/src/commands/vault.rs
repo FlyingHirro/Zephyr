@@ -106,13 +106,7 @@ pub fn open_external(url: String) -> Result<(), String> {
         c.args(["url.dll,FileProtocolHandler", &url]);
         c
     };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.arg(&url);
-        c
-    };
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
         c.arg(&url);
