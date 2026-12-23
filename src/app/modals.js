@@ -29,12 +29,42 @@ function icon(use) {
     return svg;
 }
 
+// B116: keep Tab inside the dialog. Without it a keyboard user walks out of the
+// dialog into the note behind it and types there — and a dialog that cannot be
+// Tabbed through cannot be used from the keyboard at all.
+const FOCUSABLE = 'button:not([disabled]), input, textarea, select, [tabindex]:not([tabindex="-1"])';
+function trapFocus(box) {
+    const onKey = (ev) => {
+        if (ev.key !== 'Tab') return;
+        const items = Array.from(box.querySelectorAll(FOCUSABLE)).filter((n) => n.offsetParent !== null);
+        if (!items.length) { ev.preventDefault(); return; }
+        const first = items[0];
+        const last = items[items.length - 1];
+        const at = document.activeElement;
+        if (!box.contains(at)) { ev.preventDefault(); (ev.shiftKey ? last : first).focus(); }
+        else if (ev.shiftKey && at === first) { ev.preventDefault(); last.focus(); }
+        else if (!ev.shiftKey && at === last) { ev.preventDefault(); first.focus(); }
+    };
+    box.addEventListener('keydown', onKey);
+    return () => box.removeEventListener('keydown', onKey);
+}
+
+// B116: whatever had focus before the dialog opens gets it back on close, so
+// the keyboard never lands on the page body between two dialogs.
+function refocus(opener) {
+    if (opener && document.contains(opener) && typeof opener.focus === 'function') {
+        try { opener.focus(); } catch (_) { /* a node that cannot take focus is no loss */ }
+    }
+}
+
 function modal(title, bodyNode, okLabel, danger, read) {
     // One dialog at a time: a new one (a window close, say) cancels the one on
     // screen, so its caller gets null and unwinds instead of waiting forever.
     if (closeDialog) closeDialog();
     return new Promise((resolve) => {
         const box = $('modal');
+        const opener = document.activeElement;
+        const releaseTrap = trapFocus(box);
         $('modal-title').textContent = title;
         const body = $('modal-body');
         body.textContent = '';
@@ -50,6 +80,8 @@ function modal(title, bodyNode, okLabel, danger, read) {
             $('modal-ok').onclick = null;
             $('modal-cancel').onclick = null;
             closeDialog = null;
+            releaseTrap();
+            refocus(opener);
             resolve(value);
         };
         $('modal-ok').onclick = () => {
@@ -76,6 +108,10 @@ function modal(title, bodyNode, okLabel, danger, read) {
                     $('modal-ok').click();
                 });
             }
+        } else {
+            // B116: a dialog with no field still takes the focus — the safe
+            // button, so keys typed "in" the dialog act on it, not on the note.
+            ok.focus();
         }
         closeDialog = () => close(null);
     });
@@ -141,6 +177,8 @@ function modalChoice(title, bodyNode, actions) {
     if (closeDialog) closeDialog();
     return new Promise((resolve) => {
         const box = $('modal');
+        const opener = document.activeElement;
+        const releaseTrap = trapFocus(box);
         $('modal-title').textContent = title;
         const body = $('modal-body');
         body.textContent = '';
@@ -156,6 +194,8 @@ function modalChoice(title, bodyNode, actions) {
             $('modal-ok').onclick = null;
             $('modal-cancel').onclick = null;
             closeDialog = null;
+            releaseTrap();
+            refocus(opener);
             resolve(value);
         };
         actions.slice(1).forEach((action) => {
@@ -170,6 +210,9 @@ function modalChoice(title, bodyNode, actions) {
         $('modal-cancel').onclick = () => close(null);
         closeDialog = () => close(null);
         box.classList.remove('hidden');
+        // B116: the first action takes the focus, so a keyboard user can answer
+        // the dialog without a mouse and without typing into the note behind it.
+        ok.focus();
     });
 }
 

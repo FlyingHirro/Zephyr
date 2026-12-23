@@ -725,5 +725,5 @@ async function resolveJournal(session, transport, choice) {
 
 export { open, current, close, list, dirty, touch, save, overwrite, saveAll, flush, armFlush,
     clearFlush, closeAll, markMissing, markConflict, conflictFrom, discard, recreate, armAutosave,
-    compare, conflictPath, keepCopy, reload, journalDraft, journal, resolveJournal, revisionOf,
+    compare, conflictPath, keepCopy, reload, journalDraft, journalNow, journal, resolveJournal, revisionOf,
     textOf, typeOf, configure };

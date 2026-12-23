@@ -128,7 +128,11 @@ function drawSwitcher(query) {
         row.appendChild(label);
         if (hit.pinned) row.appendChild(el('span', 'pin', '●'));
         row.appendChild(el('span', 'sub', `${hit.words} words`));
-        row.onclick = () => { switcher.classList.add('hidden'); navigate(hit.path); };
+        row.onclick = () => {
+            switcher.classList.add('hidden');
+            // B117: the note takes the focus, so typing continues in it.
+            navigate(hit.path).then((ok) => { if (ok && !editor.classList.contains('hidden')) editor.focus(); });
+        };
         switcherList.appendChild(row);
     });
 }
@@ -136,7 +140,8 @@ function drawSwitcher(query) {
 function switcherEnter() {
     const hit = switcherHits[S.switcherSel];
     switcher.classList.add('hidden');
-    if (hit) navigate(hit.path);
+    // B117: the note takes the focus, so typing continues in it.
+    if (hit) navigate(hit.path).then((ok) => { if (ok && !editor.classList.contains('hidden')) editor.focus(); });
 }
 
 // ---------- templates ----------
