@@ -285,6 +285,16 @@ fn the_skill_pack_documents_every_command() {
             "a skill lists `{t}` under \"## Commands\", but the binary knows no such command or tool"
         );
     }
+
+    // The naming convention the zephyr-mcp skill claims: tools are named
+    // after their command, with `list` served as `notes`, and `mcp` has no
+    // tool. A rename or a new command fails here until the docs catch up.
+    let mut expected: Vec<String> = commands.iter().filter(|c| *c != "mcp" && *c != "list").cloned().collect();
+    expected.push("notes".to_string());
+    expected.sort();
+    let mut got = tools.clone();
+    got.sort();
+    assert_eq!(got, expected, "the tool roster drifted from the command names the skills describe");
 }
 
 fn rpc(stdin: &mut impl Write, stdout: &mut impl BufRead, msg: &Value) -> Value {
