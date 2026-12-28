@@ -17,6 +17,12 @@ pub struct SearchResult {
 }
 
 pub fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> {
+    search_in_with_limit(root, query, MAX_SEARCH_FILES)
+}
+
+/// Search with an explicit result cap: the CLI's `--limit` raises or lowers it
+/// (0.2.6 idea 6); the app keeps `MAX_SEARCH_FILES`.
+pub fn search_in_with_limit(root: &Path, query: &str, limit: usize) -> Result<Vec<SearchResult>, String> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {root:?}"));
     }
@@ -64,6 +70,6 @@ pub fn search_in(root: &Path, query: &str) -> Result<Vec<SearchResult>, String> 
         }
     }
     results.sort_by(|a, b| b.score.cmp(&a.score).then(a.name.cmp(&b.name)));
-    results.truncate(MAX_SEARCH_FILES);
+    results.truncate(limit);
     Ok(results)
 }

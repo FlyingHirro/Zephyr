@@ -23,6 +23,8 @@ pub mod cli;
 pub mod frontmatter;
 pub mod incremental;
 pub mod index;
+pub mod mcp;
+pub mod ops;
 pub mod prose;
 pub mod search;
 pub mod storage;

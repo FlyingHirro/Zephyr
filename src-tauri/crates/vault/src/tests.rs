@@ -201,15 +201,20 @@ fn an_injected_failure_preserves_the_old_bytes() {
 
 /// The CLI writes through storage, like the app: `add` is `create_at`, so it is
 /// exclusive and synced to disk the same way, and the CLI has no write path of
-/// its own that could drift from the app's.
+/// its own that could drift from the app's. The 0.2.6 ops write through
+/// `save_locked` — the app's conflict-checked save — and never by hand.
 #[test]
 fn the_cli_has_no_write_path_of_its_own() {
-    let src = include_str!("cli.rs");
-    let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
-    for own in ["OpenOptions", "fs::write", "File::create", "write_all"] {
-        assert!(!code.contains(own), "cli.rs writes by itself ({own}); go through storage");
+    let cli_src = include_str!("cli.rs");
+    let ops_src = include_str!("ops.rs");
+    for (name, src) in [("cli.rs", cli_src), ("ops.rs", ops_src)] {
+        let code = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+        for own in ["OpenOptions", "fs::write", "File::create", "write_all"] {
+            assert!(!code.contains(own), "{name} writes by itself ({own}); go through storage");
+        }
     }
-    assert!(code.contains("create_at("), "add goes through storage::create_at");
+    assert!(cli_src.contains("create_at("), "add goes through storage::create_at");
+    assert!(ops_src.contains("save_locked("), "the ops write through storage::save_locked");
 }
 
 /// tests/fixtures/graph-edges.json: a link is a relation between two notes, not a

@@ -15,6 +15,7 @@
 //! parser computed.
 
 use crate::*;
+use serde_json::{Map, Value};
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
@@ -246,4 +247,178 @@ fn fold_lines(text: &str) -> Vec<(String, FmValue)> {
             }
         })
         .collect()
+}
+
+// ---------- writing one key back (0.2.6 idea 3): the rest of the file is untouched ----------
+
+/// Where a note's frontmatter block sits, in bytes: `(open_end, close_start,
+/// close_end)` — just after the opening `---` line, the start of the closing
+/// `---` line, and just after it (where the body begins). None when the note
+/// has no frontmatter. The same rule as [`split_frontmatter`], with offsets so
+/// an edit can splice one key without touching another byte.
+pub fn frontmatter_span(content: &str) -> Option<(usize, usize, usize)> {
+    let offset = usize::from(content.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
+    let rest = &content[offset..];
+    let open_len = if rest.starts_with("---\n") {
+        4
+    } else if rest.starts_with("---\r\n") {
+        5
+    } else {
+        return None;
+    };
+    let mut cursor = offset + open_len;
+    for line in rest[open_len..].split_inclusive('\n') {
+        let bare = line.trim_end();
+        if bare == "---" || bare == "..." {
+            return Some((offset + open_len, cursor, cursor + line.len()));
+        }
+        cursor += line.len();
+    }
+    None
+}
+
+/// A value written so it reads back as exactly this string: plain when it is
+/// unambiguous, quoted when it holds `: `, `#`, quotes, control characters or
+/// leading indicators, or when it would read as a YAML keyword.
+pub fn yaml_scalar(value: &str) -> String {
+    let keyword =
+        matches!(value.to_ascii_lowercase().as_str(), "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~");
+    let plain = !value.is_empty()
+        && !keyword
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        && !value.ends_with(' ')
+        && !value.contains(": ")
+        && !value.ends_with(':')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '/' | '-' | ':'));
+    if plain {
+        return value.to_string();
+    }
+    let mut out = String::from("\"");
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The key's line inside a block, matched exactly (case as written), with its
+/// continuation lines (indented or `- item` lines under it). Returns the byte
+/// range of the whole key within `inner`, or None when the key is not there.
+fn key_block(inner: &str, key: &str) -> Option<(usize, usize)> {
+    let mut at = 0usize;
+    let mut in_key: Option<usize> = None;
+    for raw in inner.split_inclusive('\n') {
+        let top_level = !raw.starts_with([' ', '\t']);
+        let starts_at = at;
+        at += raw.len();
+        if let Some(start) = in_key {
+            // A continuation belongs to the key until a plain top-level line ends it.
+            let continues = !top_level || raw.trim_start().starts_with('-');
+            if continues {
+                continue;
+            }
+            return Some((start, starts_at));
+        }
+        if !top_level {
+            continue;
+        }
+        let body = raw.trim_end_matches(['\r', '\n']);
+        // A line with no colon is not a key: the scan goes on, it does not end.
+        if let Some((k, _)) = body.split_once(':') {
+            if k.trim() == key {
+                in_key = Some(starts_at);
+            }
+        }
+    }
+    in_key.map(|start| (start, inner.len()))
+}
+
+/// `set-prop`: one key's line replaced (or added at the end of the block, or a
+/// block opened around a note that has none). Every other byte of the file —
+/// the other keys, the body, the line endings — stays as it was.
+pub fn set_frontmatter_key(content: &str, key: &str, value: &str) -> Result<String, String> {
+    if key.trim().is_empty() || key.contains(':') || key.contains('\n') {
+        return Err(format!("Not a usable key: {key:?}"));
+    }
+    let line = format!("{}: {}", key.trim(), yaml_scalar(value));
+    let Some((open_end, close_start, _)) = frontmatter_span(content) else {
+        // No block yet: open one around the whole note.
+        return Ok(format!("---\n{line}\n---\n{content}"));
+    };
+    let inner = &content[open_end..close_start];
+    let eol = if inner.contains("\r\n") { "\r\n" } else { "\n" };
+    match key_block(inner, key.trim()) {
+        Some((start, end)) => {
+            // Replace the key's lines with the one new line, keeping the block's
+            // line-ending shape.
+            let mut out = String::with_capacity(content.len());
+            out.push_str(&content[..open_end + start]);
+            out.push_str(&line);
+            out.push_str(eol);
+            out.push_str(&content[open_end + end..]);
+            Ok(out)
+        }
+        None => {
+            // The key is new: it goes at the end of the block, before the closing `---`.
+            let mut out = String::with_capacity(content.len() + line.len() + 2);
+            out.push_str(&content[..close_start]);
+            out.push_str(&line);
+            out.push_str(eol);
+            out.push_str(&content[close_start..]);
+            Ok(out)
+        }
+    }
+}
+
+/// `rm-prop`: the key's line and its continuations go; returns the new content
+/// and whether the key was there at all.
+pub fn remove_frontmatter_key(content: &str, key: &str) -> Result<(String, bool), String> {
+    if key.trim().is_empty() || key.contains(':') || key.contains('\n') {
+        return Err(format!("Not a usable key: {key:?}"));
+    }
+    let Some((open_end, close_start, _)) = frontmatter_span(content) else {
+        return Ok((content.to_string(), false));
+    };
+    let inner = &content[open_end..close_start];
+    let Some((start, end)) = key_block(inner, key.trim()) else {
+        return Ok((content.to_string(), false));
+    };
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..open_end + start]);
+    out.push_str(&content[open_end + end..]);
+    Ok((out, true))
+}
+
+/// A frontmatter value as JSON: text a string, a list an array, a map an object.
+/// Every scalar is a string, which is what the reader itself keeps.
+pub fn fm_to_json(value: &FmValue) -> Value {
+    match value {
+        FmValue::Text(text) => Value::String(text.clone()),
+        FmValue::List(items) => Value::Array(items.iter().map(fm_to_json).collect()),
+        FmValue::Map(pairs) => {
+            let mut map = Map::new();
+            for (key, value) in pairs {
+                map.insert(key.clone(), fm_to_json(value));
+            }
+            Value::Object(map)
+        }
+    }
+}
+
+/// The frontmatter as one JSON object, keys as written. A note without a
+/// frontmatter block reads as `{}` with `yaml: false`.
+pub fn frontmatter_json(text: &str) -> (bool, Value) {
+    let fm = read_frontmatter(text);
+    let mut map = Map::new();
+    for (key, value) in &fm.entries {
+        map.insert(key.clone(), fm_to_json(value));
+    }
+    (fm.yaml, Value::Object(map))
 }

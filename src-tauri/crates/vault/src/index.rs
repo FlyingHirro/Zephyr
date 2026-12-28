@@ -66,6 +66,14 @@ pub fn extract_links(content: &str) -> Vec<String> {
 
 /// ATX headings in a note's prose, as written (code spans in them included).
 pub fn extract_headings(content: &str) -> Vec<String> {
+    extract_headings_numbered(content).into_iter().map(|(_, _, text)| text).take(64).collect()
+}
+
+/// ATX headings with their 1-based line and heading level: `(line, hashes, text)`,
+/// the same rule as [`extract_headings`], for the CLI's `outline`, which an agent
+/// uses to aim a later surgical edit. Capped higher than `headings` (which feeds
+/// the app): an outline is meant to be read whole.
+pub fn extract_headings_numbered(content: &str) -> Vec<(usize, usize, String)> {
     prose_lines(content)
         .filter_map(|line| {
             let trimmed = line.raw.trim_start();
@@ -80,9 +88,9 @@ pub fn extract_headings(content: &str) -> Vec<String> {
                 return None;
             }
             let text = rest.trim();
-            (!text.is_empty()).then(|| text.to_string())
+            (!text.is_empty()).then(|| (line.number, hashes, text.to_string()))
         })
-        .take(64)
+        .take(256)
         .collect()
 }
 
