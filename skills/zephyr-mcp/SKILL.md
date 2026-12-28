@@ -28,10 +28,11 @@ an `instructions` field — the server's own one-paragraph manual.
 
 ## Conventions
 
-- The roster is the protocol's, not this file's: ask `tools/list`. 25 tools
-  named `zephyr_<command>` — one rename: `list` is served as `zephyr_notes`.
-- Arguments are the command's own: `note`, `text`, `line`, `key`, `value`,
-  `folder`, `limit`. `zephyr_task` takes `done: true|false`, not the flags.
+- The roster is the protocol's, not this file's: ask `tools/list`. 25 tools,
+  named after their command — one rename: `list` is served as `notes`.
+- Arguments come from each tool's `inputSchema` — `note`, `text`, `query`,
+  `line`, `new`, `folder`, `key`, `value`, `done`, `tag`, `limit`. `task`
+  takes `done: true|false`, not the CLI's `--done|--open` flags.
 - A write whose note changed on disk answers `isError: true` with
   `status "conflict"` in the text — re-read and retry, like the CLI's exit 3.
 - Notifications (no `id`) get no response; `ping` answers `{}`.
