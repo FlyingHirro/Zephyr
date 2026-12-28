@@ -131,7 +131,7 @@ fn handle(line: &str, vault: &str) -> Option<Value> {
                     "protocolVersion": params.and_then(|p| p.get("protocolVersion")).and_then(Value::as_str).unwrap_or(PROTOCOL),
                     "capabilities": { "tools": { "listChanged": false } },
                     "serverInfo": { "name": "zephyr-cli", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "A Zephyr vault as tools. A note is named by its name (Alpha), a vault path (Projects/Alpha) or a full path inside the vault. Writes refuse a note that changed on disk: the result then carries status \"conflict\"."
+                    "instructions": "A Zephyr vault as tools. A note is named by its name (Alpha), a vault path (Projects/Alpha) or a full path inside the vault. Writes refuse a note that changed on disk: the result then carries status \"conflict\". The full agent manual ships in the repo: the skills/ pack (zephyr-vault, zephyr-vault-writing, zephyr-mcp)."
                 }
             }))
         }

@@ -195,6 +195,98 @@ fn mcp_accepts_the_vault_before_the_command() {
     assert!(child.wait().unwrap().success());
 }
 
+#[test]
+fn the_skill_pack_documents_every_command() {
+    // The agent skills ship with the product (skills/, D29). Docs that drift
+    // from the binary rot silently; this is the pin: every command the binary
+    // answers is documented in the pack, and every command a skill lists
+    // under "## Commands" exists (as a command or an MCP tool).
+    let skills = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../skills");
+    assert!(skills.is_dir(), "the skills pack ships with the repo");
+
+    // The binary's own commands, from its help text: two-space-indented lines
+    // whose first token is a lowercase word (options start with '-').
+    let help = bin().arg("--help").output().expect("--help runs");
+    assert!(help.status.success());
+    let usage = String::from_utf8(help.stdout).unwrap();
+    let mut commands: Vec<String> = Vec::new();
+    for line in usage.lines() {
+        let Some(rest) = line.strip_prefix("  ") else { continue };
+        let token: String = rest.chars().take_while(|c| *c != ' ' && *c != '[').collect();
+        if !token.is_empty() && !token.starts_with('-') && token.chars().all(|c| c.is_ascii_lowercase() || c == '-') {
+            commands.push(token);
+        }
+    }
+    assert!(commands.contains(&"list".to_string()));
+    assert!(commands.contains(&"mcp".to_string()));
+
+    // The pack: every markdown file in every skill dir.
+    let mut pack = String::new();
+    let mut listed: Vec<String> = Vec::new();
+    let mut dirs: Vec<_> = std::fs::read_dir(&skills)
+        .expect("the skills dir reads")
+        .map(|e| e.expect("a skill dir entry").path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    for dir in dirs {
+        for entry in std::fs::read_dir(&dir).expect("a skill dir reads") {
+            let path = entry.expect("a skill file entry").path();
+            if path.extension().map(|e| e == "md").unwrap_or(false) {
+                let text = std::fs::read_to_string(&path).expect("a skill reads as utf-8");
+                pack.push_str(&text);
+                let mut in_commands = false;
+                for line in text.lines() {
+                    if line.starts_with("## ") {
+                        in_commands = line == "## Commands";
+                        continue;
+                    }
+                    if in_commands && line.starts_with("- `") {
+                        let token: String =
+                            line[3..].chars().take_while(|c| c.is_ascii_lowercase() || *c == '-').collect();
+                        listed.push(token);
+                    }
+                }
+            }
+        }
+    }
+
+    for c in &commands {
+        let documented = pack.contains(&format!("`{c}`")) || pack.contains(&format!("`{c} "));
+        assert!(documented, "the skill pack documents no `{c}` — the binary and the docs drifted");
+    }
+
+    // The MCP roster, from the binary itself: listed names must be commands or tools.
+    let v = throwaway("skills", &[("Alpha.md", "# Alpha\n")]);
+    let mut child = bin()
+        .args(["mcp", "--vault", v.0.to_string_lossy().as_ref()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the binary spawns");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let resp = rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+    drop(stdin);
+    let _ = child.wait();
+    let mut tools: Vec<String> = Vec::new();
+    if let Some(arr) = resp["result"]["tools"].as_array() {
+        for t in arr {
+            if let Some(n) = t["name"].as_str() {
+                tools.push(n.to_string());
+            }
+        }
+    }
+    assert!(!listed.is_empty(), "the skills document commands under \"## Commands\"");
+    for t in &listed {
+        assert!(
+            commands.contains(t) || tools.contains(t),
+            "a skill lists `{t}` under \"## Commands\", but the binary knows no such command or tool"
+        );
+    }
+}
+
 fn rpc(stdin: &mut impl Write, stdout: &mut impl BufRead, msg: &Value) -> Value {
     writeln!(stdin, "{msg}").unwrap();
     stdin.flush().unwrap();
