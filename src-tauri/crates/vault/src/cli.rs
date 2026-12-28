@@ -614,10 +614,40 @@ pub fn run(
     Ok((value, a.pretty))
 }
 
+/// Where the `mcp` command sits in the argument list — the first token that is
+/// neither an option nor the value of `--vault`, the way `parse` sees every
+/// other command. `mcp` needs this because it answers before `run()` parses
+/// (it owns the process's stdio), and it must accept the same option order.
+fn mcp_position(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--vault" {
+            i += 2; // the vault directory is the next token, not a command
+        } else if a.starts_with('-') {
+            i += 1;
+        } else {
+            return if a == "mcp" { Some(i) } else { None };
+        }
+    }
+    None
+}
+
 /// Entry point for the binary: runs, prints, returns the exit code.
-pub fn main(args: Vec<String>) -> i32 {
+pub fn main(mut args: Vec<String>) -> i32 {
     let env_vault = std::env::var("ZEPHYR_VAULT").ok();
     // `mcp` speaks JSON-RPC on the process's stdio: it owns the loop, not run().
+    // Like every other command it accepts `--vault <dir>` before it, so find
+    // it at the command position and move it to the front for run_main.
+    let args = match mcp_position(&args) {
+        Some(0) => args,
+        Some(at) => {
+            let mut moved = vec![args.remove(at)];
+            moved.extend(args);
+            moved
+        }
+        None => args,
+    };
     if args.first().map(|a| a == "mcp").unwrap_or(false) {
         return mcp::run_main(args, env_vault);
     }
@@ -650,6 +680,17 @@ pub fn main(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_position_finds_the_command_wherever_the_options_are() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(mcp_position(&args(&["mcp"])), Some(0));
+        assert_eq!(mcp_position(&args(&["--vault", "/tmp/x", "mcp"])), Some(2));
+        assert_eq!(mcp_position(&args(&["--vault=/tmp/x", "mcp"])), Some(1));
+        // A note named mcp is an argument, not the command.
+        assert_eq!(mcp_position(&args(&["get", "mcp"])), None);
+        assert_eq!(mcp_position(&args(&["list"])), None);
+    }
 
     fn vault(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("zephyr-cli-{tag}-{}-{}", now_ms(), std::process::id()));

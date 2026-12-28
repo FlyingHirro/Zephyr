@@ -174,6 +174,27 @@ fn mcp_speaks_real_json_rpc_over_stdio() {
     assert!(child.wait().unwrap().success());
 }
 
+#[test]
+fn mcp_accepts_the_vault_before_the_command() {
+    // Every other command takes `--vault <dir>` before it; `mcp` bypasses
+    // run() (it owns stdio), so main() has to find the command the same way.
+    let v = throwaway("mcp-order", &[("Alpha.md", "# Alpha\n")]);
+    let mut child = bin()
+        .args(["--vault", v.0.to_string_lossy().as_ref(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the binary spawns");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let resp =
+        rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }));
+    assert_eq!(resp["result"]["protocolVersion"], "2024-11-05");
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
 fn rpc(stdin: &mut impl Write, stdout: &mut impl BufRead, msg: &Value) -> Value {
     writeln!(stdin, "{msg}").unwrap();
     stdin.flush().unwrap();
