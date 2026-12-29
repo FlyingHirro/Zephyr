@@ -72,6 +72,88 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) 
     Ok(target.to_string_lossy().to_string())
 }
 
+/// What renaming a note would do to the links pointing at it. `linkable` is
+/// false when the new name cannot be written inside `[[ ]]`; the links then stay.
+#[derive(Serialize, Clone)]
+pub struct RenamePreview {
+    pub linkable: bool,
+    pub notes: Vec<NoteRelink>,
+}
+
+/// A note the page showed in the preview, at the version it showed.
+#[derive(Deserialize, Clone)]
+pub struct ShownNote {
+    pub path: String,
+    pub revision: String,
+}
+
+/// A rename that took the links along: where the note is now, the notes that
+/// were rewritten, and the ones left as they were because they had moved on.
+#[derive(Serialize, Clone)]
+pub struct RenameOutcome {
+    pub path: String,
+    pub updated: Vec<String>,
+    pub left: Vec<String>,
+}
+
+fn relink_plan(state: &AppState, root: &Path, old: &Path, new_name: &str) -> Result<RenamePreview, String> {
+    let name = renamed_file_name(old, new_name)?;
+    let target = old.parent().ok_or_else(|| "No parent directory".to_string())?.join(&name);
+    if target == old || !name.to_lowercase().ends_with(".md") {
+        return Ok(RenamePreview { linkable: true, notes: Vec::new() });
+    }
+    if target.exists() && !same_file(old, &target) {
+        return Err(format!("A file named {name} already exists — nothing was renamed"));
+    }
+    if !linkable(&name) {
+        return Ok(RenamePreview { linkable: false, notes: Vec::new() });
+    }
+    let index = index_for(root, &state.store, false)?;
+    let notes = plan_relinks(root, &index, &old.to_string_lossy(), &target.to_string_lossy())?;
+    Ok(RenamePreview { linkable: true, notes })
+}
+
+/// Reads only: the plan the page shows before anything is renamed.
+pub(crate) fn rename_preview_at(
+    state: &AppState,
+    root: &str,
+    path: &str,
+    new_name: &str,
+) -> Result<RenamePreview, String> {
+    relink_plan(state, &vault_path(state, root)?, &vault_path(state, path)?, new_name)
+}
+
+/// Renames a note and rewrites the links in the notes the page showed. A note
+/// that is not the version shown is left alone and reported, never guessed at,
+/// and one failed write does not stop the others: the rename has happened.
+pub(crate) fn rename_with_links_at(
+    state: &AppState,
+    root: &str,
+    path: &str,
+    new_name: &str,
+    shown: &[ShownNote],
+) -> Result<RenameOutcome, String> {
+    let root = vault_path(state, root)?;
+    let old = vault_path(state, path)?;
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    // One gate over the plan, the rename and the writes: no save lands between.
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    let plan = relink_plan(state, &root, &old, new_name)?.notes;
+    let renamed = rename_note_at(path.to_string(), new_name.to_string(), &state.store.changes)?;
+    let mut out = RenameOutcome { path: renamed.clone(), updated: Vec::new(), left: Vec::new() };
+    for note in plan {
+        // The renamed note's links to itself are written where it is now.
+        let at = if Path::new(&note.path) == old { renamed.clone() } else { note.path.clone() };
+        let as_shown = shown.iter().any(|s| s.path == note.path && s.revision == note.revision);
+        let saved = as_shown
+            && save_locked(&vault, &state.store, Path::new(&at), &note.content, Some(&note.revision))
+                .is_ok_and(|w| w.status == "saved");
+        if saved { &mut out.updated } else { &mut out.left }.push(at);
+    }
+    Ok(out)
+}
+
 /// One folder in the vault: `path` is relative to the vault with forward
 /// slashes on every platform, the shape the page's tree and drop targets use.
 #[derive(Serialize, Clone)]

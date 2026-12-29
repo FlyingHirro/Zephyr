@@ -128,3 +128,26 @@ pub fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppSt
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     rename_note_at(path, new_name, &state.store.changes)
 }
+
+/// The links a rename would rewrite, line by line. Nothing is written.
+#[tauri::command(async)]
+pub fn rename_preview(
+    root: String,
+    path: String,
+    new_name: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<RenamePreview, String> {
+    rename_preview_at(&state, &root, &path, &new_name)
+}
+
+/// rename_note, taking along the links in the notes the preview showed.
+#[tauri::command(async)]
+pub fn rename_note_with_links(
+    root: String,
+    path: String,
+    new_name: String,
+    notes: Vec<ShownNote>,
+    state: tauri::State<'_, AppState>,
+) -> Result<RenameOutcome, String> {
+    rename_with_links_at(&state, &root, &path, &new_name, &notes)
+}
