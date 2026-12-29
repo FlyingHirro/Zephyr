@@ -668,8 +668,13 @@ function focusEditorAfterOpen() {
 // that pass the event are ignored, not mistaken for a folder.
 async function newNoteFlow(folder) {
     if (typeof folder !== 'string') folder = state.selFolder || '';
-    const dirs = (state.folders || []).map((f) => f.path);
-    const target = await askTarget('New note', 'Untitled', dirs, folder);
+    const root = state.root;
+    const dirs = () => (state.folders || []).map((f) => f.path);
+    // Opened before the vault's first scan is in: the folders follow.
+    const later = !state.index && refreshing
+        ? refreshing.then(() => (state.root === root ? dirs() : []))
+        : undefined;
+    const target = await askTarget('New note', 'Untitled', dirs(), folder, later);
     if (!target) return;
     const title = baseName(target.name) || 'Untitled';
     await createNote(target.name, `# ${title}\n\n`, target.folder);

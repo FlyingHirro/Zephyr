@@ -41,7 +41,6 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "externalBin": ["binaries/zephyr-cli"],
     "licenseFile": "../LICENSE",
     "resources": { "../LICENSE": "LICENSE" },
     "icon": [

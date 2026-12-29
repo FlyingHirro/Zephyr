@@ -256,7 +256,7 @@ The frontend's types are JSDoc, checked by TypeScript through `jsconfig.json` (`
 
 `cargo test` needs a linker: MSVC's `link.exe` on Windows, or the system `cc` elsewhere. `cargo check --all-targets` type-checks without linking.
 
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests, `tsc --noEmit` and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux and Windows are made by `.github/workflows/release.yml` when a `v*` tag is pushed.
+CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings`, the Rust tests, `tsc --noEmit` and the Python/Node/Chromium suites on every push and pull request. Release builds for Linux and Windows are made by `.github/workflows/release.yml` when a `v*` tag is pushed. That workflow also stages `zephyr-cli` and passes `src-tauri/tauri.installers.conf.json`, which adds it to the installers; a plain `cargo tauri build` does not include it.
 
 ## Performance
 

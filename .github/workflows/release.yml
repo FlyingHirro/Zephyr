@@ -63,6 +63,9 @@ jobs:
       # target-triple-suffixed file under src-tauri/binaries, so build zephyr-cli
       # and stage it before tauri-action runs: deb/rpm land it in /usr/bin (on
       # PATH), Windows next to the app's exe, AppImage inside the image.
+      # externalBin lives in tauri.installers.conf.json, passed to tauri-action
+      # below: tauri-build checks the file exists on every cargo build, so in
+      # tauri.conf.json it would break clippy, tests and a clean checkout.
       - name: Stage zephyr-cli for the bundler (B144)
         shell: bash
         run: |
@@ -87,7 +90,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: tauri
-          args: ${{ matrix.args }}
+          args: --config src-tauri/tauri.installers.conf.json ${{ matrix.args }}
           tagName: ${{ github.ref_name }}
           releaseName: Zephyr ${{ github.ref_name }}
           releaseBody: |

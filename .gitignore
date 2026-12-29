@@ -24,6 +24,6 @@ Thumbs.db
 # Tauri generates these on every build
 src-tauri/gen/schemas/
 
-# Staged target-triple binaries for the bundler's externalBin (CI does this;
+# Staged target-triple binaries for the bundler's externalBin (release.yml does this;
 # B144 puts zephyr-cli inside the installers).
 src-tauri/binaries/
