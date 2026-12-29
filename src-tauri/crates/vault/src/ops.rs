@@ -427,11 +427,7 @@ pub fn restore_note(root: &Path, ident: &str) -> Result<Value, CliError> {
     };
     let rel_in_trash =
         found.strip_prefix(&trash_root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-    let target = root.join(&rel_in_trash);
-    if target.exists() {
-        return Err(failed(format!("A note already exists at {rel_in_trash}; move or delete it before restoring")));
-    }
-    move_no_clobber(&found, &target).map_err(|e| failed(format!("{}: {e}", found.display())))?;
+    let target = restore_from_trash(root, &rel_in_trash).map_err(failed)?;
     Ok(json!({
         "restored_to": rel(root, &target.to_string_lossy()),
         "from": rel_in_trash,
@@ -751,6 +747,11 @@ mod tests {
         assert_eq!(err.code, 1);
         assert_eq!(fs::read_to_string(dir.join("Beta.md")).unwrap(), "# Fresh Beta\n");
         assert!(dir.join(".trash/Beta.md").exists());
+        // A second deletion is Beta.md~2 in the trash, and still comes back as a note.
+        delete_note(&root, &path, false).unwrap();
+        let out = restore_note(&root, ".trash/Beta.md~2").unwrap();
+        assert_eq!(out["restored_to"], "Beta.md");
+        assert_eq!(fs::read_to_string(dir.join("Beta.md")).unwrap(), "# Fresh Beta\n");
         fs::remove_dir_all(&dir).ok();
     }
 

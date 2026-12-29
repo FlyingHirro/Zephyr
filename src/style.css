@@ -985,6 +985,13 @@ body.no-panel #resize-panel { display: none; }
 .compare-pane { border: 1px solid var(--line); background: var(--surface-2); border-radius: 6px; padding: 8px 10px; }
 .compare-head { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
 .compare-sub { font-size: 10.5px; color: var(--dim); font-family: var(--font-mono); margin-top: 2px; }
+.trash-list { max-height: 340px; overflow: auto; }
+.trash-list .settings-label { min-width: 0; overflow-wrap: anywhere; }
+.trash-folder { border-top: 1px solid var(--line); }
+.trash-said:empty { display: none; }
+.trash-said { margin-bottom: 8px; color: var(--text); overflow-wrap: anywhere; }
+.trash-said.bad { color: var(--danger); }
+
 /* What a rename does to the links in other notes, before it does it. */
 .link-preview { display: grid; gap: 8px; max-height: 280px; overflow: auto; margin-top: 10px; }
 .link-preview-note { font-size: 12px; color: var(--text); overflow-wrap: anywhere; }

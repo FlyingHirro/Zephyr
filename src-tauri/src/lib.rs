@@ -107,6 +107,8 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         file_state,
         write_file,
         delete_file,
+        trash_list,
+        trash_restore,
         create_file,
         create_folder,
         rename_folder,

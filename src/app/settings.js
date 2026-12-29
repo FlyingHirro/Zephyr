@@ -11,6 +11,7 @@ import { renderGraph, shufflePalette, toggleCanvasSnap, toggleFolderColors, togg
     toggleGraphUnresolved } from './views.js';
 import { renderTasks } from './tabs.js';
 import { hideSuggestions, refreshSuggestions } from './editing.js';
+import { openTrash } from './trash.js';
 
 // Turning autosave off remembers the delay, so switching it back on returns
 // to the delay you had chosen instead of a flat 700 ms.
@@ -265,6 +266,8 @@ function keptSection() {
     }
     sec.appendChild(settingRow('Kept drafts', `${S.keptDrafts.length} journaled`,
         chip('reload', false, loadKept, 'Ask the backend what it is holding')));
+    sec.appendChild(settingRow('Trash', 'deleted notes, ready to go back',
+        chip('open', false, () => { hideSettings(); openTrash(); }, 'See what was deleted and restore it')));
     return sec;
 }
 

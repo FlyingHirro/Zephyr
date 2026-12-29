@@ -489,6 +489,19 @@ function groupTasks(tasks) {
     return [...byFile.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
+// The trash, grouped for its dialog: a top-level folder with two files or more
+// is a group that can go back whole, and everything else stands alone.
+function trashGroups(items) {
+    const byFolder = new Map();
+    for (const t of items || []) {
+        const cut = t.home.indexOf('/');
+        const folder = cut < 0 ? '' : t.home.slice(0, cut);
+        if (!byFolder.has(folder)) byFolder.set(folder, []);
+        byFolder.get(folder).push(t);
+    }
+    return [...byFolder].map(([folder, list]) => ({ folder: list.length > 1 ? folder : '', items: list }));
+}
+
 // Search hits arrive with every matching line; this trims them for display
 // and finds where the term sits in each line so it can be highlighted.
 function matchLines(hit, term, limit) {
@@ -1103,7 +1116,7 @@ function sizedCache(limit) {
     };
 }
 
-export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
+export { trashGroups, sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,

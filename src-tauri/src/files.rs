@@ -303,6 +303,19 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
     Ok(target.to_string_lossy().to_string())
 }
 
+/// Restores one trashed file under the write gate and logs the change.
+pub(crate) fn restore_at(state: &AppState, item: &str) -> Result<String, String> {
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    let back = restore_from_trash(&vault, item)?;
+    // The vault here is the canonical path, which the index may not use, so the
+    // next index is a full scan rather than a patch of a path it cannot place.
+    mark_changed(&state.store.changes);
+    let rel = back.strip_prefix(&vault).map_err(|_| outside_vault(&back))?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
 /// Two paths name one file (a case-only rename on a case-insensitive disk).
 pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {

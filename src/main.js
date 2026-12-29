@@ -14,6 +14,7 @@ import * as tabs from './app/tabs.js';
 import * as editing from './app/editing.js';
 import * as commandPalette from './app/command-palette.js';
 import * as settings from './app/settings.js';
+import * as trash from './app/trash.js';
 import * as events from './app/events.js';
 
 for (const mod of [views, editing, commandPalette, settings]) mod.setup();
