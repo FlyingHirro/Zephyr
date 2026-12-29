@@ -383,6 +383,16 @@
    "tags": [
     "free"
    ]
+  },
+  {
+   "why": "B128: a hash inside a Markdown link address is a heading anchor, not a tag",
+   "content": "See [Setup](#setup) and #real\n",
+   "headings": [],
+   "task_lines": [],
+   "links": [],
+   "tags": [
+    "real"
+   ]
   }
  ],
  "dates": [
