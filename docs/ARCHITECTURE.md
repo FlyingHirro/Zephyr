@@ -115,6 +115,8 @@ Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`)
 
 ## Subsystems in detail
 
+**Embeds** (`loadEmbeds` in `src/app/preview.js`). `![[Note]]` renders first as an ordinary wiki-link, then the note's text replaces it, so whatever cannot be shown is still a link. The body goes through the same renderer as any note, loses its `data-line` and `id` attributes (its task boxes are another file's lines), and resolves links and images from its own folder. The notes around an embed are passed down, which stops cycles, and three levels is the limit. `![[photo.png]]` asks `find_asset`, which looks beside the note, in `.attachments/`, at the path from the vault root, then anywhere in the vault. A picture embed is not a link, in the index or in the interface.
+
 **The editor** (`src/app/code-editor.js`, P4.3). The note is edited in CodeMirror 6, which replaced a `<textarea>`. The modules still talk to it through the surface they were written against (`editor.value`, `selectionStart`/`selectionEnd`, `scrollTop`, `addEventListener('input' | 'keydown' | …)`, `readOnly`), so the save engine, conflicts and the close guard did not change. Underneath:
 
 - `editor.value = text` is one undoable step covering only the span that differs (`Q.textChange`). The app's own edits (formatting, list continuation, task toggles, replace) share one history with typing. Ctrl+Z and Ctrl+Y undo and redo; Ctrl+Shift+Z stays zen.

@@ -19,9 +19,6 @@ function renderPreview() {
     const inner = el('div', 'preview-inner');
     inner.innerHTML = Markdown.parse(editor.value);
     preview.appendChild(inner);
-    preview.querySelectorAll('.wikilink').forEach((/** @type {HTMLElement} */ a) => {
-        a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
-    });
     // A task box in the preview ticks the same operation the panel uses, against
     // the task text the index actually reported — not a line number alone.
     preview.querySelectorAll('li[data-line]').forEach((/** @type {HTMLElement} */ li) => {
@@ -37,25 +34,72 @@ function renderPreview() {
             await editTask(t, { toggle: true });
         };
     });
+    wire(inner, state.file);
+    loadEmbeds(inner, [state.file]);
+}
+
+// What rendered Markdown needs to work, wherever it is shown. `note` is the file
+// it came from: relative links and images start there.
+function wire(root, note) {
+    root.querySelectorAll('.wikilink').forEach((/** @type {HTMLElement} */ a) => {
+        a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
+    });
     // #tags (inline or frontmatter chips) open the Tags panel on that tag.
-    preview.querySelectorAll('.tag[data-tag]').forEach((/** @type {HTMLElement} */ t) => {
+    root.querySelectorAll('.tag[data-tag]').forEach((/** @type {HTMLElement} */ t) => {
         t.onclick = () => selectTag(t.dataset.tag);
     });
     // Relative image paths point at files beside the note, which the webview
     // cannot read; Rust hands back the bytes as a data URL.
-    loadAssets(inner);
+    loadAssets(root, note);
     // Ordinary Markdown links must never navigate the app window itself:
     // web and mail links go to the system browser, #anchors scroll the
     // preview, and relative paths open the note they name.
-    preview.querySelectorAll('a[href]').forEach((/** @type {HTMLAnchorElement} */ a) => {
+    root.querySelectorAll('a[href]').forEach((/** @type {HTMLAnchorElement} */ a) => {
         a.onclick = (ev) => {
             ev.preventDefault();
-            followLink(a.getAttribute('href'));
+            followLink(a.getAttribute('href'), note);
         };
     });
 }
 
-function followLink(href) {
+// ![[Note]] shows the note where it is written, read-only. `chain` is the notes
+// around it, outermost first: a note never shows inside itself, and past
+// EMBED_DEPTH, or when it cannot be shown, it stays the link it already is.
+const EMBED_DEPTH = 3, EMBED_CHARS = 200_000;
+// path -> text, so split view does not read them at every keystroke. A save drops
+// that note's, and a new index drops them all.
+const embedTexts = new Map();
+async function loadEmbeds(root, chain) {
+    if (!TAURI || !chain[0] || chain.length > EMBED_DEPTH) return;
+    await Promise.all([...root.querySelectorAll('.embed')].map(async (/** @type {HTMLElement} */ span) => {
+        const link = /** @type {HTMLElement | null} */ (span.querySelector('.wikilink'));
+        const path = link && resolveLink(link.dataset.note).path;
+        if (!path || chain.includes(path)) return;
+        let text = embedTexts.get(path);
+        if (text === undefined) {
+            try { text = (await invoke('read_file', { path })).content; } catch (_) { return; }
+            embedTexts.set(path, text);
+            if (!root.isConnected) return;      // rendered again while this was read
+        }
+        const shown = text.length <= EMBED_CHARS ? Q.embedText(text, link.dataset.anchor) : null;
+        if (shown === null) return;
+        const body = el('div', 'embed-body');
+        body.innerHTML = Markdown.parse(shown);
+        // Its boxes and headings are another file's: no ticking by this note's
+        // line numbers, and no second element with an id this note also has.
+        body.querySelectorAll('[data-line]').forEach((n) => n.removeAttribute('data-line'));
+        body.querySelectorAll('[id]').forEach((n) => n.removeAttribute('id'));
+        const box = el('div', 'embed-note');
+        link.classList.add('embed-title');
+        box.appendChild(link);
+        box.appendChild(body);
+        span.replaceWith(box);
+        wire(body, path);
+        await loadEmbeds(body, [...chain, path]);
+    }));
+}
+
+function followLink(href, note = state.file) {
     if (/^(https?:|mailto:)/i.test(href)) {
         invoke('open_external', { url: href }).catch(fail);
         return;
@@ -70,7 +114,7 @@ function followLink(href) {
     rel = rel.replace(/\\/g, '/').replace(/\.md$/i, '');
     if (!rel) return;
     // Relative to the open note's folder first, then as a vault path or name.
-    const here = state.file ? relPath(state.file).split('/').slice(0, -1) : [];
+    const here = note ? relPath(note).split('/').slice(0, -1) : [];
     const parts = [];
     for (const seg of here.concat(rel.split('/'))) {
         if (seg === '..') parts.pop();
@@ -328,20 +372,32 @@ function markRemoteImages(root) {
     }
 }
 
-async function loadAssets(root) {
+// The file ![[photo.png]] names, asked once per note and name: finding it can
+// mean walking the vault, and split view renders at every keystroke.
+async function embedPath(name, note) {
+    const key = `embed:${note}\n${name}`;
+    let path = assetUrls.get(key);
+    if (path === undefined) {
+        path = (await invoke('find_asset', { root: state.root, note, name })) || '';
+        assetUrls.set(key, path);
+    }
+    if (!path) throw new Error('no such file in the vault');
+    return path;
+}
+
+async function loadAssets(root, note) {
     markRemoteImages(root);
-    if (!TAURI || !state.file) return;
-    const note = state.file;
+    if (!TAURI || !note) return;
     const imgs = [...root.querySelectorAll('img')].filter((i) => {
         const src = i.getAttribute('src') || '';
-        return src && !/^(https?:|data:|blob:)/i.test(src);
+        return i.dataset.embed || src && !/^(https?:|data:|blob:)/i.test(src);
     });
     const load = async (img) => {
-        const src = img.getAttribute('src');
-        const path = assetPath(src, note);
-        const cached = path && assetUrls.get(path);
-        if (cached) { img.src = cached; return; }
+        const src = img.dataset.embed || img.getAttribute('src');
         try {
+            const path = img.dataset.embed ? await embedPath(src, note) : assetPath(src, note);
+            const cached = path && assetUrls.get(path);
+            if (cached) { img.src = cached; return; }
             if (!path) throw new Error('the path leaves the vault');
             const asset = await invoke('read_asset', { path });
             const url = `data:${asset.mime};base64,${asset.data}`;
@@ -363,7 +419,7 @@ function init() {
     preview.addEventListener('scroll', () => syncScroll(preview, editor));
 }
 
-export { renderPreview, followLink, linkTableFor, linkTableCache, resolveLink, pickNote, openLink, applyView,
+export { renderPreview, wire, loadEmbeds, embedTexts, embedPath, followLink, linkTableFor, linkTableCache, resolveLink, pickNote, openLink, applyView,
     setView, togglePreview, toggleSplit, toggleTable, toggleBoard, toggleGraph, scrollOwner, syncScroll,
     outgoingLinks, renderLinks, ASSET_CACHE_CHARS, assetUrls, assetPath, ASSET_READS, markRemoteImages, loadAssets,
     init };

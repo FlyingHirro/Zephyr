@@ -10,7 +10,7 @@ import { ask, askTarget, baseName, confirmBox, el, fail, icon, joinVault, modalC
     vaultBase, vaultSep } from './modals.js';
 import { checkDisk, lockEditor, navigation, refreshSaveBadge, resolveConflict, scrollEditorToLine, setDiskBadge,
     settleEverything, updateCaret, updateEditorStats, writeDocument } from './editor.js';
-import { applyView, assetUrls, renderLinks, renderPreview } from './preview.js';
+import { applyView, assetUrls, embedTexts, renderLinks, renderPreview } from './preview.js';
 import { board, database, ensureDrawing, invalidateMeta, renderBoard, renderGraph, renderTable } from './views.js';
 import { renderOutline, renderTags, renderTasks } from './tabs.js';
 import { hideSuggestions, runFind } from './editing.js';
@@ -152,6 +152,7 @@ async function refreshOnce(force) {
     renderGraph();
     updateEditorStats();
     assetUrls.clear();          // a note's images may have changed on disk
+    embedTexts.clear();
     if (state.view === 'table') renderTable();
     if (state.view === 'board') renderBoard();
 }

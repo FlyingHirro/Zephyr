@@ -48,6 +48,10 @@ check('levels and ids', heads[1].level === 2 && heads[1].id === 'second' && head
 // The outline reads prose the way the vault crate's index does: the shared cases
 // in tests/fixtures/text-rules.json ("prose") give the same headings here.
 const textRules = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/text-rules.json', import.meta.url)), 'utf8'));
+check('an embed drops the frontmatter', Q.embedText('---\na: 1\n---\nbody', '') === 'body');
+check('an embed of a heading stops at the next of its level',
+    Q.embedText('# A\n## B\nx\n### C\ny\n## D\nz', 'b') === '## B\nx\n### C\ny');
+check('an embed of a heading that is not there is nothing', Q.embedText('# A\n', 'nope') === null);
 for (const c of textRules.prose) {
     const got = Q.outline(c.content).map((h) => h.text);
     check(`outline skips code and frontmatter like the index: ${c.why}`,

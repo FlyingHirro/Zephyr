@@ -133,6 +133,7 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         get_folder_metadata,
         save_attachment,
         read_asset,
+        find_asset,
         graph_seed,
         graph_tick,
         graph_stop,

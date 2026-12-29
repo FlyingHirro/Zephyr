@@ -232,6 +232,31 @@ pub(crate) fn save_attachment_at(note: &Path, name: &str, bytes: &[u8]) -> Resul
     })
 }
 
+/// The file `![[name]]` means, seen from `note`: beside the note, in its
+/// `.attachments/`, at that path in the vault, and then anywhere in the vault,
+/// the shallowest first. None when there is no such file.
+pub(crate) fn find_asset_at(root: &Path, note: &Path, name: &str) -> Option<PathBuf> {
+    let name = name.trim().replace('\\', "/");
+    if !is_image_name(&name) || name.split('/').any(|p| matches!(p, "" | "." | "..")) {
+        return None;
+    }
+    let dir = note.parent()?;
+    let near = [dir.join(&name), dir.join(".attachments").join(&name), root.join(&name)];
+    if let Some(hit) = near.into_iter().find(|p| p.is_file()) {
+        return Some(hit);
+    }
+    let tail = format!("/{}", name.to_lowercase());
+    WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| !e.file_type().is_dir() || !is_ignored(e.path()) || e.file_name() == ".attachments")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| format!("/{}", e.path().to_string_lossy().replace('\\', "/").to_lowercase()).ends_with(&tail))
+        .min_by_key(|e| (e.depth(), e.path().to_path_buf()))
+        .map(|e| e.into_path())
+}
+
 pub(crate) fn read_asset_at(path: &Path) -> Result<Asset, String> {
     let bytes = fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() > MAX_ASSET_BYTES {

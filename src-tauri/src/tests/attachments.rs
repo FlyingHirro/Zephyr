@@ -76,3 +76,22 @@ fn timestamp_stamp_is_shaped_like_a_date() {
     assert_eq!(parts[0].len(), 4);
     assert_eq!(parts[3].len(), 6);
 }
+
+#[test]
+fn an_embedded_picture_is_found_near_first_and_then_anywhere() {
+    let root = temp_vault("find-asset");
+    let note = root.join("Work/Plan.md");
+    write(&note, "![[a.png]]");
+    let find = |name: &str| find_asset_at(&root, &note, name);
+    write(&root.join("Pictures/Deep/a.png"), "x");
+    write(&root.join(".trash/b.png"), "x");
+    assert_eq!(find("A.PNG"), Some(root.join("Pictures/Deep/a.png")));
+    assert_eq!(find("Deep/a.png"), Some(root.join("Pictures/Deep/a.png")));
+    write(&root.join("a.png"), "x");
+    assert_eq!(find("a.png"), Some(root.join("a.png")));
+    write(&root.join("Work/.attachments/a.png"), "x");
+    assert_eq!(find("a.png"), Some(root.join("Work/.attachments/a.png")));
+    for none in ["b.png", "../a.png", "Plan.md", "", "ep/a.png"] {
+        assert_eq!(find(none), None, "{none:?}");
+    }
+}
