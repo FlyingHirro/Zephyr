@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("Alpha.md")).unwrap(), before);
         assert_eq!(
             build_index(&root).links.target("Beta"),
-            Some(dir.join("Projects/Beta.md").to_string_lossy().as_ref())
+            Some(dir.join("Projects").join("Beta.md").to_string_lossy().as_ref())
         );
         // Outside the vault is refused.
         let err = move_note(&root, &real, &state, &index, &path, "../../etc", false).unwrap_err();
