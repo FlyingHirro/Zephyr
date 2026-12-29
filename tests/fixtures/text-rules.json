@@ -227,6 +227,8 @@
    "expect": "  - [x] sub \n"
   }
  ],
+ "fold": [{"text": "Reunião de AÇÃO", "fold": "reuniao de acao"}, {"text": "reunião", "fold": "reuniao"}, {"text": "İstanbul Žižek Việt", "fold": "istanbul zizek viet"}, {"text": "øre straße й", "fold": "øre straße й"}],
+ "search_terms": [{"query": "  Plano  de AÇÃO ", "terms": ["plano", "de", "acao"]}, {"query": "x \"graph  view\" y", "terms": ["x", "graph  view", "y"]}, {"query": "\"open end", "terms": ["open end"]}, {"query": "a a \"\" A", "terms": ["a"]}, {"query": "  ", "terms": []}],
  "prose": [
   {
    "why": "an embedded picture is not a link to a note; an embedded note is",
