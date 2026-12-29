@@ -117,18 +117,18 @@
  */
 
 /**
- * rename_preview: the links a rename would rewrite, line by line. `linkable`
- * is false when the new name cannot be written inside `[[ ]]`.
- * @typedef {object} RenamePreview
+ * move_preview: the links a move or a rename would rewrite, line by line.
+ * `linkable` is false when the new path cannot be written inside `[[ ]]`.
+ * @typedef {object} MovePreview
  * @property {boolean} linkable
  * @property {{path: string, links: number, revision: string,
  *   lines: {line: number, before: string, after: string}[]}[]} notes
  */
 
 /**
- * rename_note_with_links. `left`: notes whose links stayed, because they were
+ * move_with_links. `left`: notes whose links stayed, because they were
  * not the version the preview showed or could not be written.
- * @typedef {object} RenameOutcome
+ * @typedef {object} MoveOutcome
  * @property {string} path
  * @property {string[]} updated
  * @property {string[]} left

@@ -130,7 +130,7 @@ fn a_rename_rewrites_only_the_notes_that_were_shown_as_they_were_shown() {
     write(&root.join("B.md"), "see [[Beta]]\n");
     write(&root.join("C.md"), "nothing yet\n");
 
-    let preview = rename_preview_at(&state, &at(""), &at("Beta.md"), "Delta").unwrap();
+    let preview = move_preview_at(&state, &at(""), &at("Beta.md"), &MoveTo::Name("Delta".into())).unwrap();
     assert_eq!(preview.notes.iter().map(|n| n.path.clone()).collect::<Vec<_>>(), [at("A.md"), at("B.md")]);
     assert!(root.join("Beta.md").exists(), "a preview writes nothing");
     let shown: Vec<ShownNote> =
@@ -139,7 +139,7 @@ fn a_rename_rewrites_only_the_notes_that_were_shown_as_they_were_shown() {
     // After the preview, B changes and C starts linking.
     fs::write(root.join("B.md"), "see [[Beta]], edited\n").unwrap();
     fs::write(root.join("C.md"), "now [[Beta]]\n").unwrap();
-    let out = rename_with_links_at(&state, &at(""), &at("Beta.md"), "Delta", &shown).unwrap();
+    let out = move_with_links_at(&state, &at(""), &at("Beta.md"), &MoveTo::Name("Delta".into()), &shown).unwrap();
 
     assert_eq!(out.path, at("Delta.md"));
     assert!(root.join("Delta.md").exists() && !root.join("Beta.md").exists());
@@ -159,10 +159,47 @@ fn a_rename_that_cannot_happen_rewrites_nothing() {
     write(&root.join("Taken.md"), "t\n");
     write(&root.join("A.md"), "[[Beta]]\n");
 
-    assert!(rename_preview_at(&state, &at(""), &at("Beta.md"), "Taken").is_err());
-    assert!(rename_with_links_at(&state, &at(""), &at("Beta.md"), "Taken", &[]).is_err());
+    assert!(move_preview_at(&state, &at(""), &at("Beta.md"), &MoveTo::Name("Taken".into())).is_err());
+    assert!(move_with_links_at(&state, &at(""), &at("Beta.md"), &MoveTo::Name("Taken".into()), &[]).is_err());
     assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "[[Beta]]\n");
     // "C#" would read as a heading of "C" inside a link.
-    let preview = rename_preview_at(&state, &at(""), &at("Beta.md"), "C#").unwrap();
+    let preview = move_preview_at(&state, &at(""), &at("Beta.md"), &MoveTo::Name("C#".into())).unwrap();
     assert!(!preview.linkable && preview.notes.is_empty());
+}
+
+#[test]
+fn moving_a_note_and_renaming_a_folder_take_their_links_along() {
+    let root = temp_vault("move-links");
+    let state = vault_state(&root);
+    let at = |name: &str| root.join(name).to_string_lossy().to_string();
+    write(&root.join("Work/Beta.md"), "![i](.attachments/i.png)\r\n");
+    write(&root.join("Work/.attachments/i.png"), "png");
+    write(&root.join("A.md"), "[[Work/Beta]] [[Beta]]\n");
+    fs::create_dir_all(root.join("Archive")).unwrap();
+    let go = |path: &str, to: MoveTo| {
+        let seen = move_preview_at(&state, &at(""), &at(path), &to).unwrap();
+        let shown: Vec<ShownNote> =
+            seen.notes.iter().map(|n| ShownNote { path: n.path.clone(), revision: n.revision.clone() }).collect();
+        move_with_links_at(&state, &at(""), &at(path), &to, &shown).unwrap()
+    };
+    let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+
+    let out = go("Work/Beta.md", MoveTo::Folder("Archive".into()));
+    assert_eq!(
+        (out.path, out.updated, out.left.len()),
+        (at("Archive/Beta.md"), vec![at("A.md"), at("Archive/Beta.md")], 0)
+    );
+    assert_eq!(read("A.md"), "[[Archive/Beta]] [[Beta]]\n");
+    assert_eq!(read("Archive/Beta.md"), "![i](../Work/.attachments/i.png)\r\n");
+
+    let out = go("Work", MoveTo::Name("Job".into()));
+    assert_eq!((out.path, out.updated), (at("Job"), vec![at("Archive/Beta.md")]));
+    assert_eq!(read("Archive/Beta.md"), "![i](../Job/.attachments/i.png)\r\n");
+
+    // Refused moves are refused before anything is planned or written.
+    let inside = MoveTo::Folder("Archive/In".into());
+    assert!(move_with_links_at(&state, &at(""), &at("Archive"), &inside, &[]).is_err());
+    let out = MoveTo::Folder("../out".into());
+    assert!(move_with_links_at(&state, &at(""), &at("A.md"), &out, &[]).is_err());
+    assert!(root.join("A.md").exists());
 }

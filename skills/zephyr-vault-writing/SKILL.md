@@ -18,8 +18,8 @@ half: `zephyr-vault`.
 - `append <note> [text...]` — at the end of the note.
 - `prepend <note> [text...]` — on top of the body, under the frontmatter.
 - `insert <note> <line> [text...]` — a new line at a position (`outline`'s line numbers). `edit <note> [text...]` — replace the note's content. All three, with append/prepend, answer `{bytes, note, path, revision, status: "saved", words}`; `insert`/`edit` refuse a line inside the note's frontmatter (exit 1, the error names the range).
-- `rename <note> <new>` — rename in place; every wiki-link pointing at it is rewritten; a clobbering target is refused. `{links_rewritten: [{links, rel}], note, path, renamed_to, status: "renamed"}`
-- `move <note> <folder>` — to another folder (created when missing); links rewritten to the new path. `{folder_created, links_rewritten, moved_to, note, path, status: "moved"}`
+- `rename <note> <new>` — rename in place; links that would stop reaching it (wiki-links and relative Markdown links) are rewritten; a clobbering target is refused. `{links_rewritten: [{links, rel}], note, path, renamed_to, status: "renamed"}`
+- `move <note> <folder>` — to another folder (created when missing); links and images that would break, the note's own included, are rewritten; a `[[Name]]` that still reaches the note stays. `{folder_created, links_rewritten, moved_to, note, path, status: "moved"}`
 - `delete <note>` — to the vault's `.trash/`, never outright: `{deleted, status: "deleted", trash}`. `restore <note>` — brings the last removal back to where it was deleted from: `{from, restored_to, status: "restored"}`.
 - `set-prop <note> <key> <value>` / `rm-prop <note> <key>` — one frontmatter key, the rest of the file byte-for-byte: `{key, note, revision, status: "saved"}`
 - `task <note> <line> --done|--open` — flip one checkbox in place; a line that is not a task fails (exit 1): `{line, line_text, note, revision, status: "saved"}`

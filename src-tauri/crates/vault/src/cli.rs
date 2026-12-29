@@ -42,10 +42,10 @@ Writing:
   insert <note> <line> [text...]
                           add text as a whole line at <line> (1-based)
   edit <note> [text...]   replace the note's content
-  rename <note> <new>     rename in place; every wiki-link pointing at it is
-                          rewritten to the new name
-  move <note> <folder>    move to <folder> (created when missing); links are
-                          rewritten to the new path
+  rename <note> <new>     rename in place; links that would stop reaching it
+                          are rewritten to the new name
+  move <note> <folder>    move to <folder> (created when missing); links and
+                          images that would break are rewritten
   delete <note>           move to the vault's trash, never outright
   restore <note>          bring a trashed note back to where it was
   set-prop <note> <key> <value>
@@ -858,11 +858,16 @@ mod tests {
         // A target that exists is refused.
         cli(&dir, &["add", "E", "x"]).unwrap();
         assert_eq!(cli(&dir, &["rename", "Delta", "E"]).unwrap_err().code, 1);
-        // move: links rewritten to the new path; a folder move out is refused.
+        // move: a bare name still reaches the note and stays; a path follows,
+        // and so does the note's own image. A folder move out is refused.
+        cli(&dir, &["append", "Alpha", "[[Delta]] [d](Delta.md)"]).unwrap();
+        cli(&dir, &["append", "Delta", "![i](i.png)"]).unwrap();
+        fs::write(dir.join("i.png"), "png").unwrap();
         let out = cli(&dir, &["move", "Delta", "Projects"]).unwrap();
         assert_eq!(out["moved_to"], "Projects/Delta.md");
         assert_eq!(out["folder_created"], false);
-        assert!(fs::read_to_string(dir.join("Alpha.md")).unwrap().contains("[[Projects/Delta]]"));
+        assert!(fs::read_to_string(dir.join("Alpha.md")).unwrap().contains("[[Delta]] [d](Projects/Delta.md)"));
+        assert!(fs::read_to_string(dir.join("Projects/Delta.md")).unwrap().contains("![i](../i.png)"));
         assert_eq!(cli(&dir, &["move", "Delta", "../../etc"]).unwrap_err().code, 1);
         // delete: to the trash. restore: back where it was.
         let out = cli(&dir, &["delete", "Delta"]).unwrap();
