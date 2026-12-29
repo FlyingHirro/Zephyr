@@ -128,6 +128,28 @@ pub fn inline_tags(body: &str) -> Vec<String> {
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
+            // B128: a Markdown link address `](...)` is a heading anchor or
+            // a URL, not a tag, so `[Setup](#setup)` must not yield `setup`.
+            // Skip the whole address; balanced parentheses keep a URL with
+            // parentheses inside it skipped too.
+            if c == ']' && chars.get(i + 1) == Some(&'(') {
+                let mut depth = 0usize;
+                let mut j = i + 1;
+                while j < chars.len() {
+                    if chars[j] == '(' {
+                        depth += 1;
+                    } else if chars[j] == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                prev = Some(')');
+                i = if j < chars.len() { j + 1 } else { chars.len() };
+                continue;
+            }
             if c == '#' && prev.is_none_or(|p| p.is_whitespace() || p == '(') {
                 let tag: String =
                     chars[i + 1..].iter().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')).collect();
