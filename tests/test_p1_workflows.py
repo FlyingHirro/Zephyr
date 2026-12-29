@@ -58,6 +58,27 @@ class LinkResolutionTest(BrowserHarness):
         self.run_page(self.FILES, body)
 
 
+class UnresolvedLinkTest(BrowserHarness):
+    """B121: a wikilink to a note that does not exist is marked, so it does not
+    look like one that does. The link table the preview resolves through decides."""
+
+    FILES = {
+        "Hub.md": b"[[Gamma]] and [[Nowhere]]\n",
+        "Gamma.md": b"gamma body\n",
+    }
+
+    def test_unresolved_link_is_marked(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            page.click("#toggle-preview")
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            assert "unresolved" not in (links.nth(0).get_attribute("class") or "")
+            assert "unresolved" in (links.nth(1).get_attribute("class") or "")
+
+        self.run_page(self.FILES, body)
+
+
 class RenameTest(BrowserHarness):
     """P1.1: renaming to "Release 1.2" makes "Release 1.2.md", which stays in the
     tree, reopens, and leaves nothing at the old path."""

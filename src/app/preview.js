@@ -21,6 +21,10 @@ function renderPreview() {
     preview.appendChild(inner);
     preview.querySelectorAll('.wikilink').forEach((/** @type {HTMLElement} */ a) => {
         a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
+        // B121: a link to a note that does not exist is marked, so it does not
+        // look like one that does. The page's link table decides, the same one
+        // openLink resolves through.
+        if (state.index && !resolveLink(a.dataset.note).path) a.classList.add('unresolved');
     });
     // A task box in the preview ticks the same operation the panel uses, against
     // the task text the index actually reported — not a line number alone.

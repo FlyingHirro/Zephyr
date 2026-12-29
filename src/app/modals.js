@@ -1,6 +1,6 @@
 // Zephyr — DOM helpers and the modal dialogs: ask, confirm, choose, compare, notices and failures.
 import * as Ipc from '../core/ipc.js';
-import { $ } from './dom.js';
+import { $, modalBox, modalTitle, modalBody, modalOk, modalExtra, modalCancel } from './dom.js';
 import { state } from './state.js';
 
 // ---------- helpers ----------
@@ -62,36 +62,36 @@ function modal(title, bodyNode, okLabel, danger, read) {
     // screen, so its caller gets null and unwinds instead of waiting forever.
     if (closeDialog) closeDialog();
     return new Promise((resolve) => {
-        const box = $('modal');
+        const box = modalBox;
         const opener = document.activeElement;
         const releaseTrap = trapFocus(box);
-        $('modal-title').textContent = title;
-        const body = $('modal-body');
+        modalTitle.textContent = title;
+        const body = modalBody;
         body.textContent = '';
         body.appendChild(bodyNode);
-        const ok = $('modal-ok');
+        const ok = modalOk;
         ok.textContent = okLabel || 'OK';
         // The colour comes from the theme, not from a hex painted here.
         ok.className = 'primary-btn' + (danger ? ' danger' : '');
         box.classList.remove('hidden');
         const close = (value) => {
             box.classList.add('hidden');
-            $('modal-extra').textContent = '';
-            $('modal-ok').onclick = null;
-            $('modal-cancel').onclick = null;
+            modalExtra.textContent = '';
+            modalOk.onclick = null;
+            modalCancel.onclick = null;
             closeDialog = null;
             releaseTrap();
             refocus(opener);
             resolve(value);
         };
-        $('modal-ok').onclick = () => {
+        modalOk.onclick = () => {
             const input = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */
                 (body.querySelector('input, textarea'));
             // `read` lets a dialog answer with more than the text field (the
             // new-note dialog also answers with the folder it targets).
             close(read ? read(body) : (input ? input.value : true));
         };
-        $('modal-cancel').onclick = () => close(null);
+        modalCancel.onclick = () => close(null);
         const field = /** @type {HTMLInputElement | HTMLTextAreaElement | null} */
             (body.querySelector('input, textarea'));
         if (field) {
@@ -105,7 +105,7 @@ function modal(title, bodyNode, okLabel, danger, read) {
                 input.addEventListener('keydown', (ev) => {
                     if (ev.key !== 'Enter' || ev.isComposing) return;
                     ev.preventDefault();
-                    $('modal-ok').click();
+                    modalOk.click();
                 });
             }
         } else {
@@ -176,14 +176,14 @@ function confirmBox(title, message) {
 function modalChoice(title, bodyNode, actions) {
     if (closeDialog) closeDialog();
     return new Promise((resolve) => {
-        const box = $('modal');
+        const box = modalBox;
         const opener = document.activeElement;
         const releaseTrap = trapFocus(box);
-        $('modal-title').textContent = title;
-        const body = $('modal-body');
+        modalTitle.textContent = title;
+        const body = modalBody;
         body.textContent = '';
         body.appendChild(bodyNode);
-        const extra = $('modal-extra');
+        const extra = modalExtra;
         extra.textContent = '';
         let done = false;
         const close = (value) => {
@@ -191,8 +191,8 @@ function modalChoice(title, bodyNode, actions) {
             done = true;
             box.classList.add('hidden');
             extra.textContent = '';
-            $('modal-ok').onclick = null;
-            $('modal-cancel').onclick = null;
+            modalOk.onclick = null;
+            modalCancel.onclick = null;
             closeDialog = null;
             releaseTrap();
             refocus(opener);
@@ -203,11 +203,11 @@ function modalChoice(title, bodyNode, actions) {
             button.onclick = () => close(action);
             extra.appendChild(button);
         });
-        const ok = $('modal-ok');
+        const ok = modalOk;
         ok.textContent = actions[0].label;
         ok.className = 'primary-btn' + (actions[0].danger ? ' danger' : '');
         ok.onclick = () => close(actions[0]);
-        $('modal-cancel').onclick = () => close(null);
+        modalCancel.onclick = () => close(null);
         closeDialog = () => close(null);
         box.classList.remove('hidden');
         // B116: the first action takes the focus, so a keyboard user can answer

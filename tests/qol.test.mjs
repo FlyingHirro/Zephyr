@@ -387,6 +387,14 @@ const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const reached = [...new Set([...appSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
 const missing = reached.filter((id) => !ids.has(id));
 check('every id the app reaches for exists in index.html', missing.length === 0, missing.join(' '));
+// B112: the dialog elements are captured once in dom.js, before any note is
+// previewed, and used by reference. A heading whose slug is "modal" must not be
+// able to shadow them through a call-time getElementById, so the dialog modules
+// never look them up again.
+for (const f of ['modals.js', 'events.js']) {
+    check(`B112: ${f} uses the captured dialog references`,
+        !/\$\('modal/.test(readFileSync(appDir + f, 'utf8')));
+}
 check('index.html loads one ES module and nothing else',
     (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="main.js"></script>'));
 check('the app imports qol.js as a module', /^import \* as Q from '\.\.\/qol\.js';$/m.test(appSrc));
@@ -676,7 +684,7 @@ test('every icon the app references exists in the sprite', () => {
 test('a dialog can be cancelled with Esc or the backdrop', () => {
     assert.ok(appSrc.includes('let closeDialog = null'), 'modal must keep a cancel handle');
     assert.ok(appSrc.includes("if (o.id === 'modal')"), 'backdrop click on the dialog should cancel, not just hide');
-    assert.ok(/if \(!\$\('modal'\)\.classList\.contains\('hidden'\)\) \{/.test(appSrc), 'Esc should resolve the dialog');
+    assert.ok(/if \(!modalBox\.classList\.contains\('hidden'\)\) \{/.test(appSrc), 'Esc should resolve the dialog');
     // Hiding it without resolving would leave deleteFlow / ask awaiting forever.
     assert.ok(appSrc.includes('closeDialog = () => close(null)'), 'the modal must hand the backdrop and Esc a cancel');
     assert.ok(appSrc.includes('closeDialog = null'), 'the handle is cleared once the dialog resolves');
