@@ -13,6 +13,7 @@ playwright plus Chromium.
 Run: python tests/test_reliability_025.py   (or: python -m unittest discover -s tests)
 """
 import sys
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,8 +37,14 @@ class FolderPickerTest(BrowserHarness):
             page.fill("#editor", "typed behind the picker")
             expect(page.locator("#modal-title")).to_have_text("Unsaved changes")
             page.locator("#modal button", has_text="Save them all").click()
+            # The stats line already said "notes" for the first vault, so it is
+            # no sign that the save landed: wait for the bytes themselves.
+            saved = root / "Alpha.md"
+            deadline = time.monotonic() + 5
+            while saved.read_text(encoding="utf-8") == "alpha body\n" and time.monotonic() < deadline:
+                page.wait_for_timeout(50)
             expect(page.locator("#vault-stats")).to_contain_text("notes")
-            self.assertEqual((root / "Alpha.md").read_text(encoding="utf-8"),
+            self.assertEqual(saved.read_text(encoding="utf-8"),
                              "typed behind the picker",
                              "the text typed behind the picker was lost")
 
