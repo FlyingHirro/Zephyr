@@ -90,6 +90,12 @@ fn shared_text_rules_hold() {
         assert_eq!(valid_date(raw), want, "valid_date({raw:?})");
         assert_eq!(extract_due(&format!("call 📅 {raw} soon")), want, "due date of {raw:?}");
     }
+    for c in f["fold"].as_array().unwrap() {
+        assert_eq!(fold(c["text"].as_str().unwrap()), c["fold"].as_str().unwrap());
+    }
+    for c in f["search_terms"].as_array().unwrap() {
+        assert_eq!(search_terms(c["query"].as_str().unwrap()), strings(&c["terms"]), "terms of {}", c["query"]);
+    }
     for c in f["prose"].as_array().unwrap() {
         let content = c["content"].as_str().unwrap();
         let why = c["why"].as_str().unwrap();

@@ -19,3 +19,15 @@ pub fn read_asset(path: String, state: tauri::State<'_, AppState>) -> Result<Ass
     let path = vault_path(&state, &path)?;
     read_asset_at(&path)
 }
+
+/// Where the picture in `![[name]]` is, or null.
+#[tauri::command(async)]
+pub fn find_asset(
+    root: String,
+    note: String,
+    name: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let found = find_asset_at(&vault_path(&state, &root)?, &vault_path(&state, &note)?, &name);
+    Ok(found.map(|p| p.to_string_lossy().to_string()))
+}

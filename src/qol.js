@@ -65,8 +65,35 @@ function outline(text, cap) {
 
 // ---------- fuzzy matching (switcher, palette, link completion) ----------
 
+// Text as search compares it: lowercase, and a Latin letter without its accent
+// (`fold` in search.rs). `at(i)` is where folded position i sits in the text,
+// since a dropped mark or a grown letter moves everything after it.
+function foldText(text) {
+    const src = String(text);
+    if (/^[\x00-\x7f]*$/.test(src)) return { text: src.toLowerCase(), at: (i) => i };
+    let out = '', pos = 0;
+    const map = [];
+    for (const ch of src) {
+        const apart = ch.normalize('NFD');
+        const plain = (/^[A-Za-z]/.test(apart) ? apart : ch).toLowerCase().replace(/[\u0300-\u036f]/g, '');
+        for (let i = 0; i < plain.length; i++) map.push(pos);
+        out += plain;
+        pos += ch.length;
+    }
+    map.push(pos);
+    return { text: out, at: (i) => map[i] };
+}
+
+// The words of a search, folded, each once; "quoted words" stay together
+// (search_terms in search.rs).
+function searchTerms(query) {
+    const words = foldText(query).text.split('"')
+        .flatMap((part, i) => (i % 2 ? [part.trim()] : part.split(/\s+/)));
+    return [...new Set(words.filter(Boolean))];
+}
+
 function fuzzy(query, text) {
-    const q = String(query).toLowerCase(), t = String(text).toLowerCase();
+    const q = foldText(query).text, folded = foldText(text), t = folded.text;
     if (!q) return { score: 1, marks: [] };
     const direct = t.indexOf(q);
     if (direct >= 0) return { score: 1000 - direct + (t.startsWith(q) ? 200 : 0), marks: [] };
@@ -75,7 +102,7 @@ function fuzzy(query, text) {
     for (const ch of q) {
         const at = t.indexOf(ch, i);
         if (at < 0) return null;
-        marks.push(at);
+        marks.push(folded.at(at));
         i = at + 1;
     }
     return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
@@ -354,9 +381,32 @@ function proseLines(text) {
     return out;
 }
 
+// The image types the preview shows (mime_for in attachments.rs knows them all).
+const isImageName = (name) => /\.(png|jpe?g|gif|webp|svg|bmp)$/i.test(String(name).trim());
+
+// What ![[Note]] or ![[Note#Heading]] shows: the note without its frontmatter,
+// or one section, down to the next heading of its level. `anchor` is a heading's
+// slug. Null when the note has no such heading.
+function embedText(text, anchor) {
+    const lines = String(text).replace(/\r\n/g, '\n').split('\n');
+    if (anchor) {
+        const heads = outline(lines.join('\n'), 10000);
+        const at = heads.findIndex((h) => h.id === anchor);
+        if (at < 0) return null;
+        const next = heads.slice(at + 1).find((h) => h.level <= heads[at].level);
+        return lines.slice(heads[at].line - 1, next ? next.line - 1 : undefined).join('\n');
+    }
+    if (lines[0].trim() === '---') {
+        const close = lines.findIndex((l, i) => i > 0 && /^(---|\.\.\.)\s*$/.test(l));
+        if (close > 0) lines.splice(0, close + 1);
+    }
+    return lines.join('\n');
+}
+
 // The link targets in a note's prose, as written: [[Note]], [[Note#Heading]],
 // [[Note|alias]] and [[Note#Heading|alias]] all name "Note". Links inside
-// code or frontmatter are not links (extract_links in index.rs agrees).
+// code or frontmatter are not links, and ![[photo.png]] is a picture, not a
+// note nobody wrote (extract_links in index.rs agrees).
 function wikiLinks(text) {
     const out = [];
     for (const src of proseLines(text)) {
@@ -367,7 +417,8 @@ function wikiLinks(text) {
             const close = src.indexOf(']]', open + 2);
             if (close < 0) break;
             const name = src.slice(open + 2, close).split(/[|#]/)[0].trim();
-            if (name) out.push(name);
+            const picture = src[open - 1] === '!' && isImageName(name);
+            if (name && !picture) out.push(name);
             cursor = close + 2;
         }
     }
@@ -489,13 +540,40 @@ function groupTasks(tasks) {
     return [...byFile.entries()].sort((a, b) => a[0].localeCompare(b[0]));
 }
 
-// Search hits arrive with every matching line; this trims them for display
-// and finds where the term sits in each line so it can be highlighted.
+// The trash, grouped for its dialog: a top-level folder with two files or more
+// is a group that can go back whole, and everything else stands alone.
+function trashGroups(items) {
+    const byFolder = new Map();
+    for (const t of items || []) {
+        const cut = t.home.indexOf('/');
+        const folder = cut < 0 ? '' : t.home.slice(0, cut);
+        if (!byFolder.has(folder)) byFolder.set(folder, []);
+        byFolder.get(folder).push(t);
+    }
+    return [...byFolder].map(([folder, list]) => ({ folder: list.length > 1 ? folder : '', items: list }));
+}
+
+// Search hits arrive with their best lines first; this trims them for display
+// and finds where the words sit in each line so they can be highlighted.
+// `marks` are [start, end) pairs in order, never overlapping; `idx` is the first.
 function matchLines(hit, term, limit) {
-    const lower = String(term).toLowerCase();
+    const terms = searchTerms(term);
     return (hit.matches || []).slice(0, limit || 3).map(m => {
         const text = String(m.text || '');
-        return { line: m.line, text, idx: text.toLowerCase().indexOf(lower) };
+        const folded = foldText(text);
+        const found = [];
+        for (const word of terms) {
+            for (let i = folded.text.indexOf(word); i >= 0; i = folded.text.indexOf(word, i + word.length))
+                found.push([folded.at(i), folded.at(i + word.length)]);
+        }
+        found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+        const marks = [];
+        for (const span of found) {
+            const before = marks[marks.length - 1];
+            if (before && span[0] < before[1]) before[1] = Math.max(before[1], span[1]);
+            else marks.push(span);
+        }
+        return { line: m.line, text, idx: marks.length ? marks[0][0] : -1, marks };
     });
 }
 
@@ -1103,7 +1181,7 @@ function sizedCache(limit) {
     };
 }
 
-export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
+export { foldText, searchTerms, isImageName, embedText, trashGroups, sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,

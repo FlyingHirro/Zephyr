@@ -444,6 +444,93 @@ pub fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
     Err(format!("too many files already named {name} in {}", dir.display()))
 }
 
+/// One file in the trash. `item` names it inside `.trash/`; `home` is the path
+/// in the vault it goes back to. Both use forward slashes.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct TrashItem {
+    pub item: String,
+    pub home: String,
+    pub bytes: u64,
+    pub mtime_ms: u64,
+}
+
+/// `Alpha.md~2` without the suffix `move_to_trash` gave it. A file's suffix comes
+/// after its extension, where no title puts one.
+fn without_trash_suffix(name: &str) -> &str {
+    match name.rsplit_once('~') {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
+/// Where a trashed file belongs. A folder keeps a `~2` of its own unless the
+/// folder it would have collided with is in the trash beside it.
+fn trash_home(trash: &Path, item: &str) -> String {
+    let parts: Vec<&str> = item.split('/').collect();
+    let mut dir = trash.to_path_buf();
+    let mut home = Vec::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        let base = without_trash_suffix(part);
+        let is_suffix =
+            if i + 1 == parts.len() { Path::new(base).extension().is_some() } else { dir.join(base).is_dir() };
+        home.push(if is_suffix { base } else { part });
+        dir.push(part);
+    }
+    home.join("/")
+}
+
+/// Every file in the vault's trash, by where it goes back to.
+pub fn list_trash(vault: &Path) -> Vec<TrashItem> {
+    let trash = vault.join(TRASH_DIR);
+    let mut out: Vec<TrashItem> = WalkDir::new(&trash)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| {
+            let item = e.path().strip_prefix(&trash).ok()?.to_string_lossy().replace('\\', "/");
+            let bytes = e.metadata().map(|m| m.len()).unwrap_or(0);
+            Some(TrashItem { home: trash_home(&trash, &item), item, bytes, mtime_ms: mtime_ms(e.path()) })
+        })
+        .collect();
+    out.sort_by_cached_key(|t| (t.home.to_lowercase(), t.item.clone()));
+    out
+}
+
+/// Puts one trashed file back where it was deleted from, making its folder again
+/// if that is gone. Nothing is overwritten: a taken path is an error and the
+/// file stays in the trash. Answers the file's new path.
+pub fn restore_from_trash(vault: &Path, item: &str) -> Result<PathBuf, String> {
+    let trash = vault.join(TRASH_DIR);
+    let plain = |part: &str| !matches!(part, "" | "." | "..") && !part.contains('\\');
+    if !item.split('/').all(plain) {
+        return Err(format!("Refused: {item} is not a file in the trash"));
+    }
+    let from = inside_vault(&trash.canonicalize().map_err(|_| "The trash is empty".to_string())?, &trash.join(item))?;
+    if !from.is_file() {
+        return Err(format!("{item} is not in the trash anymore"));
+    }
+    let home = trash_home(&trash, item);
+    let target = inside_vault(&vault.canonicalize().map_err(|e| e.to_string())?, &vault.join(&home))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    move_no_clobber(&from, &target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!("A file already exists at {home}; rename or move it before restoring this one")
+        } else {
+            format!("{home}: {e}")
+        }
+    })?;
+    // Folders this emptied go too. remove_dir refuses one that still holds a file.
+    for dir in from.ancestors().skip(1).take_while(|d| *d != trash) {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+    }
+    Ok(target)
+}
+
 /// Move a file to `to` only if nothing is there, decided by the filesystem in
 /// one step rather than by an `exists()` check a moment earlier: a hard link
 /// fails with `AlreadyExists` on an occupied name, and the original is removed

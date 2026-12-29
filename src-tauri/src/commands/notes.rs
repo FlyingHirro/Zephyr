@@ -89,6 +89,21 @@ pub fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<St
     Ok(trash.to_string_lossy().to_string())
 }
 
+/// What the vault's trash holds.
+#[tauri::command(async)]
+pub fn trash_list(state: tauri::State<'_, AppState>) -> Result<Vec<TrashItem>, String> {
+    let vault =
+        state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
+    Ok(list_trash(&vault))
+}
+
+/// Puts a trashed file back where it was deleted from; answers its path in the
+/// vault, with forward slashes. Nothing is overwritten.
+#[tauri::command(async)]
+pub fn trash_restore(item: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    restore_at(&state, &item)
+}
+
 /// Every folder in the vault, empty ones included (B89): the tree draws the
 /// disk, not just the note index.
 #[tauri::command(async)]
