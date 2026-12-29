@@ -385,10 +385,32 @@ echo "from a pipe" | zephyr-cli add "Inbox/Piped"
 zephyr-cli tasks --open                 # open tasks across the vault
 zephyr-cli tags project                 # notes tagged #project, nested tags included
 zephyr-cli backlinks Alpha              # notes that link to Alpha
+zephyr-cli links Alpha                  # what Alpha links to, missing notes marked
+zephyr-cli unresolved                   # links that reach no note
+zephyr-cli orphans                      # notes with no links in or out
+zephyr-cli outline Alpha                # headings with their line numbers
+zephyr-cli props Alpha                  # the frontmatter as JSON
+zephyr-cli folder Projects              # a folder's notes with their frontmatter
 zephyr-cli stats                        # vault totals
 ```
 
-A note can be named by its name (`Alpha`), its path in the vault (`Projects/Alpha`), or a full path. Output is indented on a terminal and printed on one line when piped; use `--pretty` or `--compact` to choose. The exit code is `0` on success, `1` if the command failed and `2` for bad usage.
+And to change notes:
+
+```bash
+zephyr-cli append Alpha "one more line"       # at the end; prepend adds under the frontmatter
+zephyr-cli insert Alpha 12 "a new line 12"
+zephyr-cli edit Alpha < new-text.md           # replaces the whole content
+zephyr-cli task Alpha 8 --done                # or --open
+zephyr-cli set-prop Alpha status active       # rm-prop removes a key
+zephyr-cli rename Alpha Beta                  # links to the note are rewritten
+zephyr-cli move Beta Archive                  # so are they here
+zephyr-cli delete Beta                        # goes to the vault's trash
+zephyr-cli restore Beta                       # and comes back
+```
+
+`rename`, `move` and `delete` take `--dry-run`, which prints what would change and changes nothing.
+
+A note can be named by its name (`Alpha`), its path in the vault (`Projects/Alpha`), or a full path. Text comes from the arguments, or from stdin when there are none. Lists stop at 500 results and `search` at 60; `--limit <n>` changes that. Output is indented on a terminal and printed on one line when piped; use `--pretty` or `--compact` to choose. The exit code is `0` on success, `1` if the command failed, `2` for bad usage and `3` if the note changed on disk meanwhile, in which case nothing was written.
 
 Example: quick capture from anywhere.
 
@@ -396,7 +418,17 @@ Example: quick capture from anywhere.
 zephyr-cli add "Inbox/$(date +%F-%H%M)" "Call back about the lease"
 ```
 
-To put `zephyr-cli` on your PATH on Linux, run `./Zephyr.sh --install`.
+The installers include `zephyr-cli`: the Linux packages put it on your PATH, and on Windows it sits next to the app's `.exe`. From a source checkout on Linux, run `./Zephyr.sh --install`.
+
+### Use the vault from an AI assistant (MCP)
+
+`zephyr-cli mcp` serves the vault to any assistant that speaks the [Model Context Protocol](https://modelcontextprotocol.io). Add it to the assistant's MCP configuration, with the full path to `zephyr-cli` if it is not on your PATH:
+
+```json
+{"mcpServers": {"zephyr": {"command": "zephyr-cli", "args": ["mcp", "--vault", "/path/to/vault"]}}}
+```
+
+The tools are the commands above (`list` is called `notes`), so **the assistant can change, move and delete notes**, inside that vault only. Deleted notes go to the trash. The [`skills/`](../skills) folder has instructions an assistant can load to use the CLI and the server well.
 
 ---
 
