@@ -197,9 +197,13 @@ zephyr-cli tasks  --vault ~/notes --open   # or --done
 zephyr-cli tags   --vault ~/notes          # counts; `tags work` lists the notes tagged #work (and #work/...)
 zephyr-cli backlinks --vault ~/notes Alpha
 zephyr-cli stats  --vault ~/notes
+zephyr-cli rename --vault ~/notes Alpha Beta --dry-run   # the plan, nothing written
+zephyr-cli mcp    --vault ~/notes          # the same commands as MCP tools over stdio
 ```
 
-You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be named by its name (`Alpha`), its vault path (`Projects/Alpha`) or a full path, and a vault path wins over a name. `add` creates folders as needed and refuses to overwrite. Output is indented on a terminal and on one line when piped (`--pretty` and `--compact` override this). Exit codes are 0 for success, 1 when the command failed and 2 for bad usage. Errors go to stderr as `{"error": "..."}`.
+You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be named by its name (`Alpha`), its vault path (`Projects/Alpha`) or a full path, and a vault path wins over a name. `add` creates folders as needed and refuses to overwrite. Output is indented on a terminal and on one line when piped (`--pretty` and `--compact` override this). `--help` lists every command, reading and writing. Writes go through the app's conflict-checked save. Exit codes are 0 for success, 1 when the command failed, 2 for bad usage and 3 for a conflict: the note changed on disk since it was read, and nothing was written. Errors go to stderr as `{"error": "..."}`.
+
+`mcp` (`crates/vault/src/mcp.rs`) speaks JSON-RPC 2.0, one message per line. Each tool runs the command it is named after, except `list`, which is served as `notes`. The user guide has the client configuration, and `skills/` the instructions for agents.
 
 ## Development and tests
 

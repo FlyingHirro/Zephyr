@@ -10,7 +10,7 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 - **Starts in about a quarter of a second** on a desktop Linux machine, and uses the system WebView through Tauri, so there is no bundled browser. Most of its idle memory belongs to the WebView itself ([numbers](docs/ARCHITECTURE.md#performance)).
 - **Careful with your files.** Every save is atomic and checks the file's version, so a change made outside the app shows up as a conflict for you to resolve instead of being overwritten. Line endings are kept as they were. Drafts that cannot be saved go to a recovery journal, and deleted notes go to `.trash/`.
 - **Private by default.** There is no telemetry, and notes are treated as untrusted: remote images are blocked, so opening a note never tells anyone you read it.
-- **Scriptable.** `zephyr-cli` lists, searches, reads and adds notes as JSON, using the same code as the app.
+- **Scriptable.** `zephyr-cli` reads, searches and edits a vault as JSON, using the same code as the app, and `zephyr-cli mcp` serves it to AI assistants.
 
 ## Screenshots
 
@@ -64,9 +64,11 @@ zephyr-cli search --vault ~/notes "graph view"
 zephyr-cli get    --vault ~/notes Projects/Alpha     # content, metadata and backlinks
 zephyr-cli tasks  --vault ~/notes --open
 zephyr-cli add    --vault ~/notes "Inbox/Idea" "text of the note"
+zephyr-cli rename --vault ~/notes Alpha Beta --dry-run    # the links it would rewrite
+zephyr-cli mcp    --vault ~/notes                         # MCP server over stdio
 ```
 
-`zephyr-cli --help` lists all the commands. Set `ZEPHYR_VAULT` to skip `--vault`.
+`zephyr-cli --help` lists all the commands, and the [user guide](docs/USER_GUIDE.md#command-line-zephyr-cli) explains them and the MCP setup. Set `ZEPHYR_VAULT` to skip `--vault`. The installers include `zephyr-cli`.
 
 ## How it works
 
