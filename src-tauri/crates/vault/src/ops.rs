@@ -136,12 +136,23 @@ pub fn insert_text(content: &str, line: usize, text: &str) -> Result<String, Str
 /// byte: line endings, code blocks and the text around the link included.
 /// Returns the new content and how many links were rewritten.
 pub fn rewrite_links(content: &str, table: &LinkTable, old_path: &str, new_text: &str) -> (String, usize) {
+    rewrite_links_with(content, table, old_path, |_| new_text.to_string())
+}
+
+/// `rewrite_links`, with the new text chosen per link from the name it was
+/// written with, so a caller can keep each link's own style.
+pub fn rewrite_links_with(
+    content: &str,
+    table: &LinkTable,
+    old_path: &str,
+    new_text: impl Fn(&str) -> String,
+) -> (String, usize) {
     let mut by_line: HashMap<usize, (String, usize)> = HashMap::new();
     for line in prose_lines(content) {
         let text = line.text.as_ref();
         // The masked line keeps every byte offset of the raw one, so the edits
         // found here apply to `line.raw` unchanged.
-        let mut edits: Vec<(usize, usize)> = Vec::new();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut cursor = 0usize;
         while let Some(pos) = text[cursor..].find("[[") {
             let start = cursor + pos + 2;
@@ -155,14 +166,14 @@ pub fn rewrite_links(content: &str, table: &LinkTable, old_path: &str, new_text:
                 continue;
             }
             let lead = head.len() - head.trim_start().len();
-            edits.push((start + lead, start + lead + name.len()));
+            edits.push((start + lead, start + lead + name.len(), new_text(name)));
         }
         if edits.is_empty() {
             continue;
         }
         let mut rebuilt = line.raw.to_string();
-        for (s, e) in edits.iter().rev() {
-            rebuilt.replace_range(*s..*e, new_text);
+        for (s, e, text) in edits.iter().rev() {
+            rebuilt.replace_range(*s..*e, text);
         }
         by_line.insert(line.number, (rebuilt, edits.len()));
     }
