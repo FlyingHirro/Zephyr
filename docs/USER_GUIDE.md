@@ -72,7 +72,7 @@ That's the core of Zephyr. The rest of this guide covers each feature in depth.
 - **Open a vault** with `Ctrl+O`, or with the folder button at the top of the sidebar. When a vault is already open, `Ctrl+O` opens the quick switcher; use the command palette's *Open vault folder* command to switch to another vault.
 - **The file tree** in the sidebar shows notes (`.md`) and canvases (`.canvas`). Click a folder heading to fold it. Change the sort order (name, last modified, word count or recently opened) from the command palette's *Sort the file tree* command or in Settings.
 - **Pin a note** with `Ctrl+Shift+P`. Pinned notes are listed first in the quick switcher.
-- **Rename** the current note with `Ctrl+R`.
+- **Rename** the current note with `Ctrl+R`, or any note from its right-click menu. If other notes link to it, Zephyr shows the lines that would change and asks whether to update those links or leave them as written. Links inside code are never touched. Moving a note or renaming a folder does not update links.
 - **Delete** a note with the trash button or the *Move this note to the trash* command. Deleted notes are moved to `.trash/` inside the vault, never erased, so you can recover one by moving it back.
 - **Changes from outside the app** show up automatically. You can edit notes in another editor, or pull them from git, while Zephyr is open. See [Saving, conflicts and recovery](#saving-conflicts-and-recovery) for what happens when both change the same file.
 
