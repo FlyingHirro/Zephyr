@@ -119,3 +119,50 @@ fn move_path_to_root_lands_in_the_vault() {
     let moved = move_path_in(&state, &root.join("Projects/Alpha.md").to_string_lossy(), "").unwrap();
     assert_eq!(PathBuf::from(&moved), root.join("Alpha.md"));
 }
+
+#[test]
+fn a_rename_rewrites_only_the_notes_that_were_shown_as_they_were_shown() {
+    let root = temp_vault("rename-links");
+    let state = vault_state(&root);
+    let at = |name: &str| root.join(name).to_string_lossy().to_string();
+    write(&root.join("Beta.md"), "# b\n");
+    write(&root.join("A.md"), "see [[Beta]]\r\n");
+    write(&root.join("B.md"), "see [[Beta]]\n");
+    write(&root.join("C.md"), "nothing yet\n");
+
+    let preview = rename_preview_at(&state, &at(""), &at("Beta.md"), "Delta").unwrap();
+    assert_eq!(preview.notes.iter().map(|n| n.path.clone()).collect::<Vec<_>>(), [at("A.md"), at("B.md")]);
+    assert!(root.join("Beta.md").exists(), "a preview writes nothing");
+    let shown: Vec<ShownNote> =
+        preview.notes.iter().map(|n| ShownNote { path: n.path.clone(), revision: n.revision.clone() }).collect();
+
+    // After the preview, B changes and C starts linking.
+    fs::write(root.join("B.md"), "see [[Beta]], edited\n").unwrap();
+    fs::write(root.join("C.md"), "now [[Beta]]\n").unwrap();
+    let out = rename_with_links_at(&state, &at(""), &at("Beta.md"), "Delta", &shown).unwrap();
+
+    assert_eq!(out.path, at("Delta.md"));
+    assert!(root.join("Delta.md").exists() && !root.join("Beta.md").exists());
+    assert_eq!(out.updated, [at("A.md")]);
+    assert_eq!(out.left, [at("B.md"), at("C.md")]);
+    assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "see [[Delta]]\r\n");
+    assert_eq!(fs::read_to_string(root.join("B.md")).unwrap(), "see [[Beta]], edited\n");
+    assert_eq!(fs::read_to_string(root.join("C.md")).unwrap(), "now [[Beta]]\n");
+}
+
+#[test]
+fn a_rename_that_cannot_happen_rewrites_nothing() {
+    let root = temp_vault("rename-links-refused");
+    let state = vault_state(&root);
+    let at = |name: &str| root.join(name).to_string_lossy().to_string();
+    write(&root.join("Beta.md"), "[[Beta#Top]]\n");
+    write(&root.join("Taken.md"), "t\n");
+    write(&root.join("A.md"), "[[Beta]]\n");
+
+    assert!(rename_preview_at(&state, &at(""), &at("Beta.md"), "Taken").is_err());
+    assert!(rename_with_links_at(&state, &at(""), &at("Beta.md"), "Taken", &[]).is_err());
+    assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), "[[Beta]]\n");
+    // "C#" would read as a heading of "C" inside a link.
+    let preview = rename_preview_at(&state, &at(""), &at("Beta.md"), "C#").unwrap();
+    assert!(!preview.linkable && preview.notes.is_empty());
+}

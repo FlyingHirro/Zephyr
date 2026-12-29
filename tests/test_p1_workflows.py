@@ -69,7 +69,9 @@ class RenameTest(BrowserHarness):
             self.act(page, "rename-file")
             page.fill("#rename-input", "Release 1.2")
             page.press("#rename-input", "Enter")
+            page.click("#modal-ok")          # Beta links here: update its link
             expect(page.locator("#current-file")).to_have_text("Release 1.2")
+            self.assertEqual((root / "Beta.md").read_bytes(), b"[[Release 1.2]]\n")
             expect(page.locator(".tree-name", has_text="Release 1.2")).to_have_count(1)
             self.assertTrue((root / "Release 1.2.md").is_file())
             self.assertFalse((root / "Alpha.md").exists())

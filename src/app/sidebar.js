@@ -447,6 +447,71 @@ function showTreeMenu(ev, target) {
 
 // ---------- create / rename / delete targets ----------
 
+// A rename in three steps: ask the backend which links would change, show them,
+// and rename. Answers { path, updated, left } or null when it was called off.
+// `updated` lists the notes rewritten, so the caller can re-read an open one.
+/** @returns {Promise<{path: string, updated: string[], left: number, linkable?: boolean}|null>} */
+async function renameWithLinks(path, newName) {
+    const inbound = ((state.index && state.index.backlinks[path]) || []).filter((p) => p !== path).length;
+    /** @type {import('../core/ipc.js').RenamePreview} */
+    const preview = await invoke('rename_preview', { root: state.root, path, newName });
+    if (preview.notes.length) {
+        const links = preview.notes.reduce((n, note) => n + note.links, 0);
+        const action = await modalChoice('Update the links to this note?',
+            linkPreview(preview.notes, path, links), [
+                { kind: 'update', label: `Rename and update ${links} link${links === 1 ? '' : 's'}` },
+                { kind: 'leave', label: 'Rename, leave links as written' },
+            ]);
+        if (!action) return null;
+        if (action.kind === 'update') {
+            // A note with a draft of its own is not rewritten underneath it.
+            const notes = preview.notes
+                .filter((n) => { const s = docs.current(n.path); return !s || (!s.dirty && s.state === 'clean'); })
+                .map((n) => ({ path: n.path, revision: n.revision }));
+            /** @type {import('../core/ipc.js').RenameOutcome} */
+            const out = await invoke('rename_note_with_links', { root: state.root, path, newName, notes });
+            return { path: out.path, updated: out.updated, left: out.left.length };
+        }
+    }
+    const moved = await invoke('rename_note', { path, newName });
+    // Links ignore case, so a rename that only changes it breaks none of them.
+    const same = moved.toLowerCase() === path.toLowerCase();
+    return { path: moved, updated: [], left: same ? 0 : inbound, linkable: preview.linkable };
+}
+
+const PREVIEW_NOTES = 30, PREVIEW_LINES = 3;
+function linkPreview(notes, renamed, links) {
+    const body = el('div');
+    body.appendChild(el('div', undefined,
+        `${links} link${links === 1 ? '' : 's'} in ${notes.length} note${notes.length === 1 ? '' : 's'} will follow the new name.`));
+    const list = el('div', 'link-preview');
+    list.tabIndex = 0;                          // scrolls from the keyboard too
+    for (const note of notes.slice(0, PREVIEW_NOTES)) {
+        const pane = el('div', 'compare-pane');
+        pane.appendChild(el('div', 'link-preview-note',
+            relPath(note.path) + (note.path === renamed ? ' (this note)' : '')));
+        for (const line of note.lines.slice(0, PREVIEW_LINES)) {
+            pane.appendChild(el('div', 'link-preview-line before', '− ' + line.before.trim()));
+            pane.appendChild(el('div', 'link-preview-line after', '+ ' + line.after.trim()));
+        }
+        const more = note.lines.length - PREVIEW_LINES;
+        if (more > 0) pane.appendChild(el('div', 'compare-sub', `and ${more} more line${more === 1 ? '' : 's'}`));
+        list.appendChild(pane);
+    }
+    const rest = notes.length - PREVIEW_NOTES;
+    if (rest > 0) list.appendChild(el('div', 'compare-sub', `and ${rest} more note${rest === 1 ? '' : 's'}`));
+    body.appendChild(list);
+    return body;
+}
+
+function sayRenamed(oldPath, done) {
+    const said = [];
+    if (done.updated.length) said.push(`links updated in ${done.updated.length} note${done.updated.length === 1 ? '' : 's'}`);
+    if (done.left) said.push(`${done.left} note${done.left === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`
+        + (done.linkable === false ? ' (a link cannot hold # | [ or ])' : ''));
+    notice(said.length ? said.join('; ') : `renamed to “${baseName(done.path)}”`);
+}
+
 async function renameTarget(target) {
     if (!state.root) return;
     // An open note renames through the header's own transaction, draft and all.
@@ -455,9 +520,26 @@ async function renameTarget(target) {
         baseName(target.path), 'Rename');
     if (name === null) return;
     try {
-        const moved = target.kind === 'folder'
-            ? await invoke('rename_folder', { path: target.path, newName: name })
-            : await invoke('rename_note', { path: target.path, newName: name });
+        let done;
+        if (target.kind === 'folder') {
+            done = { path: await invoke('rename_folder', { path: target.path, newName: name }), updated: [], left: 0 };
+        } else {
+            // The open note may be one that links here: its text goes to the
+            // disk first, so the links are rewritten in what it says now.
+            const open = state.file ? docs.current(state.file) : null;
+            if (open && open.dirty) {
+                docs.clearFlush(open);
+                const result = await writeDocument(open, { lock: true });
+                if (result.status !== 'saved' && result.status !== 'clean') {
+                    fail('Nothing was renamed until the conflict is resolved.');
+                    await resolveConflict(open);
+                    return;
+                }
+            }
+            done = await renameWithLinks(target.path, name);
+            if (!done) return;
+        }
+        const moved = done.path;
         let reopen = null;
         if (state.file && (state.file === target.path || state.file.startsWith(target.path + vaultSep()))) {
             const open = docs.current(state.file);
@@ -469,7 +551,8 @@ async function renameTarget(target) {
         followPath(target.path, moved);
         await refresh(true);
         if (reopen) await navigate(reopen);
-        notice(`renamed to “${baseName(moved)}”`);
+        else if (done.updated.includes(state.file)) await checkDisk();
+        sayRenamed(target.path, done);
     } catch (e) { fail(e); }
 }
 
@@ -708,7 +791,6 @@ async function renameCurrent(raw) {
     // The backend keeps the document's own extension: "Release 1.2" stays a note,
     // and typing ".canvas" on a note is refused instead of converting it.
     const oldPath = state.file;
-    const inbound = (state.index && state.index.backlinks[oldPath]) || [];
     lockEditor(true);
     try {
         docs.clearFlush(session);
@@ -726,7 +808,9 @@ async function renameCurrent(raw) {
             refreshSaveBadge();
             return;
         }
-        const path = await invoke('rename_note', { path: state.file, newName: name });
+        const done = await renameWithLinks(state.file, name);
+        if (!done) return;
+        const path = done.path;
         docs.close(session.path);
         state.file = null;
         state.canvas = null;
@@ -735,11 +819,7 @@ async function renameCurrent(raw) {
         Q.renamePath(store, state.root, oldPath, path);
         await refresh(true);
         await navigate(path);
-        // Inbound links are left as written: rewriting other notes is a separate,
-        // previewed operation, not a side effect of renaming this one.
-        const now = (state.index && state.index.backlinks[path]) || [];
-        const still = inbound.filter((p) => p !== oldPath && !now.includes(p));
-        if (still.length) notice(`${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`);
+        sayRenamed(oldPath, done);
     } catch (e) { fail(e); }
     finally { lockEditor(false); }
 }

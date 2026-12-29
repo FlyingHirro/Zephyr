@@ -123,6 +123,8 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         get_backlinks,
         apply_task_edit,
         rename_note,
+        rename_preview,
+        rename_note_with_links,
         read_canvas,
         save_canvas,
         list_canvas,
