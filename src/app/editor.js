@@ -7,7 +7,7 @@ import { prefs, S, state } from './state.js';
 import { transport } from './ipc.js';
 import { baseName, comparePane, el, fail, modalChoice, notice, relPath } from './modals.js';
 import { refresh } from './sidebar.js';
-import { applyView, renderLinks, renderPreview } from './preview.js';
+import { applyView, embedTexts, renderLinks, renderPreview } from './preview.js';
 import { ensureDrawing } from './views.js';
 import { renderOutline } from './tabs.js';
 import { closeCellEditor } from './editing.js';
@@ -84,6 +84,7 @@ async function writeDocument(session, options) {
 }
 
 function afterSave(session) {
+    embedTexts.delete(session.path);     // the notes that embed it read it again
     setDiskBadge(false);
     refreshSaveBadge();
     // Bytes typed while the write was in flight are newer than what landed: the

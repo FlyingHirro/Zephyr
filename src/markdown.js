@@ -857,6 +857,17 @@ function parseInline(text) {
         s = s.replace(/\[([^\[\]]+)\]\[([^\[\]]*)\]/g, link);
         s = s.replace(/(?<![\[\]!\w])\[([^\[\]]+)\](?![[(\]:])/g, (whole, text) => link(whole, text, ''));
     }
+    // ![[photo.png]] and ![[Note]] show the thing itself. The page fills them in
+    // (app/preview.js); until then, or if it cannot, a note is a plain link.
+    s = s.replace(/!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, name, alias) => {
+        const raw = name.trim();
+        if (Q.isImageName(raw)) {
+            const size = /^(\d{1,4})(?:x(\d{1,4}))?$/.exec((alias || '').trim());
+            const at = size ? ` width="${size[1]}"${size[2] ? ` height="${size[2]}"` : ''}` : '';
+            return `<img data-embed="${raw}" alt="${size || !alias ? raw : alias}"${at} />`;
+        }
+        return `<span class="embed">[[${name}${alias ? '|' + alias : ''}]]</span>`;
+    });
     // s is already escaped here, so the label must not be escaped again
     // (that turned [[A & B]] into the visible text "A &amp; B").
     // [[Note]], [[Note#Heading]] and [[Note|alias]] all work; the anchor becomes

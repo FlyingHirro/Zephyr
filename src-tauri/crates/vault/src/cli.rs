@@ -19,7 +19,8 @@ Usage: zephyr-cli <command> [arguments] [--vault <dir>] [--pretty|--compact]
 
 Reading:
   list                    every note: path, name, words, tags, links, headings
-  search <query>          full-text search, best matches first
+  search <query>          notes holding every word, best matches first; case
+                          and accents are ignored, \"quoted words\" stay together
   get <note>              one note's content plus metadata and backlinks
   tasks [--open|--done]   every `- [ ]` task in the vault
   tags [<tag>]            tag counts, or the notes carrying <tag> (nested tags
@@ -70,8 +71,8 @@ Options:
 
 Exit codes: 0 ok · 1 the command failed · 2 bad usage · 3 the note changed on
 disk since the command read it (a conflict; nothing was written). Errors are
-printed to stderr as {\\\"error\\\": \\\"...\\\"}; a conflict adds {\\\"status\\\":
-\\\"conflict\\\"}.
+printed to stderr as {\"error\": \"...\"}; a conflict adds {\"status\":
+\"conflict\"}.
 ";
 
 /// A failed command: the message, the process exit code, and — for a conflict —

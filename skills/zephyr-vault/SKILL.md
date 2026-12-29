@@ -31,7 +31,7 @@ This skill is the reading half. Changes: `zephyr-vault-writing`. MCP wiring:
 ## Commands
 
 - `list` — every note: `{headings[], links[], mtime_ms, name, path, rel, size, tags[], words}`
-- `search <query>` — full text, best matches first: `[{matches: [{line, text}], name, path, rel, score}]`
+- `search <query>` — full text, best matches first. Every word must be in the note (its name counts), case and accents are ignored, `'"two words"'` stay together: `[{matches: [{line, text}], name, path, rel, score}]`
 - `get <note>` — the `list` fields plus `{backlinks: [rel...], content: "raw markdown"}`
 - `tasks [--open|--done]` — every task line: `[{done, indent, line, path, rel, text}]` (the lines feed `task`)
 - `tags` — `[{count, tag}]`; `tags <tag>` — `{notes: [list entries], tag}` (nested tags such as `work/deep` included)

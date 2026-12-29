@@ -40,6 +40,7 @@ These guarantees must survive every refactor:
 - **Bytes are preserved.** CRLF or LF line endings and a missing final newline come back exactly as they were read. `tests/fixtures/text-rules.json` pins these rules for the Rust side and the page.
 - **Each document owns its saves.** A session holds the path, the draft, an edit counter and the version it last read. Autosave, `Ctrl+S`, task ticks, navigation, rename and quit all go through that session. A timer can never write a file you have already left, and text typed while a write is in flight stays dirty instead of being marked saved.
 - **Draft journal.** A save that cannot land leaves its draft in `.zephyr-journal/`. The journal mirrors the vault's layout, so `Projects/Gamma.md` and `Projects-Gamma.md` keep separate drafts. There is one entry per file, it is listed in Settings and can be discarded, and it is never indexed. When a file disappears, its draft is kept and only written back if the user chooses to.
+- **The trash gives back what it took.** `trash_list` shows every file in `.trash/` with the path it came from, a `~2` suffix undone, and `trash_restore` moves one back with the same no-clobber rule. `zephyr-cli restore` uses the same code.
 - **A rename changes other notes only as shown.** `rename_preview` lists every line whose wiki-link would follow the new name, with each note's revision. `rename_note_with_links` rewrites only notes still at that revision, under one write gate, and reports the rest as left alone. A bare `[[Name]]` stays bare while it still reaches the note; otherwise it becomes the vault path (`crates/vault/src/relink.rs`).
 - **Three-state window close guard.** Closing the window flushes unsaved work first. Only a close the page has authorized goes through, and a cancelled dialog or a failed save re-arms the guard.
 - **Nothing is overwritten by accident.** New notes and canvases are created exclusively (`create_new`). Deletes move the file to `.trash/`, in the folder it was deleted from: `Projects/Alpha.md` goes to `.trash/Projects/Alpha.md`. A move never replaces a file already there (a hard link is refused on a taken name, and a later delete becomes `Alpha.md~2`). Attachments are created exclusively as well, and a name clash becomes `shot-1.png`.
@@ -96,6 +97,7 @@ The app itself lives in `src/app/`, one module per area:
 | `editing.js` | Find and replace, `[[link]]`/`#tag` completion, formatting, the table-cell editor, pasted and dropped attachments |
 | `command-palette.js` | The command palette, quick switcher and templates |
 | `settings.js` | The settings dialog |
+| `trash.js` | The trash dialog: what was deleted, and restoring it |
 | `events.js` | Keyboard and mouse wiring, the "more" menu, accessible rows, startup |
 
 The modules import each other freely, cycles included, so their top level only declares. Anything that needs another module at load time goes in the module's `setup()`, and anything that touches the page (listeners, the first render) in its `init()`. `main.js` runs every `setup()` and then every `init()`, in a fixed order. A Node test checks that each module's top level holds no loose statements and that `main.js` imports every module.
@@ -112,6 +114,10 @@ The DOM-free interface helpers live in `src/qol.js` so Node can unit-test them. 
 Spacing comes from one scale (`--gutter`, `--row-y`/`--row-x`, `--gap`, `--pad`). The sidebar and the right panel each have a draggable hairline (180–480 px and 200–520 px, remembered), and a narrow window clamps both.
 
 ## Subsystems in detail
+
+**Embeds** (`loadEmbeds` in `src/app/preview.js`). `![[Note]]` renders first as an ordinary wiki-link, then the note's text replaces it, so whatever cannot be shown is still a link. The body goes through the same renderer as any note, loses its `data-line` and `id` attributes (its task boxes are another file's lines), and resolves links and images from its own folder. The notes around an embed are passed down, which stops cycles, and three levels is the limit. `![[photo.png]]` asks `find_asset`, which looks beside the note, in `.attachments/`, at the path from the vault root, then anywhere in the vault. A picture embed is not a link, in the index or in the interface.
+
+**Search** (`crates/vault/src/search.rs`). A query is split into words, or phrases in quotes, and a note matches when its name and text hold all of them. Text is folded first: lowercase, and Latin letters without their accents. `foldText` in `qol.js` is the same rule for highlighting and fuzzy matching, and `tests/fixtures/text-rules.json` holds the cases both must pass.
 
 **The editor** (`src/app/code-editor.js`, P4.3). The note is edited in CodeMirror 6, which replaced a `<textarea>`. The modules still talk to it through the surface they were written against (`editor.value`, `selectionStart`/`selectionEnd`, `scrollTop`, `addEventListener('input' | 'keydown' | …)`, `readOnly`), so the save engine, conflicts and the close guard did not change. Underneath:
 
@@ -191,9 +197,13 @@ zephyr-cli tasks  --vault ~/notes --open   # or --done
 zephyr-cli tags   --vault ~/notes          # counts; `tags work` lists the notes tagged #work (and #work/...)
 zephyr-cli backlinks --vault ~/notes Alpha
 zephyr-cli stats  --vault ~/notes
+zephyr-cli rename --vault ~/notes Alpha Beta --dry-run   # the plan, nothing written
+zephyr-cli mcp    --vault ~/notes          # the same commands as MCP tools over stdio
 ```
 
-You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be named by its name (`Alpha`), its vault path (`Projects/Alpha`) or a full path, and a vault path wins over a name. `add` creates folders as needed and refuses to overwrite. Output is indented on a terminal and on one line when piped (`--pretty` and `--compact` override this). Exit codes are 0 for success, 1 when the command failed and 2 for bad usage. Errors go to stderr as `{"error": "..."}`.
+You can set `ZEPHYR_VAULT` instead of passing `--vault` each time. A note can be named by its name (`Alpha`), its vault path (`Projects/Alpha`) or a full path, and a vault path wins over a name. `add` creates folders as needed and refuses to overwrite. Output is indented on a terminal and on one line when piped (`--pretty` and `--compact` override this). `--help` lists every command, reading and writing. Writes go through the app's conflict-checked save. Exit codes are 0 for success, 1 when the command failed, 2 for bad usage and 3 for a conflict: the note changed on disk since it was read, and nothing was written. Errors go to stderr as `{"error": "..."}`.
+
+`mcp` (`crates/vault/src/mcp.rs`) speaks JSON-RPC 2.0, one message per line. Each tool runs the command it is named after, except `list`, which is served as `notes`. The user guide has the client configuration, and `skills/` the instructions for agents.
 
 ## Development and tests
 

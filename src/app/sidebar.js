@@ -10,7 +10,7 @@ import { ask, askTarget, baseName, confirmBox, el, fail, icon, joinVault, modalC
     vaultBase, vaultSep } from './modals.js';
 import { checkDisk, lockEditor, navigation, refreshSaveBadge, resolveConflict, scrollEditorToLine, setDiskBadge,
     settleEverything, updateCaret, updateEditorStats, writeDocument } from './editor.js';
-import { applyView, assetUrls, renderLinks, renderPreview } from './preview.js';
+import { applyView, assetUrls, embedTexts, renderLinks, renderPreview } from './preview.js';
 import { board, database, ensureDrawing, invalidateMeta, renderBoard, renderGraph, renderTable } from './views.js';
 import { renderOutline, renderTags, renderTasks } from './tabs.js';
 import { hideSuggestions, runFind } from './editing.js';
@@ -152,6 +152,7 @@ async function refreshOnce(force) {
     renderGraph();
     updateEditorStats();
     assetUrls.clear();          // a note's images may have changed on disk
+    embedTexts.clear();
     if (state.view === 'table') renderTable();
     if (state.view === 'board') renderBoard();
 }
@@ -562,7 +563,7 @@ async function deleteTarget(target) {
     // transaction it owns. Anything else only needs the same trash, not the draft.
     if (target.path === state.file) { deleteFlow(); return; }
     const ok = await confirmBox('Move to trash',
-        `Move “${baseName(target.path)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+        `Move “${baseName(target.path)}” into the vault's .trash folder? Nothing is deleted outright: you can restore it from the trash.`);
     if (!ok) return;
     try {
         const trash = await invoke('delete_file', { path: target.path });
@@ -882,7 +883,7 @@ async function deleteFlow() {
         }
     } else {
         const ok = await confirmBox('Move to trash',
-            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: you can restore it from the trash.`);
         if (!ok) return;
     }
     const current = docs.current(state.file);
@@ -945,13 +946,13 @@ async function runSearch(term) {
             for (const m of shown) {
                 const line = el('div', 'result-line');
                 line.appendChild(el('span', 'result-ln', String(m.line)));
-                if (m.idx >= 0) {
-                    line.appendChild(document.createTextNode(m.text.slice(0, m.idx)));
-                    line.appendChild(el('b', undefined, m.text.slice(m.idx, m.idx + term.length)));
-                    line.appendChild(document.createTextNode(m.text.slice(m.idx + term.length)));
-                } else {
-                    line.appendChild(document.createTextNode(m.text));
+                let last = 0;
+                for (const [from, to] of m.marks) {
+                    line.appendChild(document.createTextNode(m.text.slice(last, from)));
+                    line.appendChild(el('b', undefined, m.text.slice(from, to)));
+                    last = to;
                 }
+                line.appendChild(document.createTextNode(m.text.slice(last)));
                 line.onclick = (ev) => {
                     ev.stopPropagation();
                     navigate(hit.file).then((ok) => { if (ok) scrollEditorToLine(m.line, true); });

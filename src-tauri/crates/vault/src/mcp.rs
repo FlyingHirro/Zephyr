@@ -275,7 +275,7 @@ pub fn tools() -> Vec<Value> {
     let line = json!({ "type": "integer", "description": "The 1-based line number, from `tasks` or `outline`." });
     vec![
         json!({ "name": "notes", "description": "Every note in the vault: path, name, words, tags, links, headings.", "inputSchema": { "type": "object", "properties": { "limit": limit }, "required": [] } }),
-        json!({ "name": "search", "description": "Full-text search, best matches first.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": limit }, "required": ["query"] } }),
+        json!({ "name": "search", "description": "Full-text search, best matches first. A note matches when it holds every word; case and accents are ignored, and \"quoted words\" stay together.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": limit }, "required": ["query"] } }),
         json!({ "name": "get", "description": "One note's content, metadata and backlinks.", "inputSchema": { "type": "object", "properties": { "note": note }, "required": ["note"] } }),
         json!({ "name": "add", "description": "Create a note. Refuses to overwrite: an existing note comes back as an error, never clobbered.", "inputSchema": { "type": "object", "properties": { "note": note, "text": text }, "required": ["note", "text"] } }),
         json!({ "name": "append", "description": "Add text at the end of a note. Refuses when the note changed on disk (status \"conflict\").", "inputSchema": { "type": "object", "properties": { "note": note, "text": text }, "required": ["note", "text"] } }),

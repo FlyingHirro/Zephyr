@@ -10,7 +10,7 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 - **Starts in about a quarter of a second** on a desktop Linux machine, and uses the system WebView through Tauri, so there is no bundled browser. Most of its idle memory belongs to the WebView itself ([numbers](docs/ARCHITECTURE.md#performance)).
 - **Careful with your files.** Every save is atomic and checks the file's version, so a change made outside the app shows up as a conflict for you to resolve instead of being overwritten. Line endings are kept as they were. Drafts that cannot be saved go to a recovery journal, and deleted notes go to `.trash/`.
 - **Private by default.** There is no telemetry, and notes are treated as untrusted: remote images are blocked, so opening a note never tells anyone you read it.
-- **Scriptable.** `zephyr-cli` lists, searches, reads and adds notes as JSON, using the same code as the app.
+- **Scriptable.** `zephyr-cli` reads, searches and edits a vault as JSON, using the same code as the app, and `zephyr-cli mcp` serves it to AI assistants.
 
 ## Screenshots
 
@@ -23,10 +23,10 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 - **Wiki-links and backlinks**: `[[Note]]`, `[[Note|alias]]` and `[[Folder/Note#Heading]]`. Unresolved links are marked, and clicking one creates the note.
 - **Graph view** (`Ctrl+G`): a force-directed map of your notes, with physics in Rust that stays smooth past a thousand notes. Notes are coloured by folder; click a note to focus it and double-click to open it.
 - **Tasks and kanban** (`Ctrl+Shift+G`): every `- [ ]` in the vault on one board, sorted into Overdue, Today, Upcoming, Backlog and Done by the `📅 YYYY-MM-DD` token. Dragging a card rewrites the date in the file.
-- **Tags, outline and search**: `#tags` and frontmatter `tags:`, a heading outline, fast full-vault search, and a fuzzy quick switcher (`Ctrl+K`). Code blocks are skipped, so a `# comment` in a code sample does not become a heading.
+- **Tags, outline and search**: `#tags` and frontmatter `tags:`, a heading outline, fast full-vault search that ignores accents, and a fuzzy quick switcher (`Ctrl+K`). Code blocks are skipped, so a `# comment` in a code sample does not become a heading.
 - **Database view** (`Ctrl+Shift+V`): a folder shown as a sortable, filterable table or gallery built from frontmatter.
 - **Canvas**: `.canvas` boards in [JSON Canvas](https://jsoncanvas.org/) format. Boards from other apps are read without losing anything, and a board Zephyr cannot fully edit opens read-only.
-- **Rich Markdown with no dependencies**: tables, callouts, highlighted code, a subset of Mermaid (flowcharts; other diagram types show their source) and of LaTeX math, and `kanban` and `calendar` embeds.
+- **Rich Markdown with no dependencies**: tables, callouts, highlighted code, embedded notes and images (`![[Note]]`, `![[photo.png]]`), a subset of Mermaid (flowcharts; other diagram types show their source) and of LaTeX math, and `kanban` and `calendar` embeds.
 - **An editor that knows Markdown**: highlighting as you type, one undo history for everything (`Ctrl+Z`, `Ctrl+Y`), and folding of headings, lists and code blocks (`Ctrl+Shift+[` and `]`), in [CodeMirror 6](https://codemirror.net/).
 - **Writing comforts**: autosave, split view, templates, a command palette (`Ctrl+Shift+K`), find and replace, link and tag completion, pasted or dropped images, three themes and a zen mode.
 
@@ -64,9 +64,11 @@ zephyr-cli search --vault ~/notes "graph view"
 zephyr-cli get    --vault ~/notes Projects/Alpha     # content, metadata and backlinks
 zephyr-cli tasks  --vault ~/notes --open
 zephyr-cli add    --vault ~/notes "Inbox/Idea" "text of the note"
+zephyr-cli rename --vault ~/notes Alpha Beta --dry-run    # the links it would rewrite
+zephyr-cli mcp    --vault ~/notes                         # MCP server over stdio
 ```
 
-`zephyr-cli --help` lists all the commands. Set `ZEPHYR_VAULT` to skip `--vault`.
+`zephyr-cli --help` lists all the commands, and the [user guide](docs/USER_GUIDE.md#command-line-zephyr-cli) explains them and the MCP setup. Set `ZEPHYR_VAULT` to skip `--vault`. The installers include `zephyr-cli`.
 
 ## How it works
 

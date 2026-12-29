@@ -14,6 +14,7 @@ import { switchTab } from './tabs.js';
 import { cycleHeading, duplicateSelection, insertToday, openCellEditor, openFind, prefixLine, toggleTaskLine,
     wrapSelection } from './editing.js';
 import { openSettings, resetFolderColors, toggleAutosave } from './settings.js';
+import { openTrash } from './trash.js';
 
 // ---------- command palette ----------
 
@@ -61,22 +62,6 @@ function acceptPalette() {
 }
 let switcherHits = [];
 
-function fuzzy(query, text) {
-    const q = query.toLowerCase(), t = text.toLowerCase();
-    if (!q) return { score: 1, marks: [] };
-    const direct = t.indexOf(q);
-    if (direct >= 0) return { score: 1000 - direct, marks: [] };
-    let i = 0;
-    const marks = [];
-    for (const ch of q) {
-        const at = t.indexOf(ch, i);
-        if (at < 0) return null;
-        marks.push(at);
-        i = at + 1;
-    }
-    return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
-}
-
 function openSwitcher() {
     if (!state.index) { fail('Open a vault first (Ctrl+O).'); return; }
     switcher.classList.remove('hidden');
@@ -92,7 +77,7 @@ function filterSwitcher(query) {
     const scored = [];
     for (const f of state.index.files) {
         const name = baseName(f.name);
-        const hit = fuzzy(query, name);
+        const hit = Q.fuzzy(query, name);
         if (!hit) continue;
         // Word count is a mild tie-break; pinned notes lead and recently opened
         // ones beat everything else.
@@ -234,6 +219,7 @@ function setup() {
         { label: 'Pin or unpin this note', keys: 'Ctrl+Shift+P', run: togglePin },
         { label: 'Rename this note', keys: 'Ctrl+R', run: startRename },
         { label: 'Move this note to the trash', keys: '', run: deleteFlow },
+        { label: 'Open the trash and restore notes', keys: '', run: openTrash },
         { label: 'Close Zephyr', keys: 'Ctrl+Shift+X', run: requestClose },
         { label: 'Cycle theme: dark → void → light', keys: 'Ctrl+Shift+T', run: toggleTheme },
         { label: 'Zen mode', keys: 'Ctrl+Shift+Z', run: toggleZen },
@@ -285,5 +271,5 @@ function init() {
 }
 
 export { paletteHits, paletteSel, COMMANDS, openPalette, hidePalette, drawPalette, acceptPalette, switcherHits,
-    fuzzy, openSwitcher, filterSwitcher, drawSwitcher, switcherEnter, TEMPLATES, openTemplates, useTemplate, setup,
+    openSwitcher, filterSwitcher, drawSwitcher, switcherEnter, TEMPLATES, openTemplates, useTemplate, setup,
     init };
