@@ -138,8 +138,11 @@ function askText(title, initial, okLabel) {
 // The new-note dialog (0.2.4): a name, a line saying where the note will land
 // and a dropdown of every folder in the vault to change that. Answers
 // { name, folder } (folder: a vault-relative path with forward slashes, or ""
-// for the vault root), or null when cancelled.
-function askTarget(title, initial, folders, selected) {
+// for the vault root), or null when cancelled. While the vault is still loading,
+// `later` answers the full folder list, which joins the dropdown when it arrives.
+/** @param {string} title @param {string} initial @param {string[]} folders
+ *  @param {string} selected @param {Promise<string[]>} [later] */
+function askTarget(title, initial, folders, selected, later) {
     const body = el('div');
     const input = el('input');
     input.value = initial || '';
@@ -147,11 +150,13 @@ function askTarget(title, initial, folders, selected) {
     const where = el('div', 'ask-where');
     const select = el('select', 'ask-folder');
     const dirs = ['', ...(folders || [])];
-    for (const dir of dirs) {
+    const offer = (dir) => {
         const option = el('option', undefined, dir ? dir.replace(/\//g, ' / ') : 'Vault root');
         option.value = dir;
         select.appendChild(option);
-    }
+    };
+    dirs.forEach(offer);
+    if (later) later.then((all) => all.filter((dir) => !dirs.includes(dir)).forEach(offer));
     select.value = dirs.includes(selected) ? selected : '';
     const say = () => {
         where.textContent = select.value
