@@ -229,6 +229,18 @@
  ],
  "prose": [
   {
+   "why": "an embedded picture is not a link to a note; an embedded note is",
+   "content": "![[photo.PNG|300]] ![[Real#Top]] and [[Other.v2]] [[plain.png]]\n",
+   "headings": [],
+   "task_lines": [],
+   "links": [
+    "Real",
+    "Other.v2",
+    "plain.png"
+   ],
+   "tags": []
+  },
+  {
    "why": "a fenced block is code: no heading, task, link or tag inside it",
    "content": "```python\n# comment\n- [ ] fake task\n[[FakeLink]] #faketag\n```\n# Real\n- [ ] real task\n[[Real]] #realtag\n",
    "headings": [

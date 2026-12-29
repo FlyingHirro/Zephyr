@@ -26,7 +26,7 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 - **Tags, outline and search**: `#tags` and frontmatter `tags:`, a heading outline, fast full-vault search, and a fuzzy quick switcher (`Ctrl+K`). Code blocks are skipped, so a `# comment` in a code sample does not become a heading.
 - **Database view** (`Ctrl+Shift+V`): a folder shown as a sortable, filterable table or gallery built from frontmatter.
 - **Canvas**: `.canvas` boards in [JSON Canvas](https://jsoncanvas.org/) format. Boards from other apps are read without losing anything, and a board Zephyr cannot fully edit opens read-only.
-- **Rich Markdown with no dependencies**: tables, callouts, highlighted code, a subset of Mermaid (flowcharts; other diagram types show their source) and of LaTeX math, and `kanban` and `calendar` embeds.
+- **Rich Markdown with no dependencies**: tables, callouts, highlighted code, embedded notes and images (`![[Note]]`, `![[photo.png]]`), a subset of Mermaid (flowcharts; other diagram types show their source) and of LaTeX math, and `kanban` and `calendar` embeds.
 - **An editor that knows Markdown**: highlighting as you type, one undo history for everything (`Ctrl+Z`, `Ctrl+Y`), and folding of headings, lists and code blocks (`Ctrl+Shift+[` and `]`), in [CodeMirror 6](https://codemirror.net/).
 - **Writing comforts**: autosave, split view, templates, a command palette (`Ctrl+Shift+K`), find and replace, link and tag completion, pasted or dropped images, three themes and a zen mode.
 

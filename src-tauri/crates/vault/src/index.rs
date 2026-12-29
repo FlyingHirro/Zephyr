@@ -44,7 +44,8 @@ pub fn collect_md_files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// `[[Note]]`, `[[Note|alias]]` and `[[Note#Heading]]` in a note's prose (see
-/// [`prose_lines`]): never in code, never across a line break.
+/// [`prose_lines`]): never in code, never across a line break. `![[photo.png]]`
+/// shows a picture, so it is not a link to a note nobody wrote.
 pub fn extract_links(content: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in prose_lines(content) {
@@ -55,13 +56,20 @@ pub fn extract_links(content: &str) -> Vec<String> {
             let Some(end) = text[start..].find("]]") else { break };
             let raw = &text[start..start + end];
             let name = raw.split(['|', '#']).next().unwrap_or("").trim();
-            if !name.is_empty() {
+            let picture = text[..start - 2].ends_with('!') && is_image_name(name);
+            if !name.is_empty() && !picture {
                 out.push(name.to_string());
             }
             cursor = start + end + 2;
         }
     }
     out
+}
+
+/// The image types the preview shows (`isImageName` in qol.js).
+pub fn is_image_name(name: &str) -> bool {
+    let ext = name.trim().rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp")
 }
 
 /// ATX headings in a note's prose, as written (code spans in them included).

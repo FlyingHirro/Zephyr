@@ -126,6 +126,19 @@ The editor is CodeMirror 6 with Markdown highlighting as you type.
 | `[[Folder/Note]]` | A specific note when two notes share a name |
 | `[[Note#Heading]]` | A heading inside the note |
 
+### Embeds
+
+Put a `!` in front to show the thing itself in the preview instead of a link to it:
+
+| You write | The preview shows |
+|---|---|
+| `![[Note]]` | The whole note, without its frontmatter |
+| `![[Note#Heading]]` | Only that section |
+| `![[photo.png]]` | The image, wherever it is in the vault; one beside the note wins |
+| `![[photo.png\|300]]` | The image 300 pixels wide (`300x200` sets the height too) |
+
+An embedded note is read-only: click its title to open and edit it. Embeds go up to three notes deep, and a note is never shown inside itself. An embed that cannot be shown stays a link.
+
 Ordinary Markdown links like `[text](other.md)` and `[text](https://…)` work too.
 
 **Unresolved links** point to notes that don't exist yet. They are styled differently in the preview, and clicking one creates the note. This lets you write first and organize later: type `[[Some idea]]` now and fill it in when you get to it.
