@@ -22,7 +22,7 @@ class ReviewFixesTest(unittest.TestCase):
         "app/editing.js": "notice('Find works on a note — leave the view first.')",
         "app/editor.js": "document.title = 'Zephyr';",
         "app/events.js": "const inField = (ev) =>",
-        "app/modals.js": "$('modal-ok').click();",
+        "app/modals.js": "modalOk.click();",
         "app/preview.js": "button('toggle-find').disabled",
         "app/settings.js": "['open', 'unfinished tasks']",
         "app/sidebar.js": "document.title = 'Zephyr';",

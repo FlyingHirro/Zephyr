@@ -1,5 +1,19 @@
 use super::*;
 
+/// B111: a crafted canvas with absurd nesting is refused, not fatal. serde_json
+/// 1.0.157 enforces the nesting limit that RUSTSEC-2026-0650 let a crafted file
+/// bypass, so the stack overflow becomes an ordinary parse error.
+#[test]
+fn a_deeply_nested_canvas_is_refused_not_fatal() {
+    let root = temp_vault("b111");
+    let path = root.join("Deep.canvas");
+    let deep = format!("{}{}", "[".repeat(10000), "]".repeat(10000));
+    fs::write(&path, format!(r#"{{"nodes":[],"edges":[],"x":{deep}}}"#)).unwrap();
+    let out = read_canvas_at(path.to_string_lossy().to_string());
+    assert!(out.is_err(), "the crafted canvas is refused, not parsed: {out:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn canvas_read_keeps_the_file_as_it_is_and_names_unnamed_edges() {
     let root = temp_vault("canvas-read");

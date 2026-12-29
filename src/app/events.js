@@ -1,8 +1,9 @@
 // Zephyr — Keyboard and mouse wiring, the "more" menu, accessible rows, and the startup sequence.
 import * as Q from '../qol.js';
 import * as docs from '../core/documents.js';
-import { $, button, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, invoke, moreBtn,
-    palette, preview, renameInput, searchInput, settingsOverlay, switcher, switcherInput, TAURI, templateMenu } from './dom.js';
+import { $, button, actionsMenu, canvasNameBtn, canvasNameInput, cellEdit, editor, fileTitle, findBar, invoke, modalBox,
+    modalOk, moreBtn, palette, preview, renameInput, searchInput, settingsOverlay, switcher, switcherInput, TAURI,
+    templateMenu } from './dom.js';
 import { prefs, S, state, store } from './state.js';
 import { applyChrome, attachResizer, toggleZen } from './layout.js';
 import { closeDialog, el, notice } from './modals.js';
@@ -97,7 +98,7 @@ function wideChip() {
 // The watcher in Rust reports real disk changes through vault-changed; a slow
 // poll stays as the fallback for a window without the event API (the dev server).
 function quiet() {
-    return $('modal').classList.contains('hidden') && switcher.classList.contains('hidden')
+    return modalBox.classList.contains('hidden') && switcher.classList.contains('hidden')
         && actionsMenu.classList.contains('hidden')
         && templateMenu.classList.contains('hidden') && palette.classList.contains('hidden')
         && cellEdit.classList.contains('hidden');
@@ -240,7 +241,7 @@ function init() {
             // The cell editor sits on top of the page, so it is the first thing Esc closes.
             if (!cellEdit.classList.contains('hidden')) { closeCellEditor(false); return; }
             // Esc dismisses a dialog exactly like Cancel does.
-            if (!$('modal').classList.contains('hidden')) { if (closeDialog) closeDialog(); return; }
+            if (!modalBox.classList.contains('hidden')) { if (closeDialog) closeDialog(); return; }
             if (settingsOpen()) { hideSettings(); return; }
             // One Escape does one thing: closing an overlay is the whole press,
             // not the first of several layers it used to fall through.
@@ -278,7 +279,7 @@ function init() {
         }
 
         if (!(ev.ctrlKey || ev.metaKey)) return;
-        if (!switcher.classList.contains('hidden') || !templateMenu.classList.contains('hidden') || !$('modal').classList.contains('hidden')) return;
+        if (!switcher.classList.contains('hidden') || !templateMenu.classList.contains('hidden') || !modalBox.classList.contains('hidden')) return;
         if (ev.shiftKey) {
             // Ctrl+Shift+<letter> is the QoL layer; palette letters stay theirs.
             if (ev.key.toLowerCase() === 's') {
@@ -380,7 +381,7 @@ function init() {
             // A close request while a dialog is already open points at the dialog that
             // is there instead of stacking a second one behind it.
             if (S.closing) {
-                if (!$('modal').classList.contains('hidden')) $('modal-ok').focus();
+                if (!modalBox.classList.contains('hidden')) modalOk.focus();
                 return;
             }
             requestClose();

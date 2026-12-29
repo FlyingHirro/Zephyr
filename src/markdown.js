@@ -15,12 +15,17 @@ const esc = (t) => t
 // Input arrives already HTML-escaped; it is decoded only for the check.
 const LINK_SCHEMES = ['http', 'https', 'mailto'];
 const IMAGE_SCHEMES = ['http', 'https'];
-function safeUrl(escaped, schemes, allowDataImage) {
+function safeUrl(escaped, schemes, allowDataImage, stash = []) {
     const raw = escaped
         .replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    // B114: held escapes (the backslash rule) are still placeholders here, and
+    // the probe strips control characters — a held `\:` would vanish and let
+    // `javascript\:` through as a live link. Resolve the placeholders so the
+    // scheme check sees the address as it will land on the page.
     // Browsers ignore control characters and whitespace inside a scheme
     // ("java\tscript:"), so strip them before looking at it.
-    const probe = raw.replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
+    const probe = raw.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)] ?? '')
+        .replace(/[\u0000-\u0020\u007f-\u009f]/g, '').toLowerCase();
     if (!probe) return null;
     const scheme = /^([a-z][a-z0-9+.-]*):/.exec(probe);
     if (!scheme) return escaped;
@@ -386,7 +391,13 @@ function braceArg(src, i) {
     return [out, src.length];
 }
 
-function latex(tex) {
+// B113: nested fractions re-parse the same text at every level — 122 bytes
+// took 1.5 s and 134 bytes 5.7 s. Cap the nesting and the length; beyond
+// either, the source is shown instead of parsed.
+const LATEX_MAX_DEPTH = 16;
+const LATEX_MAX_LEN = 2000;
+function latex(tex, depth = 0) {
+    if (depth > LATEX_MAX_DEPTH || tex.length > LATEX_MAX_LEN) return esc(tex);
     let out = '';
     let i = 0;
     while (i < tex.length) {
@@ -403,7 +414,7 @@ function latex(tex) {
                     const a = braceArg(tex, i + name.length + 1); num = a[0];
                     if (tex[a[1]] === '{') { const b = braceArg(tex, a[1]); den = b[0]; j = b[1]; }
                 }
-                out += `<span class="frac"><span class="num">${latex(num)}</span><span class="den">${latex(den)}</span></span>`;
+                out += `<span class="frac"><span class="num">${latex(num, depth + 1)}</span><span class="den">${latex(den, depth + 1)}</span></span>`;
                 i = j;
                 continue;
             }
@@ -412,14 +423,14 @@ function latex(tex) {
                 const p = i + name.length + 1;
                 if (tex[p] === '{') { const a = braceArg(tex, p); body = a[0]; j = a[1]; }
                 else { while (j < tex.length && /[^\s^_{}]/.test(tex[j])) body += tex[j++]; }
-                out += `<span class="sqrt">${latex(body)}</span>`;
+                out += `<span class="sqrt">${latex(body, depth + 1)}</span>`;
                 i = j;
                 continue;
             }
             if (name === 'left' || name === 'right') {
                 if (tex[j] === '.') { j++; }
                 else if (tex[j] === '(' || tex[j] === ')' || tex[j] === '[' || tex[j] === ']') { out += esc(tex[j]); j++; }
-                else if (tex[j] === '{') { const a = braceArg(tex, j); out += latex(a[0]); j = a[1]; }
+                else if (tex[j] === '{') { const a = braceArg(tex, j); out += latex(a[0], depth + 1); j = a[1]; }
                 i = j;
                 continue;
             }
@@ -434,13 +445,13 @@ function latex(tex) {
             }
             if (name === 'overline') {
                 const a = tex[i + name.length + 1] === '{' ? braceArg(tex, i + name.length + 1) : ['', tex.length];
-                out += `<span style="border-top:1px solid var(--muted);padding-top:2px">${latex(a[0])}</span>`;
+                out += `<span style="border-top:1px solid var(--muted);padding-top:2px">${latex(a[0], depth + 1)}</span>`;
                 i = a[1];
                 continue;
             }
             if (name === 'boxed') {
                 const a = tex[i + name.length + 1] === '{' ? braceArg(tex, i + name.length + 1) : ['', tex.length];
-                out += `<span style="border:1px solid var(--line);border-radius:4px;padding:2px 6px">${latex(a[0])}</span>`;
+                out += `<span style="border:1px solid var(--line);border-radius:4px;padding:2px 6px">${latex(a[0], depth + 1)}</span>`;
                 i = a[1];
                 continue;
             }
@@ -454,7 +465,7 @@ function latex(tex) {
             let j = i + 1, body = '';
             if (tex[j] === '{') { const a = braceArg(tex, j); body = a[0]; j = a[1]; }
             else { while (j < tex.length && /[^\s_{}]/.test(tex[j])) body += tex[j++]; }
-            out += `<sup>${latex(body)}</sup>`;
+            out += `<sup>${latex(body, depth + 1)}</sup>`;
             i = j;
             continue;
         }
@@ -462,11 +473,11 @@ function latex(tex) {
             let j = i + 1, body = '';
             if (tex[j] === '{') { const a = braceArg(tex, j); body = a[0]; j = a[1]; }
             else { while (j < tex.length && /[^\s^{}]/.test(tex[j])) body += tex[j++]; }
-            out += `<sub>${latex(body)}</sub>`;
+            out += `<sub>${latex(body, depth + 1)}</sub>`;
             i = j;
             continue;
         }
-        if (c === '{') { const a = braceArg(tex, i); out += latex(a[0]); i = a[1]; continue; }
+        if (c === '{') { const a = braceArg(tex, i); out += latex(a[0], depth + 1); i = a[1]; continue; }
         if (c === '\\' + '') { i++; continue; }
         out += esc(c);
         i++;
@@ -570,9 +581,10 @@ function mermaid(src) {
         return id;
     };
 
+    let unreadable = false;
     for (const line of lines.slice(1)) {
         const m = line.match(/^([A-Za-z0-9_]+(?:\s*(?:\[\[.*?\]\]|\(.*?\)|\{.*?\}|\[.*?\]))?)\s*(-->|-.->|==>|<-->)\s*(?:\|([^|]*)\|)?\s*([A-Za-z0-9_]+(?:\s*(?:\[\[.*?\]\]|\(.*?\)|\{.*?\}|\[.*?\]))?)$/);
-        if (!m) continue;
+        if (!m) { unreadable = true; continue; }
         const from = absorb(m[1]);
         const to = absorb(m[4]);
         if (!from || !to) continue;
@@ -585,7 +597,7 @@ function mermaid(src) {
         });
     }
 
-    if (!nodes.size) return mermaidUnsupported(src);
+    if (unreadable || !nodes.size) return mermaidUnsupported(src);
 
     // Layer assignment: longest path from roots, with a cap for cycles.
     const adj = new Map();
@@ -798,7 +810,7 @@ function parseInline(text) {
     // Protect code + math before escaping/other rules.
     s = s.replace(/`([^`]+)`/g, (_, c) => hold(`<code>${esc(c)}</code>`));
     s = s.replace(/\$\$([^$]+)\$\$/g, (_, c) => hold(`<span class="math math-block">${latex(c.trim())}</span>`));
-    s = s.replace(/\$([^$\s][^$]*?)\$/g, (_, c) => hold(`<span class="math">${latex(c)}</span>`));
+    s = s.replace(/\$([^$\s][^$]*?)\$(?!\d)/g, (_, c) => hold(`<span class="math">${latex(c)}</span>`));
 
     // Backslash escapes (CommonMark, 0.2.4): a backslash before ASCII
     // punctuation is that character, never syntax — `\*not emphasized*` is
@@ -831,11 +843,11 @@ function parseInline(text) {
     const target = String.raw`\(((?:[^()]|\([^()]*\))+?)(?:\s+(?:&quot;(.*?)&quot;|'([^']*)'))?\)`;
     const titled = (t1, t2) => (t1 ?? t2) ? ` title="${t1 ?? t2}"` : '';
     s = s.replace(new RegExp(String.raw`!\[([^\]]*)\]` + target, 'g'), (_, alt, url, t1, t2) => {
-        const src = safeUrl(url.trim(), IMAGE_SCHEMES, true);
+        const src = safeUrl(url.trim(), IMAGE_SCHEMES, true, stash);
         return src ? `<img src="${src}" alt="${alt}"${titled(t1, t2)} />` : alt;
     });
     s = s.replace(new RegExp(String.raw`\[([^\]]+)\]` + target, 'g'), (_, label, url, t1, t2) => {
-        const href = safeUrl(url.trim(), LINK_SCHEMES, false);
+        const href = safeUrl(url.trim(), LINK_SCHEMES, false, stash);
         return href ? `<a href="${href}"${titled(t1, t2)}>${label}</a>` : label;
     });
     // Reference links and images: [text][label], [text][] and, only for a
@@ -845,13 +857,13 @@ function parseInline(text) {
         s = s.replace(/!\[([^\]]*)\]\[([^\]]*)\]/g, (whole, alt, label) => {
             const d = refs.get(refKey(label || alt));
             if (!d) return whole;
-            const src = safeUrl(d.url, IMAGE_SCHEMES, true);
+            const src = safeUrl(d.url, IMAGE_SCHEMES, true, stash);
             return src ? `<img src="${src}" alt="${alt}"${titleOf(d)} />` : alt;
         });
         const link = (whole, text, label) => {
             const d = refs.get(refKey(label || text));
             if (!d) return whole;
-            const href = safeUrl(d.url, LINK_SCHEMES, false);
+            const href = safeUrl(d.url, LINK_SCHEMES, false, stash);
             return href ? `<a href="${href}"${titleOf(d)}>${text}</a>` : text;
         };
         s = s.replace(/\[([^\[\]]+)\]\[([^\[\]]*)\]/g, link);
@@ -873,6 +885,17 @@ function parseInline(text) {
         return tag ? `${pre}<span class="tag" data-tag="${tag}">#${raw}</span>` : whole;
     });
 
+    // GFM autolinks (B138): a bare URL standing in the text becomes a link.
+    // This runs after the explicit link, image and wiki rules, so a URL already
+    // used as an href (inside quotes) or as a label is left alone; only a URL
+    // in the open text is linked. Trailing sentence punctuation is not eaten.
+    s = s.replace(/(^|[\s(])((?:https?|ftp):\/\/[^\s<>"']+)/g, (whole, pre, url) => {
+        const cut = url.search(/[?.!,;:]+$/);
+        const target = cut < 0 ? url : url.slice(0, cut);
+        const tail = cut < 0 ? '' : url.slice(cut);
+        return `${pre}<a href="${target}">${target}</a>${tail}`;
+    });
+
     s = s.replace(/\u0000(\d+)\u0000/g, (_, n) => stash[Number(n)]);
     return s;
 }
@@ -884,11 +907,11 @@ function parseInline(text) {
 // `- text`, `* text`, `+ text`, `1. text`, `1) text`: the item's indent, its
 // marker, whether it is ordered, where its text starts, and the text.
 function listItem(line) {
-    const m = /^( *)([-*+]|\d{1,9}[.)])( +|$)(.*)$/.exec(line);
+    const m = /^([ \t]*)([-*+]|\d{1,9}[.)])( +|$)(.*)$/.exec(line);
     if (!m) return null;
     // `---` and `***` are rules, not items.
     if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) return null;
-    const indent = m[1].length;
+    const indent = expandTabs(m[1]).length;
     const gap = m[3].length > 4 ? 1 : Math.max(m[3].length, 1);
     return {
         indent,
@@ -904,7 +927,17 @@ function startsBlock(line) {
     return !!(listItem(line) || Q.fenceOpen(line) || /^ {0,3}(#{1,6}\s|>|\|)/.test(line) || line.trim() === '$$');
 }
 
-const indentOf = (line) => line.length - line.trimStart().length;
+// A leading tab is a tab stop of four columns, not one character (B137): a list
+// indented with tabs nests exactly like the same list indented with spaces.
+const expandTabs = (line) => line.replace(/^[ \t]+/, (ws) => {
+    let col = 0, out = '';
+    for (const ch of ws) {
+        if (ch === '\t') { const next = (Math.floor(col / 4) + 1) * 4; out += ' '.repeat(next - col); col = next; }
+        else { out += ' '; col++; }
+    }
+    return out;
+});
+const indentOf = (line) => { const e = expandTabs(line); return e.length - e.trimStart().length; };
 
 // One list starting at line i, and every item of it: an item's text is its
 // first line plus the lines that wrap it; lines indented to the item's text
@@ -946,7 +979,7 @@ function parseList(lines, i, used, offset) {
                 break;
             }
             if (indentOf(l) < item.content) break;
-            body.push(l.slice(item.content));
+            body.push(expandTabs(l).slice(item.content));
             i++;
         }
         const task = /^\[( |x|X)\s*\]\s?(.*)$/.exec(text[0]);
@@ -1070,7 +1103,12 @@ function parseMarkdown(md, used, offset, nested) {
         const fence = Q.fenceOpen(line);
         if (fence) {
             closeTable();
-            const lang = line.trim().slice(fence.length).trim().toLowerCase();
+            // B110: the language reaches a class attribute, so only letters,
+            // digits and hyphens are allowed — a crafted fence cannot break out
+            // of the attribute and inject markup (B110 sent the window elsewhere
+            // with no click). Anything else gets no class.
+            const rawLang = line.trim().slice(fence.length).trim().toLowerCase();
+            const lang = /^[a-z0-9-]+$/.test(rawLang) ? rawLang : '';
             const body = [];
             i++;
             while (i < lines.length && !Q.fenceCloses(lines[i], fence)) { body.push(lines[i]); i++; }
