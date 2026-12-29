@@ -364,9 +364,11 @@ async function movePathTo(path, destDir) {
                 return;
             }
         }
-    }
+    } else if (!(await saveOpenNote())) return;
     try {
-        const moved = await invoke('move_path', { path, dest: destDir });
+        const done = await moveWithLinks(path, { folder: destDir });
+        if (!done) return;
+        const moved = done.path;
         const movedBook = followPath(path, moved);
         let reopen = null;
         if (state.file && movedBook.affected(state.file)) {
@@ -386,7 +388,8 @@ async function movePathTo(path, destDir) {
         assetUrls.clear();
         await refresh(true);
         if (reopen) await navigate(reopen);
-        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`);
+        else if (done.updated.includes(state.file)) await checkDisk();
+        sayMoved(path, done, `moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`);
     } catch (e) { fail(e); }
 }
 
@@ -448,20 +451,24 @@ function showTreeMenu(ev, target) {
 
 // ---------- create / rename / delete targets ----------
 
-// A rename in three steps: ask the backend which links would change, show them,
-// and rename. Answers { path, updated, left } or null when it was called off.
-// `updated` lists the notes rewritten, so the caller can re-read an open one.
+// A move or a rename in three steps: ask the backend which links would break,
+// show them, and do it. `to` is { folder } (vault-relative) or { name }. Answers
+// null when it was called off, else the new path, `updated` (the notes
+// rewritten, so the caller can re-read an open one) and `left` (how many notes
+// have links that were not).
 /** @returns {Promise<{path: string, updated: string[], left: number, linkable?: boolean}|null>} */
-async function renameWithLinks(path, newName) {
+async function moveWithLinks(path, to) {
+    const root = state.root, renames = to.name !== undefined;
     const inbound = ((state.index && state.index.backlinks[path]) || []).filter((p) => p !== path).length;
-    /** @type {import('../core/ipc.js').RenamePreview} */
-    const preview = await invoke('rename_preview', { root: state.root, path, newName });
+    /** @type {import('../core/ipc.js').MovePreview} */
+    const preview = await invoke('move_preview', { root, path, to });
     if (preview.notes.length) {
         const links = preview.notes.reduce((n, note) => n + note.links, 0);
-        const action = await modalChoice('Update the links to this note?',
+        const verb = renames ? 'Rename' : 'Move';
+        const action = await modalChoice(`${verb} “${baseName(path)}” and update links?`,
             linkPreview(preview.notes, path, links), [
-                { kind: 'update', label: `Rename and update ${links} link${links === 1 ? '' : 's'}` },
-                { kind: 'leave', label: 'Rename, leave links as written' },
+                { kind: 'update', label: `${verb} and update ${links} link${links === 1 ? '' : 's'}` },
+                { kind: 'leave', label: `${verb}, leave links as written` },
             ]);
         if (!action) return null;
         if (action.kind === 'update') {
@@ -469,22 +476,37 @@ async function renameWithLinks(path, newName) {
             const notes = preview.notes
                 .filter((n) => { const s = docs.current(n.path); return !s || (!s.dirty && s.state === 'clean'); })
                 .map((n) => ({ path: n.path, revision: n.revision }));
-            /** @type {import('../core/ipc.js').RenameOutcome} */
-            const out = await invoke('rename_note_with_links', { root: state.root, path, newName, notes });
-            return { path: out.path, updated: out.updated, left: out.left.length };
+            /** @type {import('../core/ipc.js').MoveOutcome} */
+            const out = await invoke('move_with_links', { root, path, to, notes });
+            return { path: out.path, updated: out.updated, left: out.left.length, linkable: preview.linkable };
         }
     }
-    const moved = await invoke('rename_note', { path, newName });
-    // Links ignore case, so a rename that only changes it breaks none of them.
-    const same = moved.toLowerCase() === path.toLowerCase();
-    return { path: moved, updated: [], left: same ? 0 : inbound, linkable: preview.linkable };
+    const folder = (state.folders || []).some((f) => absOf(f.path) === path);
+    const moved = !renames ? await invoke('move_path', { path, dest: to.folder })
+        : folder ? await invoke('rename_folder', { path, newName: to.name })
+            : await invoke('rename_note', { path, newName: to.name });
+    const broken = preview.notes.filter((n) => n.path !== path).length;
+    return { path: moved, updated: [], left: preview.linkable ? broken : Math.max(broken, inbound), linkable: preview.linkable };
+}
+
+// Links are rewritten in what is on disk, so the open note's text goes there
+// first. False when it could not, and the conflict was shown instead.
+async function saveOpenNote() {
+    const open = state.file ? docs.current(state.file) : null;
+    if (!open || !open.dirty) return true;
+    docs.clearFlush(open);
+    const result = await writeDocument(open, { lock: true });
+    if (result.status === 'saved' || result.status === 'clean') return true;
+    fail('Nothing was moved or renamed until the conflict is resolved.');
+    await resolveConflict(open);
+    return false;
 }
 
 const PREVIEW_NOTES = 30, PREVIEW_LINES = 3;
 function linkPreview(notes, renamed, links) {
     const body = el('div');
     body.appendChild(el('div', undefined,
-        `${links} link${links === 1 ? '' : 's'} in ${notes.length} note${notes.length === 1 ? '' : 's'} will follow the new name.`));
+        `${links} link${links === 1 ? '' : 's'} in ${notes.length} note${notes.length === 1 ? '' : 's'} will follow.`));
     const list = el('div', 'link-preview');
     list.tabIndex = 0;                          // scrolls from the keyboard too
     for (const note of notes.slice(0, PREVIEW_NOTES)) {
@@ -505,12 +527,12 @@ function linkPreview(notes, renamed, links) {
     return body;
 }
 
-function sayRenamed(oldPath, done) {
+function sayMoved(oldPath, done, where) {
     const said = [];
     if (done.updated.length) said.push(`links updated in ${done.updated.length} note${done.updated.length === 1 ? '' : 's'}`);
     if (done.left) said.push(`${done.left} note${done.left === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`
         + (done.linkable === false ? ' (a link cannot hold # | [ or ])' : ''));
-    notice(said.length ? said.join('; ') : `renamed to “${baseName(done.path)}”`);
+    notice([where || (said.length ? '' : `renamed to “${baseName(done.path)}”`), ...said].filter(Boolean).join('; '));
 }
 
 async function renameTarget(target) {
@@ -521,25 +543,9 @@ async function renameTarget(target) {
         baseName(target.path), 'Rename');
     if (name === null) return;
     try {
-        let done;
-        if (target.kind === 'folder') {
-            done = { path: await invoke('rename_folder', { path: target.path, newName: name }), updated: [], left: 0 };
-        } else {
-            // The open note may be one that links here: its text goes to the
-            // disk first, so the links are rewritten in what it says now.
-            const open = state.file ? docs.current(state.file) : null;
-            if (open && open.dirty) {
-                docs.clearFlush(open);
-                const result = await writeDocument(open, { lock: true });
-                if (result.status !== 'saved' && result.status !== 'clean') {
-                    fail('Nothing was renamed until the conflict is resolved.');
-                    await resolveConflict(open);
-                    return;
-                }
-            }
-            done = await renameWithLinks(target.path, name);
-            if (!done) return;
-        }
+        if (!(await saveOpenNote())) return;
+        const done = await moveWithLinks(target.path, { name });
+        if (!done) return;
         const moved = done.path;
         let reopen = null;
         if (state.file && (state.file === target.path || state.file.startsWith(target.path + vaultSep()))) {
@@ -553,7 +559,7 @@ async function renameTarget(target) {
         await refresh(true);
         if (reopen) await navigate(reopen);
         else if (done.updated.includes(state.file)) await checkDisk();
-        sayRenamed(target.path, done);
+        sayMoved(target.path, done);
     } catch (e) { fail(e); }
 }
 
@@ -809,7 +815,7 @@ async function renameCurrent(raw) {
             refreshSaveBadge();
             return;
         }
-        const done = await renameWithLinks(state.file, name);
+        const done = await moveWithLinks(state.file, { name });
         if (!done) return;
         const path = done.path;
         docs.close(session.path);
@@ -820,7 +826,7 @@ async function renameCurrent(raw) {
         Q.renamePath(store, state.root, oldPath, path);
         await refresh(true);
         await navigate(path);
-        sayRenamed(oldPath, done);
+        sayMoved(oldPath, done);
     } catch (e) { fail(e); }
     finally { lockEditor(false); }
 }

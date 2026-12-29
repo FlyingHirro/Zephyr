@@ -131,43 +131,33 @@ pub fn insert_text(content: &str, line: usize, text: &str) -> Result<String, Str
 
 // ---------- rename and move: the links pointing at the note follow it ----------
 
-/// Every prose `[[...]]` in `content` whose name resolves to `old_path` is
-/// rewritten to `new_text`, keeping any `#heading` and `|alias` and every other
-/// byte: line endings, code blocks and the text around the link included.
-/// Returns the new content and how many links were rewritten.
-pub fn rewrite_links(content: &str, table: &LinkTable, old_path: &str, new_text: &str) -> (String, usize) {
-    rewrite_links_with(content, table, old_path, |_| new_text.to_string())
+/// The names wiki-links on a line are written with, and where each starts.
+pub(crate) fn wiki_names(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(pos) = text[cursor..].find("[[") {
+        let start = cursor + pos + 2;
+        let Some(end) = text[start..].find("]]") else { break };
+        let inner = &text[start..start + end];
+        cursor = start + end + 2;
+        let head = &inner[..inner.find(['|', '#']).unwrap_or(inner.len())];
+        let name = head.trim();
+        if !name.is_empty() {
+            out.push((start + head.len() - head.trim_start().len(), name));
+        }
+    }
+    out
 }
 
-/// `rewrite_links`, with the new text chosen per link from the name it was
-/// written with, so a caller can keep each link's own style.
-pub fn rewrite_links_with(
-    content: &str,
-    table: &LinkTable,
-    old_path: &str,
-    new_text: impl Fn(&str) -> String,
-) -> (String, usize) {
+/// Applies the edits `edits_of` finds on each prose line: byte ranges of the
+/// line, in order, none overlapping. Everything else keeps its bytes. Answers
+/// the new text and how many edits there were.
+pub(crate) fn rewrite_prose(content: &str, edits_of: impl Fn(&str) -> Vec<(usize, usize, String)>) -> (String, usize) {
     let mut by_line: HashMap<usize, (String, usize)> = HashMap::new();
     for line in prose_lines(content) {
-        let text = line.text.as_ref();
         // The masked line keeps every byte offset of the raw one, so the edits
         // found here apply to `line.raw` unchanged.
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        let mut cursor = 0usize;
-        while let Some(pos) = text[cursor..].find("[[") {
-            let start = cursor + pos + 2;
-            let Some(end) = text[start..].find("]]") else { break };
-            let inner = &text[start..start + end];
-            cursor = start + end + 2;
-            let cut = inner.find(['|', '#']).unwrap_or(inner.len());
-            let head = &inner[..cut];
-            let name = head.trim();
-            if name.is_empty() || table.target(name) != Some(old_path) {
-                continue;
-            }
-            let lead = head.len() - head.trim_start().len();
-            edits.push((start + lead, start + lead + name.len(), new_text(name)));
-        }
+        let edits = edits_of(line.text.as_ref());
         if edits.is_empty() {
             continue;
         }
@@ -204,32 +194,20 @@ pub fn rewrite_links_with(
     (out, count)
 }
 
-/// The notes whose prose links resolve to `path` (the note itself excluded).
-fn affected_notes(index: &VaultIndex, path: &str) -> Vec<PathBuf> {
-    index
-        .files
-        .iter()
-        .filter(|meta| meta.path != path && meta.links.iter().any(|l| index.links.target(l) == Some(path)))
-        .map(|meta| PathBuf::from(&meta.path))
-        .collect()
-}
-
-/// A rewrite plan: the files to change (path, rewritten content, the revision
-/// each was read at), and the per-note link counts the rename prints.
+/// A rewrite plan: the files to change (where each is after the move, its new
+/// content, the revision it was read at), and the per-note link counts printed.
 type RewritePlan = (Vec<(PathBuf, String, String)>, Vec<Value>);
 
-/// Read every affected note and compute its rewritten content, so the writes
-/// happen in one pass after the file itself moved.
-fn plan_rewrites(root: &Path, index: &VaultIndex, path: &str, link_text: &str) -> Result<RewritePlan, CliError> {
+/// The app's plan (`plan_moves`), so the writes happen in one pass after the
+/// file itself moved.
+fn plan_rewrites(root: &Path, index: &VaultIndex, old: &str, new: &Path) -> Result<RewritePlan, CliError> {
+    let new = new.to_string_lossy();
     let mut writes = Vec::new();
     let mut rewritten = Vec::new();
-    for p in affected_notes(index, path) {
-        let (content, rev) = read_note(&p.to_string_lossy())?;
-        let (next, n) = rewrite_links(&content, &index.links, path, link_text);
-        if n > 0 {
-            rewritten.push(json!({ "rel": rel(root, &p.to_string_lossy()), "links": n }));
-            writes.push((p, next, rev));
-        }
+    for note in plan_moves(root, index, old, &new).map_err(failed)?.notes {
+        rewritten.push(json!({ "rel": rel(root, &note.path), "links": note.links }));
+        let at = moved_path(&note.path, old, &new).unwrap_or(note.path);
+        writes.push((PathBuf::from(at), note.content, note.revision));
     }
     Ok((writes, rewritten))
 }
@@ -280,9 +258,7 @@ pub fn rename_note(
         return Err(failed(format!("A note already exists at {}", rel(root, &target.to_string_lossy()))));
     }
     let new_rel = rel(root, &target.to_string_lossy());
-    // The folder does not change, so links keep the bare-name form.
-    let link_text = strip_md(&new_rel).to_string();
-    let (writes, rewritten) = plan_rewrites(root, index, path, &link_text)?;
+    let (writes, rewritten) = plan_rewrites(root, index, path, &target)?;
     if dry {
         return Ok(json!({
             "dry_run": true,
@@ -329,9 +305,7 @@ pub fn move_note(
     if target.exists() {
         return Err(failed(format!("A note already exists at {new_rel}")));
     }
-    // A folder move changes the path links must carry.
-    let link_text = strip_md(&new_rel).to_string();
-    let (writes, rewritten) = plan_rewrites(root, index, path, &link_text)?;
+    let (writes, rewritten) = plan_rewrites(root, index, path, &target)?;
     let folder_created = !folder.is_empty() && !root.join(folder).is_dir();
     if dry {
         return Ok(json!({
@@ -659,23 +633,6 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_links_replaces_what_resolves_and_nothing_else() {
-        let dir = vault("rewrite");
-        let root = absolute(&dir);
-        let index = build_index(&root);
-        let beta = index.links.target("Beta").expect("Beta is indexed").to_string();
-        let content = "# A\nSee [[Beta]] and [[beta|alias]] and [[Beta#Head|al]].\n`[[Beta]]` in code stays.\n[[Betax]] is another name.\n";
-        let (next, count) = rewrite_links(content, &index.links, &beta, "Delta");
-        assert_eq!(count, 3);
-        assert!(next.contains("[[Delta]]"));
-        assert!(next.contains("[[Delta|alias]]"));
-        assert!(next.contains("[[Delta#Head|al]]"));
-        assert!(next.contains("`[[Beta]]` in code stays."));
-        assert!(next.contains("[[Betax]]"));
-        fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
     fn rename_rewrites_links_and_never_clobbers() {
         let dir = vault("rename");
         let root = absolute(&dir);
@@ -705,19 +662,24 @@ mod tests {
     }
 
     #[test]
-    fn move_rewrites_links_to_the_new_path() {
+    fn move_rewrites_the_links_that_would_break() {
         let dir = vault("moveop");
         let root = absolute(&dir);
         let real = root.canonicalize().unwrap();
         let index = build_index(&root);
         let path = index.links.target("Beta").unwrap().to_string();
         let state = store(&root);
+        let before = fs::read_to_string(dir.join("Alpha.md")).unwrap();
         let out = move_note(&root, &real, &state, &index, &path, "Projects", false).unwrap();
         assert_eq!(out["moved_to"], "Projects/Beta.md");
         assert!(!dir.join("Beta.md").exists());
         assert!(dir.join("Projects/Beta.md").exists());
-        let alpha = fs::read_to_string(dir.join("Alpha.md")).unwrap();
-        assert!(alpha.contains("[[Projects/Beta]]"));
+        // The bare name still reaches it, so the notes that use it are untouched.
+        assert_eq!(fs::read_to_string(dir.join("Alpha.md")).unwrap(), before);
+        assert_eq!(
+            build_index(&root).links.target("Beta"),
+            Some(dir.join("Projects").join("Beta.md").to_string_lossy().as_ref())
+        );
         // Outside the vault is refused.
         let err = move_note(&root, &real, &state, &index, &path, "../../etc", false).unwrap_err();
         assert_eq!(err.code, 1);
