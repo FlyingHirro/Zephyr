@@ -72,7 +72,7 @@ That's the core of Zephyr. The rest of this guide covers each feature in depth.
 - **Open a vault** with `Ctrl+O`, or with the folder button at the top of the sidebar. When a vault is already open, `Ctrl+O` opens the quick switcher; use the command palette's *Open vault folder* command to switch to another vault.
 - **The file tree** in the sidebar shows notes (`.md`) and canvases (`.canvas`). Click a folder heading to fold it. Change the sort order (name, last modified, word count or recently opened) from the command palette's *Sort the file tree* command or in Settings.
 - **Pin a note** with `Ctrl+Shift+P`. Pinned notes are listed first in the quick switcher.
-- **Rename** the current note with `Ctrl+R`, or any note from its right-click menu. If other notes link to it, Zephyr shows the lines that would change and asks whether to update those links or leave them as written. Links inside code are never touched. Moving a note or renaming a folder does not update links.
+- **Rename** the current note with `Ctrl+R`, or any note or folder from its right-click menu. **Move** a note or folder by dragging it onto a folder, or onto empty space for the top of the vault. If a link or an image would stop working, Zephyr shows the lines that would change and asks whether to update them or leave them as written. That covers `[[wiki-links]]`, Markdown links and images, the moved notes' own included. Links that still work, such as a plain `[[Note]]` to a note that only changed folder, stay as you wrote them. Links inside code, and cards on a canvas, are never touched.
 - **Delete** a note with the trash button or the *Move this note to the trash* command. Deleted notes are moved to `.trash/` inside the vault, never erased. To bring notes back, run *Open the trash and restore notes* from the command palette, or open **Settings → Kept files → Trash**: each file goes back to the folder it was deleted from, and a deleted folder can go back whole. Nothing is overwritten.
 - **Changes from outside the app** show up automatically. You can edit notes in another editor, or pull them from git, while Zephyr is open. See [Saving, conflicts and recovery](#saving-conflicts-and-recovery) for what happens when both change the same file.
 
@@ -402,7 +402,7 @@ zephyr-cli insert Alpha 12 "a new line 12"
 zephyr-cli edit Alpha < new-text.md           # replaces the whole content
 zephyr-cli task Alpha 8 --done                # or --open
 zephyr-cli set-prop Alpha status active       # rm-prop removes a key
-zephyr-cli rename Alpha Beta                  # links to the note are rewritten
+zephyr-cli rename Alpha Beta                  # links that would break are rewritten
 zephyr-cli move Beta Archive                  # so are they here
 zephyr-cli delete Beta                        # goes to the vault's trash
 zephyr-cli restore Beta                       # and comes back

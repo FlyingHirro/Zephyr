@@ -109,9 +109,7 @@ function followLink(href, note = state.file) {
         if (target && preview.contains(target)) target.scrollIntoView({ block: 'start' });
         return;
     }
-    let rel = href.split('#')[0];
-    try { rel = decodeURIComponent(rel); } catch (_) { /* keep it as written */ }
-    rel = rel.replace(/\\/g, '/').replace(/\.md$/i, '');
+    const rel = unescaped(href.split('#')[0]).replace(/\\/g, '/').replace(/\.md$/i, '');
     if (!rel) return;
     // Relative to the open note's folder first, then as a vault path or name.
     const here = note ? relPath(note).split('/').slice(0, -1) : [];
@@ -333,6 +331,11 @@ function renderLinks() {
 const ASSET_CACHE_CHARS = 32 * 1024 * 1024;
 const assetUrls = Q.sizedCache(ASSET_CACHE_CHARS);
 
+// `my%20photo.png` is the file "my photo.png".
+function unescaped(address) {
+    try { return decodeURIComponent(address); } catch (_) { return address; }
+}
+
 // A Markdown image path is relative to the note that holds it, and lib.rs only
 // takes absolute vault paths, so the two are joined here. Anything climbing out
 // of the vault returns null and is reported as unreadable instead of tried.
@@ -395,7 +398,7 @@ async function loadAssets(root, note) {
     const load = async (img) => {
         const src = img.dataset.embed || img.getAttribute('src');
         try {
-            const path = img.dataset.embed ? await embedPath(src, note) : assetPath(src, note);
+            const path = img.dataset.embed ? await embedPath(src, note) : assetPath(unescaped(src), note);
             const cached = path && assetUrls.get(path);
             if (cached) { img.src = cached; return; }
             if (!path) throw new Error('the path leaves the vault');

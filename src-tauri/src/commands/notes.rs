@@ -144,25 +144,26 @@ pub fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppSt
     rename_note_at(path, new_name, &state.store.changes)
 }
 
-/// The links a rename would rewrite, line by line. Nothing is written.
+/// The links a move or a rename would rewrite, line by line. Nothing is written.
 #[tauri::command(async)]
-pub fn rename_preview(
+pub fn move_preview(
     root: String,
     path: String,
-    new_name: String,
+    to: MoveTo,
     state: tauri::State<'_, AppState>,
-) -> Result<RenamePreview, String> {
-    rename_preview_at(&state, &root, &path, &new_name)
+) -> Result<MovePreview, String> {
+    move_preview_at(&state, &root, &path, &to)
 }
 
-/// rename_note, taking along the links in the notes the preview showed.
+/// move_path, rename_folder or rename_note, taking along the links in the notes
+/// the preview showed.
 #[tauri::command(async)]
-pub fn rename_note_with_links(
+pub fn move_with_links(
     root: String,
     path: String,
-    new_name: String,
+    to: MoveTo,
     notes: Vec<ShownNote>,
     state: tauri::State<'_, AppState>,
-) -> Result<RenameOutcome, String> {
-    rename_with_links_at(&state, &root, &path, &new_name, &notes)
+) -> Result<MoveOutcome, String> {
+    move_with_links_at(&state, &root, &path, &to, &notes)
 }

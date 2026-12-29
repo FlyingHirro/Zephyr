@@ -72,10 +72,10 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) 
     Ok(target.to_string_lossy().to_string())
 }
 
-/// What renaming a note would do to the links pointing at it. `linkable` is
-/// false when the new name cannot be written inside `[[ ]]`; the links then stay.
+/// What a move or a rename would do to links. `linkable` is false when the new
+/// path cannot be written inside `[[ ]]`; those links then stay.
 #[derive(Serialize, Clone)]
-pub struct RenamePreview {
+pub struct MovePreview {
     pub linkable: bool,
     pub notes: Vec<NoteRelink>,
 }
@@ -87,64 +87,84 @@ pub struct ShownNote {
     pub revision: String,
 }
 
-/// A rename that took the links along: where the note is now, the notes that
+/// A move that took the links along: where the file is now, the notes that
 /// were rewritten, and the ones left as they were because they had moved on.
 #[derive(Serialize, Clone)]
-pub struct RenameOutcome {
+pub struct MoveOutcome {
     pub path: String,
     pub updated: Vec<String>,
     pub left: Vec<String>,
 }
 
-fn relink_plan(state: &AppState, root: &Path, old: &Path, new_name: &str) -> Result<RenamePreview, String> {
-    let name = renamed_file_name(old, new_name)?;
-    let target = old.parent().ok_or_else(|| "No parent directory".to_string())?.join(&name);
-    if target == old || !name.to_lowercase().ends_with(".md") {
-        return Ok(RenamePreview { linkable: true, notes: Vec::new() });
+/// A move or a rename the page asks for: a note or folder to another folder of
+/// the vault ("" = its root), or to another name where it is.
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "lowercase")]
+pub enum MoveTo {
+    Folder(String),
+    Name(String),
+}
+
+/// Where the move would put `old`, in the form the index uses.
+fn moved_to(root: &Path, old: &Path, to: &MoveTo) -> Result<PathBuf, String> {
+    let name = match to {
+        MoveTo::Name(new) if old.is_dir() => folder_name(new)?,
+        MoveTo::Name(new) => renamed_file_name(old, new)?,
+        MoveTo::Folder(dest) => {
+            let name = old.file_name().ok_or_else(|| "No file name".to_string())?;
+            return Ok(dest.split('/').filter(|p| !p.is_empty()).fold(root.to_path_buf(), |p, d| p.join(d)).join(name));
+        }
+    };
+    Ok(old.parent().ok_or_else(|| "No parent directory".to_string())?.join(name))
+}
+
+fn relink_plan(state: &AppState, root: &Path, old: &Path, to: &MoveTo) -> Result<MovePlan, String> {
+    let target = moved_to(root, old, to)?;
+    if target == old || !(old.is_dir() || old.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))) {
+        return Ok(MovePlan { linkable: true, notes: Vec::new() });
     }
     if target.exists() && !same_file(old, &target) {
-        return Err(format!("A file named {name} already exists — nothing was renamed"));
-    }
-    if !linkable(&name) {
-        return Ok(RenamePreview { linkable: false, notes: Vec::new() });
+        let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return Err(format!("A file or folder named {name} already exists there — nothing was changed"));
     }
     let index = index_for(root, &state.store, false)?;
-    let notes = plan_relinks(root, &index, &old.to_string_lossy(), &target.to_string_lossy())?;
-    Ok(RenamePreview { linkable: true, notes })
+    plan_moves(root, &index, &old.to_string_lossy(), &target.to_string_lossy())
 }
 
-/// Reads only: the plan the page shows before anything is renamed.
-pub(crate) fn rename_preview_at(
-    state: &AppState,
-    root: &str,
-    path: &str,
-    new_name: &str,
-) -> Result<RenamePreview, String> {
-    relink_plan(state, &vault_path(state, root)?, &vault_path(state, path)?, new_name)
+/// Reads only: the plan the page shows before anything is moved.
+pub(crate) fn move_preview_at(state: &AppState, root: &str, path: &str, to: &MoveTo) -> Result<MovePreview, String> {
+    let plan = relink_plan(state, &vault_path(state, root)?, &vault_path(state, path)?, to)?;
+    Ok(MovePreview { linkable: plan.linkable, notes: plan.notes })
 }
 
-/// Renames a note and rewrites the links in the notes the page showed. A note
+/// Moves or renames, and rewrites the links in the notes the page showed. A note
 /// that is not the version shown is left alone and reported, never guessed at,
-/// and one failed write does not stop the others: the rename has happened.
-pub(crate) fn rename_with_links_at(
+/// and one failed write does not stop the others: the move has happened.
+pub(crate) fn move_with_links_at(
     state: &AppState,
     root: &str,
     path: &str,
-    new_name: &str,
+    to: &MoveTo,
     shown: &[ShownNote],
-) -> Result<RenameOutcome, String> {
+) -> Result<MoveOutcome, String> {
     let root = vault_path(state, root)?;
     let old = vault_path(state, path)?;
     let vault =
         state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
-    // One gate over the plan, the rename and the writes: no save lands between.
+    // One gate over the plan, the move and the writes: no save lands between.
     let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
-    let plan = relink_plan(state, &root, &old, new_name)?.notes;
-    let renamed = rename_note_at(path.to_string(), new_name.to_string(), &state.store.changes)?;
-    let mut out = RenameOutcome { path: renamed.clone(), updated: Vec::new(), left: Vec::new() };
+    let plan = relink_plan(state, &root, &old, to)?.notes;
+    let target = moved_to(&root, &old, to)?;
+    let moved = match to {
+        MoveTo::Folder(dest) => move_path_gated(state, path, dest)?,
+        MoveTo::Name(new) if old.is_dir() => rename_folder_gated(state, path, new)?,
+        MoveTo::Name(new) => rename_note_at(path.to_string(), new.clone(), &state.store.changes)?,
+    };
+    let mut out = MoveOutcome { path: moved, updated: Vec::new(), left: Vec::new() };
     for note in plan {
-        // The renamed note's links to itself are written where it is now.
-        let at = if Path::new(&note.path) == old { renamed.clone() } else { note.path.clone() };
+        // A note that moved is written where it is now.
+        let at = moved_path(&note.path, &old.to_string_lossy(), &target.to_string_lossy())
+            .unwrap_or_else(|| note.path.clone());
         let as_shown = shown.iter().any(|s| s.path == note.path && s.revision == note.revision);
         let saved = as_shown
             && save_locked(&vault, &state.store, Path::new(&at), &note.content, Some(&note.revision))
@@ -220,6 +240,12 @@ fn folder_name(typed: &str) -> Result<String, String> {
 /// overwrites, and a full rescan follows because every path under the folder
 /// changed.
 pub(crate) fn rename_folder_at(state: &AppState, path: &str, new_name: &str) -> Result<String, String> {
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    rename_folder_gated(state, path, new_name)
+}
+
+/// The caller holds the write gate.
+fn rename_folder_gated(state: &AppState, path: &str, new_name: &str) -> Result<String, String> {
     let old = vault_path(state, path)?;
     let name = folder_name(new_name)?;
     if !old.is_dir() {
@@ -230,7 +256,6 @@ pub(crate) fn rename_folder_at(state: &AppState, path: &str, new_name: &str) -> 
     if target == old {
         return Ok(path.to_string());
     }
-    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
     if target.exists() {
         return Err(format!("A file or folder named {name} already exists — nothing was renamed"));
     }
@@ -243,7 +268,16 @@ pub(crate) fn rename_folder_at(state: &AppState, path: &str, new_name: &str) -> 
 /// for the vault root), keeping its name. Answers the new absolute path.
 /// A collision, a move onto itself and a folder moved into its own subtree
 /// are all refused with nothing changed.
+///
+/// Under the write gate, so a move never lands between a save's version check
+/// and its replace — the same rule rename_note follows.
 pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<String, String> {
+    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
+    move_path_gated(state, path, dest)
+}
+
+/// The caller holds the write gate.
+fn move_path_gated(state: &AppState, path: &str, dest: &str) -> Result<String, String> {
     let src = vault_path(state, path)?;
     let vault =
         state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;
@@ -285,12 +319,6 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
     }
     if src.is_dir() && target.starts_with(&src) {
         return Err("A folder cannot move into itself".to_string());
-    }
-    // Under the write gate, so a move never lands between a save's version
-    // check and its replace — the same rule rename_note follows.
-    let _gate = state.store.gate.lock().map_err(|e| e.to_string())?;
-    if target.symlink_metadata().is_ok() {
-        return Err(format!("A file or folder named {name} already exists there — nothing was moved"));
     }
     fs::rename(&src, &target).map_err(|e| e.to_string())?;
     if src.is_dir() {
