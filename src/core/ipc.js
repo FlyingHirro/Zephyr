@@ -111,6 +111,12 @@
  */
 
 /**
+ * trash_list: one file in the trash. `item` is what trash_restore takes;
+ * `home` is the vault path it goes back to.
+ * @typedef {{item: string, home: string, bytes: number, mtime_ms: number}} TrashItem
+ */
+
+/**
  * rename_preview: the links a rename would rewrite, line by line. `linkable`
  * is false when the new name cannot be written inside `[[ ]]`.
  * @typedef {object} RenamePreview

@@ -458,3 +458,45 @@ fn opening_a_vault_recovers_a_note_an_interrupted_save_left_aside() {
     assert!(!root.join(".zephyr-old-Alpha.md").exists());
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn a_trashed_file_goes_back_where_it_was_and_never_over_another() {
+    let vault = temp_vault("trash-restore").canonicalize().unwrap();
+    let state = vault_state(&vault);
+    write(&vault.join("Projects/Alpha.md"), "first");
+    move_to_trash(&vault, &vault.join("Projects/Alpha.md")).unwrap();
+    write(&vault.join("Projects/Alpha.md"), "second");
+    move_to_trash(&vault, &vault.join("Projects/Alpha.md")).unwrap();
+    let items = list_trash(&vault);
+    assert_eq!(items.iter().map(|t| t.item.as_str()).collect::<Vec<_>>(), ["Projects/Alpha.md", "Projects/Alpha.md~2"]);
+    assert!(items.iter().all(|t| t.home == "Projects/Alpha.md"));
+
+    // Its folder is gone: it comes back with the note.
+    fs::remove_dir(vault.join("Projects")).unwrap();
+    assert_eq!(restore_at(&state, "Projects/Alpha.md~2").unwrap(), "Projects/Alpha.md");
+    assert_eq!(fs::read_to_string(vault.join("Projects/Alpha.md")).unwrap(), "second");
+    let taken = restore_at(&state, "Projects/Alpha.md").unwrap_err();
+    assert!(taken.contains("already exists"), "{taken}");
+    assert_eq!(fs::read_to_string(vault.join("Projects/Alpha.md")).unwrap(), "second");
+    assert_eq!(fs::read_to_string(vault.join(".trash/Projects/Alpha.md")).unwrap(), "first");
+
+    for bad in ["../Projects/Alpha.md", "", "/etc/passwd", "Projects", "Nope.md"] {
+        assert!(restore_at(&state, bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_folder_deleted_twice_goes_back_to_one_name() {
+    let vault = temp_vault("trash-folders").canonicalize().unwrap();
+    for note in ["One.md", "Two.md"] {
+        write(&vault.join("Work").join(note), note);
+        move_to_trash(&vault, &vault.join("Work")).unwrap();
+    }
+    write(&vault.join("Draft~2/Three.md"), "a folder really called that");
+    move_to_trash(&vault, &vault.join("Draft~2")).unwrap();
+    let homes: Vec<String> = list_trash(&vault).into_iter().map(|t| t.home).collect();
+    assert_eq!(homes, ["Draft~2/Three.md", "Work/One.md", "Work/Two.md"]);
+    restore_from_trash(&vault, "Work~2/Two.md").unwrap();
+    assert!(vault.join("Work/Two.md").is_file());
+    assert!(!vault.join(".trash/Work~2").exists(), "an emptied trash folder goes away");
+}

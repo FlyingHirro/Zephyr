@@ -562,7 +562,7 @@ async function deleteTarget(target) {
     // transaction it owns. Anything else only needs the same trash, not the draft.
     if (target.path === state.file) { deleteFlow(); return; }
     const ok = await confirmBox('Move to trash',
-        `Move “${baseName(target.path)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+        `Move “${baseName(target.path)}” into the vault's .trash folder? Nothing is deleted outright: you can restore it from the trash.`);
     if (!ok) return;
     try {
         const trash = await invoke('delete_file', { path: target.path });
@@ -882,7 +882,7 @@ async function deleteFlow() {
         }
     } else {
         const ok = await confirmBox('Move to trash',
-            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: put the file back to restore it.`);
+            `Move “${baseName(state.file)}” into the vault's .trash folder? Nothing is deleted outright: you can restore it from the trash.`);
         if (!ok) return;
     }
     const current = docs.current(state.file);

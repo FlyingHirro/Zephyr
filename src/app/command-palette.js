@@ -14,6 +14,7 @@ import { switchTab } from './tabs.js';
 import { cycleHeading, duplicateSelection, insertToday, openCellEditor, openFind, prefixLine, toggleTaskLine,
     wrapSelection } from './editing.js';
 import { openSettings, resetFolderColors, toggleAutosave } from './settings.js';
+import { openTrash } from './trash.js';
 
 // ---------- command palette ----------
 
@@ -234,6 +235,7 @@ function setup() {
         { label: 'Pin or unpin this note', keys: 'Ctrl+Shift+P', run: togglePin },
         { label: 'Rename this note', keys: 'Ctrl+R', run: startRename },
         { label: 'Move this note to the trash', keys: '', run: deleteFlow },
+        { label: 'Open the trash and restore notes', keys: '', run: openTrash },
         { label: 'Close Zephyr', keys: 'Ctrl+Shift+X', run: requestClose },
         { label: 'Cycle theme: dark → void → light', keys: 'Ctrl+Shift+T', run: toggleTheme },
         { label: 'Zen mode', keys: 'Ctrl+Shift+Z', run: toggleZen },
