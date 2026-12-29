@@ -946,13 +946,13 @@ async function runSearch(term) {
             for (const m of shown) {
                 const line = el('div', 'result-line');
                 line.appendChild(el('span', 'result-ln', String(m.line)));
-                if (m.idx >= 0) {
-                    line.appendChild(document.createTextNode(m.text.slice(0, m.idx)));
-                    line.appendChild(el('b', undefined, m.text.slice(m.idx, m.idx + term.length)));
-                    line.appendChild(document.createTextNode(m.text.slice(m.idx + term.length)));
-                } else {
-                    line.appendChild(document.createTextNode(m.text));
+                let last = 0;
+                for (const [from, to] of m.marks) {
+                    line.appendChild(document.createTextNode(m.text.slice(last, from)));
+                    line.appendChild(el('b', undefined, m.text.slice(from, to)));
+                    last = to;
                 }
+                line.appendChild(document.createTextNode(m.text.slice(last)));
                 line.onclick = (ev) => {
                     ev.stopPropagation();
                     navigate(hit.file).then((ok) => { if (ok) scrollEditorToLine(m.line, true); });

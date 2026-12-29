@@ -62,22 +62,6 @@ function acceptPalette() {
 }
 let switcherHits = [];
 
-function fuzzy(query, text) {
-    const q = query.toLowerCase(), t = text.toLowerCase();
-    if (!q) return { score: 1, marks: [] };
-    const direct = t.indexOf(q);
-    if (direct >= 0) return { score: 1000 - direct, marks: [] };
-    let i = 0;
-    const marks = [];
-    for (const ch of q) {
-        const at = t.indexOf(ch, i);
-        if (at < 0) return null;
-        marks.push(at);
-        i = at + 1;
-    }
-    return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
-}
-
 function openSwitcher() {
     if (!state.index) { fail('Open a vault first (Ctrl+O).'); return; }
     switcher.classList.remove('hidden');
@@ -93,7 +77,7 @@ function filterSwitcher(query) {
     const scored = [];
     for (const f of state.index.files) {
         const name = baseName(f.name);
-        const hit = fuzzy(query, name);
+        const hit = Q.fuzzy(query, name);
         if (!hit) continue;
         // Word count is a mild tie-break; pinned notes lead and recently opened
         // ones beat everything else.
@@ -287,5 +271,5 @@ function init() {
 }
 
 export { paletteHits, paletteSel, COMMANDS, openPalette, hidePalette, drawPalette, acceptPalette, switcherHits,
-    fuzzy, openSwitcher, filterSwitcher, drawSwitcher, switcherEnter, TEMPLATES, openTemplates, useTemplate, setup,
+    openSwitcher, filterSwitcher, drawSwitcher, switcherEnter, TEMPLATES, openTemplates, useTemplate, setup,
     init };

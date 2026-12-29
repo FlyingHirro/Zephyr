@@ -65,8 +65,35 @@ function outline(text, cap) {
 
 // ---------- fuzzy matching (switcher, palette, link completion) ----------
 
+// Text as search compares it: lowercase, and a Latin letter without its accent
+// (`fold` in search.rs). `at(i)` is where folded position i sits in the text,
+// since a dropped mark or a grown letter moves everything after it.
+function foldText(text) {
+    const src = String(text);
+    if (/^[\x00-\x7f]*$/.test(src)) return { text: src.toLowerCase(), at: (i) => i };
+    let out = '', pos = 0;
+    const map = [];
+    for (const ch of src) {
+        const apart = ch.normalize('NFD');
+        const plain = (/^[A-Za-z]/.test(apart) ? apart : ch).toLowerCase().replace(/[\u0300-\u036f]/g, '');
+        for (let i = 0; i < plain.length; i++) map.push(pos);
+        out += plain;
+        pos += ch.length;
+    }
+    map.push(pos);
+    return { text: out, at: (i) => map[i] };
+}
+
+// The words of a search, folded, each once; "quoted words" stay together
+// (search_terms in search.rs).
+function searchTerms(query) {
+    const words = foldText(query).text.split('"')
+        .flatMap((part, i) => (i % 2 ? [part.trim()] : part.split(/\s+/)));
+    return [...new Set(words.filter(Boolean))];
+}
+
 function fuzzy(query, text) {
-    const q = String(query).toLowerCase(), t = String(text).toLowerCase();
+    const q = foldText(query).text, folded = foldText(text), t = folded.text;
     if (!q) return { score: 1, marks: [] };
     const direct = t.indexOf(q);
     if (direct >= 0) return { score: 1000 - direct + (t.startsWith(q) ? 200 : 0), marks: [] };
@@ -75,7 +102,7 @@ function fuzzy(query, text) {
     for (const ch of q) {
         const at = t.indexOf(ch, i);
         if (at < 0) return null;
-        marks.push(at);
+        marks.push(folded.at(at));
         i = at + 1;
     }
     return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
@@ -526,13 +553,27 @@ function trashGroups(items) {
     return [...byFolder].map(([folder, list]) => ({ folder: list.length > 1 ? folder : '', items: list }));
 }
 
-// Search hits arrive with every matching line; this trims them for display
-// and finds where the term sits in each line so it can be highlighted.
+// Search hits arrive with their best lines first; this trims them for display
+// and finds where the words sit in each line so they can be highlighted.
+// `marks` are [start, end) pairs in order, never overlapping; `idx` is the first.
 function matchLines(hit, term, limit) {
-    const lower = String(term).toLowerCase();
+    const terms = searchTerms(term);
     return (hit.matches || []).slice(0, limit || 3).map(m => {
         const text = String(m.text || '');
-        return { line: m.line, text, idx: text.toLowerCase().indexOf(lower) };
+        const folded = foldText(text);
+        const found = [];
+        for (const word of terms) {
+            for (let i = folded.text.indexOf(word); i >= 0; i = folded.text.indexOf(word, i + word.length))
+                found.push([folded.at(i), folded.at(i + word.length)]);
+        }
+        found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+        const marks = [];
+        for (const span of found) {
+            const before = marks[marks.length - 1];
+            if (before && span[0] < before[1]) before[1] = Math.max(before[1], span[1]);
+            else marks.push(span);
+        }
+        return { line: m.line, text, idx: marks.length ? marks[0][0] : -1, marks };
     });
 }
 
@@ -1140,7 +1181,7 @@ function sizedCache(limit) {
     };
 }
 
-export { isImageName, embedText, trashGroups, sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
+export { foldText, searchTerms, isImageName, embedText, trashGroups, sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,

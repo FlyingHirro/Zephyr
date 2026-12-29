@@ -335,7 +335,7 @@ For a daily-journal habit, press `Ctrl+T` then `Enter` each morning: the daily n
 | Tool | Shortcut | Use it for |
 |---|---|---|
 | Quick switcher | `Ctrl+K` | Opening a note by name. Matching is fuzzy, and pinned and recently opened notes come first |
-| Search | `Ctrl+F` | Full-text search across the whole vault |
+| Search | `Ctrl+F` | Full-text search across the whole vault. Finds notes with every word you type; accents and case do not matter, and `"words in quotes"` must be together |
 | Find and replace | `Ctrl+Shift+F` | Searching inside the current note |
 | Outline | `Ctrl+Shift+O` | Jumping to a heading |
 | Tags panel | `Alt+3` | Browsing by tag |
