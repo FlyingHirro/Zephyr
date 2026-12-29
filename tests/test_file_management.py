@@ -238,5 +238,35 @@ class TreeMenuTest(DragHelper):
         self.run_page(self.FILES, body)
 
 
+    def test_renaming_a_folder_saves_the_open_draft_first(self):
+        """B99: a folder rename moves everything under it, and the reopen
+        closes the open session. A dirty document must be saved first — its
+        unsaved text must not die with the closed session. The probe turns
+        autosave off, so the draft is genuinely dirty when the rename starts."""
+        def body(page, root, expect):
+            self.jump(page, "Delta")
+            page.keyboard.press("Control+Shift+M")   # autosave off: the draft stays dirty
+            page.fill("#editor", "# d\n\ntyped while dirty\n")
+            page.locator('.tree-dir[data-dir="Projects"]').click(button="right")
+            menu = page.locator(".tree-menu")
+            expect(menu).to_be_visible()
+            menu.locator(".menu-item", has_text="Rename").click()
+            expect(page.locator("#modal-title")).to_have_text("Rename folder")
+            page.fill("#modal-body input", "Projects2")
+            page.click("#modal-ok")
+            # The settle-first save lands before the rename: the text is on
+            # disk under the new folder, not lost with the closed session.
+            landed = root / "Projects2" / "Delta.md"
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not landed.exists():
+                time.sleep(0.05)
+            self.assertTrue(landed.exists(), "the note moved with the folder")
+            self.assertIn("typed while dirty", landed.read_text(),
+                          "B99: the unsaved draft survived the folder rename")
+            self.assertFalse((root / "Projects").exists(), "the old folder is gone")
+
+        self.run_page(self.FILES, body)
+
+
 if __name__ == "__main__":
     unittest.main()

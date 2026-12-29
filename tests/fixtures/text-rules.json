@@ -46,9 +46,21 @@
   },
   {
    "text": "mixed\nline\r\n",
+   "eol": "lf",
+   "final_newline": true,
+   "why": "B104: the majority wins — 1 CRLF against 1 LF is a tie, and a tie goes to LF"
+  },
+  {
+   "text": "a\r\nb\r\nc\r\nd\n",
    "eol": "crlf",
    "final_newline": true,
-   "why": "any CRLF makes the file CRLF"
+   "why": "B104: CRLF is the majority (3 against 1)"
+  },
+  {
+   "text": "a\r\nb\nc\nd\ne\n",
+   "eol": "lf",
+   "final_newline": true,
+   "why": "B104: one CRLF against four LF lines saves as LF"
   }
  ],
  "task_line": [

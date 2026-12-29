@@ -301,6 +301,11 @@ async function editTask(t, opts) {
     }
     let disk;
     try { disk = await invoke('file_state', { path: t.file }); } catch (e) { fail(e); return false; }
+    if (disk.unreadable) {
+        // B108: cannot be read right now is not gone — say so, close nothing.
+        fail(`${baseName(t.file)} cannot be read right now.`);
+        return false;
+    }
     if (!disk.exists) {
         fail(`${baseName(t.file)} is no longer on disk.`);
         await refresh(true);

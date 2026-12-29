@@ -8,7 +8,7 @@ A fast, local-first Markdown notes app. Your notes stay plain `.md` files in a f
 ![Zephyr's editor and preview side by side](docs/screenshots/editor.png)
 
 - **Starts in about a quarter of a second** on a desktop Linux machine, and uses the system WebView through Tauri, so there is no bundled browser. Most of its idle memory belongs to the WebView itself ([numbers](docs/ARCHITECTURE.md#performance)).
-- **Careful with your files.** Every save is atomic and checks the file's version, so a change made outside the app shows up as a conflict for you to resolve instead of being overwritten. Line endings are kept as they were. Drafts that cannot be saved go to a recovery journal, and deleted notes go to `.trash/`.
+- **Careful with your files.** Every save is atomic and checks the file's version, so a change made outside the app shows up as a conflict for you to resolve instead of being overwritten. A note keeps its line-ending style — a CRLF note saves as CRLF; a file with mixed endings is unified to its majority on the first save. Drafts that cannot be saved go to a recovery journal, and deleted notes go to `.trash/`.
 - **Private by default.** There is no telemetry, and notes are treated as untrusted: remote images are blocked, so opening a note never tells anyone you read it.
 - **Scriptable.** `zephyr-cli` lists, searches, reads and adds notes as JSON, using the same code as the app.
 

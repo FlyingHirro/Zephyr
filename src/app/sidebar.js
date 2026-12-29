@@ -454,6 +454,28 @@ async function renameTarget(target) {
     const name = await ask(target.kind === 'folder' ? 'Rename folder' : 'Rename note',
         baseName(target.path), 'Rename');
     if (name === null) return;
+    // B99: a folder rename moves everything under it, and the reopen below
+    // closes the open session without settling it. The same settle-first rule
+    // as a move: a dirty document in the way is saved before the rename, or
+    // its unsaved text dies with the closed session.
+    if (state.file && (state.file === target.path || state.file.startsWith(target.path + vaultSep()))) {
+        const settled = docs.current(state.file);
+        if (settled && (settled.dirty || settled.state !== 'clean')) {
+            const settled = docs.current(state.file);
+            if (!settled) return;
+            docs.clearFlush(settled);
+            const result = await writeDocument(settled, { lock: true });
+            if (result.status !== 'saved' && result.status !== 'clean') {
+                fail('Nothing was renamed until the save resolved.');
+                await resolveConflict(settled);
+                return;
+            }
+            if (settled.dirty || settled.edits !== settled.savedEdits) {
+                fail('You typed while the save was landing — nothing was renamed.');
+                return;
+            }
+        }
+    }
     try {
         const moved = target.kind === 'folder'
             ? await invoke('rename_folder', { path: target.path, newName: name })
