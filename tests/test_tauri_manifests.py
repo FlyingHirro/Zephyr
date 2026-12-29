@@ -76,6 +76,24 @@ class ReleaseVersionGuardTest(unittest.TestCase):
                          "tauri.conf.json and Cargo.toml disagree — the release guard would fire")
 
 
+class InstallerSidecarTest(unittest.TestCase):
+    """tauri-build refuses to compile the app when an externalBin file is missing,
+    and src-tauri/binaries is staged only by the release workflow. So the sidecar
+    lives in an overlay that only the installers' build reads."""
+
+    def test_a_clean_checkout_builds_without_the_staged_cli(self):
+        conf = load(TAURI / "tauri.conf.json")
+        self.assertNotIn("externalBin", conf["bundle"],
+                         "every cargo build would need src-tauri/binaries; "
+                         "put it in tauri.installers.conf.json")
+
+    def test_the_installers_still_carry_the_cli(self):
+        overlay = load(TAURI / "tauri.installers.conf.json")
+        self.assertEqual(overlay["bundle"]["externalBin"], ["binaries/zephyr-cli"])
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("--config src-tauri/tauri.installers.conf.json", release)
+
+
 class GeneratedSchemaTest(unittest.TestCase):
     """These three read codegen output. Run `cargo test` (or a Tauri build) first."""
 
