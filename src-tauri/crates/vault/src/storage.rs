@@ -27,7 +27,14 @@ pub fn read_content_at(path: &Path) -> Result<FileContent, String> {
     Ok(FileContent {
         content,
         revision: revision_of(&bytes),
-        eol: if bytes.windows(2).any(|w| w == b"\r\n") { "crlf".to_string() } else { "lf".to_string() },
+        eol: {
+            // B104: the file's own majority ending, ties to LF — not "any CRLF
+            // wins". A note with 501 LF lines and one CRLF line saves as LF,
+            // so git sees one line changed instead of 502.
+            let crlf = bytes.windows(2).filter(|w| *w == b"\r\n").count();
+            let lf = bytes.iter().filter(|b| **b == b'\n').count().saturating_sub(crlf);
+            if crlf > lf { "crlf" } else { "lf" }.to_string()
+        },
         final_newline: bytes.ends_with(b"\n"),
         bytes: bytes.len(),
         mtime_ms: mtime_ms(path),
@@ -36,17 +43,34 @@ pub fn read_content_at(path: &Path) -> Result<FileContent, String> {
 
 pub fn disk_state_at(path: &Path) -> DiskState {
     match fs::read(path) {
-        Ok(bytes) => {
-            DiskState { exists: true, revision: revision_of(&bytes), bytes: bytes.len(), mtime_ms: mtime_ms(path) }
+        Ok(bytes) => DiskState {
+            exists: true,
+            unreadable: false,
+            revision: revision_of(&bytes),
+            bytes: bytes.len(),
+            mtime_ms: mtime_ms(path),
+        },
+        // B108: only NotFound is gone. A transient failure — a Windows file
+        // lock, a dropped network drive — must not report the note as deleted.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            DiskState { exists: false, unreadable: false, revision: String::new(), bytes: 0, mtime_ms: 0 }
         }
-        Err(_) => DiskState { exists: false, revision: String::new(), bytes: 0, mtime_ms: 0 },
+        Err(_) => DiskState { exists: true, unreadable: true, revision: String::new(), bytes: 0, mtime_ms: 0 },
     }
 }
 
 pub fn tmp_name(target: &Path, counter: u64) -> String {
     let base = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // B107: the temp name adds to the note's own name and must stay under the
+    // filesystem's 255-byte component limit, so a note with a very long name
+    // can still be saved. ".zephyr-tmp-" plus "-" plus a counter of at most
+    // 20 digits leaves 222 bytes for the base.
+    let mut end = base.len().min(222);
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
     // Nothing after the last dot, so a temp file never looks like a note or a canvas.
-    format!(".zephyr-tmp-{base}-{counter}")
+    format!(".zephyr-tmp-{}-{counter}", &base[..end])
 }
 
 /// Before 0.2.2 a Windows save moved the note aside to `.zephyr-old-<name>`
@@ -119,8 +143,17 @@ fn newest_temp_for(dir: &Path, name: &str) -> Option<PathBuf> {
 /// MOVEFILE_REPLACE_EXISTING), so the note's path always holds either the old
 /// bytes or the new ones, never nothing.
 pub fn replace_file(target: &Path, tmp: &Path) -> Result<(), String> {
-    fs::rename(tmp, target).map_err(|e| format!("could not replace {}: {e}", target.display()))?;
-    sync_parent(target);
+    // B105: renaming over a symlink replaces the link itself and leaves the
+    // real file holding the old text. Resolve the link and replace what it
+    // points at instead. (A hard link still splits: atomic replacement is
+    // inherently entry-level — the same trade every editor's atomic save makes.)
+    let real = if fs::symlink_metadata(target).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        target.canonicalize().unwrap_or_else(|_| target.to_path_buf())
+    } else {
+        target.to_path_buf()
+    };
+    fs::rename(tmp, &real).map_err(|e| format!("could not replace {}: {e}", target.display()))?;
+    sync_parent(&real);
     Ok(())
 }
 
@@ -208,19 +241,66 @@ pub fn conflict_outcome(disk: &[u8], disk_rev: &str, mine: &str, journal_warning
     }
 }
 
+/// `target`'s path relative to `vault`, tolerant of the picked form:
+/// `strip_prefix` first (the common case), then the canonical forms of both
+/// (B92: the page's paths go through symlinks on Linux, or arrive as
+/// `C:\...` against a canonical `\\?\C:\...` vault on Windows). None when the
+/// target is genuinely outside the vault.
+pub fn relative_to(vault: &Path, target: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(vault) {
+        return Some(rel.to_path_buf());
+    }
+    let real_target = target.canonicalize().ok()?;
+    let real_vault = vault.canonicalize().ok()?;
+    real_target.strip_prefix(real_vault).ok().map(Path::to_path_buf)
+}
+
+/// A short stable hash for long journal names (B107). FNV-1a, the same family
+/// as `revision_of`.
+fn short_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce4842223f5;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// Where a draft that could not be written is kept: one entry per document,
 /// replaced by the next failed save and removed once a save lands.
 pub fn journal_path(vault: &Path, target: &Path) -> Option<PathBuf> {
     // Mirror the vault's own layout inside the journal. Flatting `Projects/Gamma.md`
     // to `Projects-Gamma.md` gave it the same entry as a note literally named
     // `Projects-Gamma.md`, and saving one erased the other's recovery draft.
-    let rel = target.strip_prefix(vault).ok()?;
-    Some(PathBuf::from(format!("{}.zjournal", vault.join(JOURNAL_DIR).join(rel).display())))
+    // B92: relative_to, not strip_prefix — the picked form (through a symlink,
+    // or `C:\...` against a canonical vault) must still resolve.
+    let rel = relative_to(vault, target)?;
+    let mut file = vault.join(JOURNAL_DIR).join(&rel);
+    // B107: the entry's name adds ".zjournal" to the note's own; a note whose
+    // name is near the filesystem's 255-byte limit would overflow it (the temp
+    // copy adds ".zjournal-tmp", four bytes more). Long names get a truncated
+    // component plus a hash of the full relative path, so two long names
+    // sharing a prefix stay told apart.
+    const BUDGET: usize = 255 - ".zjournal-tmp".len();
+    let name = file.file_name()?.to_string_lossy().to_string();
+    if name.len() + ".zjournal".len() > BUDGET {
+        let hash = short_hash(&rel.to_string_lossy());
+        let mut end = BUDGET.saturating_sub(".zjournal".len() + 1 + hash.len());
+        while end > 0 && !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        file.set_file_name(format!("{}-{}.zjournal", &name[..end], hash));
+    } else {
+        file.set_file_name(format!("{name}.zjournal"));
+    }
+    Some(file)
 }
 
 pub fn journal_write(vault: &Path, target: &Path, content: &str, message: &str) -> Result<(), String> {
     let Some(file) = journal_path(vault, target) else {
-        return Ok(());
+        // B92: a draft that cannot be placed is not kept. "Your draft is kept"
+        // while keeping nothing is the data loss this guards against.
+        return Err(format!("{} is not inside the vault — the draft could not be kept", target.display()));
     };
     if content.len() > JOURNAL_MAX_BYTES {
         return Err(format!("the draft is {} bytes (max {JOURNAL_MAX_BYTES}), too big to journal", content.len()));
@@ -402,8 +482,20 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{} already exists or could not be created: {e}", path.display()))?;
-    file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-    file.sync_all().map_err(|e| e.to_string())?;
+    let written = (|| -> Result<(), String> {
+        fault("create-write")?;
+        file.write_all(text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        fault("create-sync")?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = written {
+        drop(file);
+        // B106: the note is ours alone (create_new), so a failed write removes
+        // it instead of leaving a truncated file that blocks the next attempt.
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
     mark_path_changed(&state.changes, path);
     Ok(WriteOutcome {
         status: "created".to_string(),
@@ -423,7 +515,10 @@ pub fn create_at(state: &Store, path: &Path, text: &str) -> Result<WriteOutcome,
 /// so two notes with the same name in different folders stay told apart. A name
 /// already in the trash is never overwritten: the newcomer becomes `Alpha.md~2`.
 pub fn move_to_trash(vault: &Path, path: &Path) -> Result<PathBuf, String> {
-    let rel = path.strip_prefix(vault).map_err(|_| format!("{} is not inside the vault", path.display()))?;
+    // B92: relative_to, not strip_prefix — the picked form (through a symlink,
+    // or `C:\...` against a canonical vault) must still resolve, or every
+    // delete fails with "not inside the vault".
+    let rel = relative_to(vault, path).ok_or_else(|| format!("{} is not inside the vault", path.display()))?;
     if rel.components().next().is_some_and(|c| c.as_os_str() == TRASH_DIR) {
         return Err(format!("{} is already in the trash", path.display()));
     }

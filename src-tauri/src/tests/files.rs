@@ -119,3 +119,21 @@ fn move_path_to_root_lands_in_the_vault() {
     let moved = move_path_in(&state, &root.join("Projects/Alpha.md").to_string_lossy(), "").unwrap();
     assert_eq!(PathBuf::from(&moved), root.join("Alpha.md"));
 }
+
+/// B109: the rename target must stay in the note's own folder. On Windows a
+/// name starting with a drive letter can make join() replace the whole path
+/// ("C: drive cleanup" landed at the root of drive C); the guard in
+/// rename_note_at refuses any target that left the folder. On Linux a colon
+/// is a legal character, so the rename goes through — the guard must not
+/// fire on names that stay put.
+#[test]
+fn rename_keeps_the_target_inside_the_notes_folder() {
+    let root = temp_vault("b109");
+    let state = vault_state(&root);
+    write(&root.join("Note.md"), "# n\n");
+    let path = root.join("Note.md").to_string_lossy().to_string();
+    let renamed = rename_note_at(path, "C: drive cleanup".into(), &state.store.changes).unwrap();
+    assert_eq!(PathBuf::from(&renamed), root.join("C: drive cleanup.md"));
+    assert!(root.join("C: drive cleanup.md").is_file());
+    assert!(!root.join("Note.md").exists());
+}

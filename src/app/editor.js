@@ -175,6 +175,12 @@ async function checkDisk() {
     let disk;
     try { disk = await invoke('file_state', { path: state.file }); } catch (_) { return; }
     if (docs.current(state.file) !== session) return;
+    if (disk.unreadable) {
+        // B108: cannot be read right now is not deleted — a lock or a dropped
+        // network drive must not close the note or discard the draft. The save
+        // path reports read errors honestly on its own.
+        return;
+    }
     if (!disk.exists) {
         if (session.dirty) {
             // B97: pass the transport so the draft is journaled the moment the

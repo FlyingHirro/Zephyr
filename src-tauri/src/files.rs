@@ -50,6 +50,12 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) 
     let name = renamed_file_name(&old, &new_name)?;
     let parent = old.parent().ok_or_else(|| "No parent directory".to_string())?;
     let target = parent.join(&name);
+    // B109: on Windows a typed name that starts with a drive letter can make
+    // join() replace the whole path ("C: drive cleanup" landed at the root of
+    // drive C). The result must stay in the note's own folder.
+    if target.parent() != Some(parent) {
+        return Err(format!("\"{name}\" cannot name a file inside this folder"));
+    }
     if target == old {
         return Ok(path);
     }
@@ -180,14 +186,12 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
         target
     };
     // Nothing under the trash, journal or attachments moves by hand: those are
-    // the app's own folders, and the tree never shows them.
-    if src
-        .strip_prefix(&vault)
-        .map_err(|_| format!("{} is not inside the vault", src.display()))?
-        .components()
-        .next()
-        .is_some_and(|c| is_ignored(Path::new(c.as_os_str())))
-    {
+    // the app's own folders, and the tree never shows them. B92: relative_to,
+    // not strip_prefix — the picked form (through a symlink on Linux,
+    // `C:\...` on Windows) must still resolve against the canonical vault,
+    // or every move fails with "not inside the vault".
+    let rel = relative_to(&vault, &src).ok_or_else(|| format!("{} is not inside the vault", src.display()))?;
+    if rel.components().next().is_some_and(|c| is_ignored(Path::new(c.as_os_str()))) {
         return Err(format!("{} is in a folder Zephyr keeps for itself", src.display()));
     }
     if !src.exists() {

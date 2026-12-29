@@ -237,10 +237,18 @@ pub fn days_in_month(year: u32, month: u32) -> u32 {
     }
 }
 
-/// Everything the index keeps of one note, from one read. None when it cannot be
-/// read as text.
+/// Everything the index keeps of one note, from one read. A file that is not
+/// readable text is still listed, with the reason (B130): None only when the
+/// file has no name at all.
 pub fn scan_note(path: &Path) -> Option<NoteMeta> {
-    let content = fs::read_to_string(path).ok()?;
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Some(unreadable_note(path, "cannot be read")),
+    };
+    let content = match String::from_utf8(bytes) {
+        Ok(c) => c,
+        Err(_) => return Some(unreadable_note(path, "not UTF-8 text")),
+    };
     let name = path.file_name()?.to_string_lossy().to_string();
     let path = path.to_string_lossy().to_string();
     let tasks = extract_tasks(&content, &path, &name).into_iter().map(Arc::new).collect();
@@ -251,11 +259,27 @@ pub fn scan_note(path: &Path) -> Option<NoteMeta> {
         links: extract_links(&content),
         headings: extract_headings(&content),
         tags: extract_tags(&content),
+        unreadable: None,
         frontmatter: split_frontmatter(&content).0.map(str::to_string),
         tasks,
         path,
         name,
     })
+}
+
+/// B130: the index entry of a file that is not readable text — the real size
+/// and mtime, no content-derived fields, and the reason it cannot be indexed.
+/// It stays in the tree, search and stats instead of vanishing while
+/// "already exists" blocks a new note of the same name.
+fn unreadable_note(path: &Path, reason: &str) -> NoteMeta {
+    NoteMeta {
+        size: fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0),
+        mtime_ms: mtime_ms(path),
+        unreadable: Some(reason.to_string()),
+        path: path.to_string_lossy().to_string(),
+        name: path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+        ..Default::default()
+    }
 }
 
 /// A note's identity: its vault-relative path with `/` separators, the one

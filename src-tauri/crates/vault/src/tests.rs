@@ -606,3 +606,154 @@ fn a_failed_folder_sync_does_not_fail_a_save_that_landed() {
     assert!(journal_read_at(&root, &path).unwrap().is_none(), "nothing to recover");
     fs::remove_dir_all(&root).ok();
 }
+// ---------- Deep review 2026-12-22: the save, storage and index batch ----------
+
+/// B108: an unreadable file is not a gone one. A Windows file lock or a
+/// dropped network drive must not report the open note as deleted outside.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_note_is_reported_unreadable_not_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_vault("b108");
+    let path = root.join("Locked.md");
+    fs::write(&path, "text\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let disk = disk_state_at(&path);
+    assert!(disk.exists, "B108: an unreadable file is still there");
+    assert!(disk.unreadable, "B108: and the state says it cannot be read");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let gone = disk_state_at(&root.join("Nope.md"));
+    assert!(!gone.exists && !gone.unreadable, "a missing file is simply gone");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B105: a save through a symlink updates the real file and keeps the link.
+/// Renaming the temp over the link would destroy it and leave the real file
+/// holding the old text.
+#[cfg(unix)]
+#[test]
+fn saving_a_symlinked_note_updates_the_real_file() {
+    let root = temp_vault("b105");
+    let real = root.join("Real.md");
+    fs::write(&real, "old text\n").unwrap();
+    let link = root.join("Link.md");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let store = Store::default();
+    let out = save_locked(&root, &store, &link, "new text\n", None).unwrap();
+    assert_eq!(out.status, "saved");
+    assert_eq!(fs::read_to_string(&real).unwrap(), "new text\n", "B105: the real file gets the edit");
+    assert!(link.symlink_metadata().unwrap().file_type().is_symlink(), "B105: the link itself survives");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B106: a create whose write fails removes the half-made file. The note is
+/// ours alone (create_new), so nothing else can be lost by removing it — and
+/// leaving it behind would block the next attempt with "already exists".
+#[test]
+fn a_failed_create_leaves_no_truncated_note() {
+    let root = temp_vault("b106");
+    let store = Store::default();
+    let path = root.join("Big.md");
+    for step in ["create-write", "create-sync"] {
+        storage::FAIL_AT.with(|f| f.set(Some(step)));
+        let out = create_at(&store, &path, &"x".repeat(50_000));
+        storage::FAIL_AT.with(|f| f.set(None));
+        assert!(out.is_err(), "{step}: the failure is reported");
+        assert!(!path.exists(), "{step}: no truncated file is left behind (B106)");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B107: a note whose name is near the filesystem's 255-byte limit can still
+/// be saved and journaled: the temp and journal names must not add to it.
+#[test]
+fn a_note_with_a_very_long_name_can_still_be_saved_and_journaled() {
+    let root = temp_vault("b107");
+    // 83 Japanese characters = 249 bytes, plus ".md" = 252: a legal name that
+    // overflows the limit as soon as a prefix or suffix is added.
+    let name = format!("{}.md", "あ".repeat(83));
+    let path = root.join(&name);
+    let store = Store::default();
+    let created = create_at(&store, &path, "start\n").unwrap();
+    let out = save_locked(&root, &store, &path, "edited bytes\n", Some(&created.revision)).unwrap();
+    assert_eq!(out.status, "saved", "B107: the save lands");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "edited bytes\n");
+    // And a failed save's draft can still be placed under the same name.
+    let draft = journal_write(&root, &path, "a kept draft\n", "test");
+    assert!(draft.is_ok(), "B107: the journal copy lands: {:?}", draft.err());
+    assert!(journal_read_at(&root, &path).unwrap().is_some());
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B104: a note's line ending is its majority's, not "any CRLF wins". A file
+/// with 501 LF lines and one CRLF line saves as LF, so git sees one line
+/// changed instead of 502. A tie goes to LF.
+#[test]
+fn mixed_line_endings_resolve_to_the_majority() {
+    let root = temp_vault("b104");
+    let path = root.join("Mixed.md");
+    fs::write(&path, b"a\r\nb\nc\nd\ne\n").unwrap();
+    let read = read_content_at(&path).unwrap();
+    assert_eq!(read.eol, "lf", "B104: LF is the majority (1 CRLF against 4 LF)");
+    fs::write(&path, b"a\r\nb\r\nc\r\nd\n").unwrap();
+    let read = read_content_at(&path).unwrap();
+    assert_eq!(read.eol, "crlf", "CRLF is the majority (3 against 1)");
+    fs::write(&path, b"all\r\nlines\r\n").unwrap();
+    let read = read_content_at(&path).unwrap();
+    assert_eq!(read.eol, "crlf", "a pure CRLF file stays CRLF (B12)");
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B92: the page's paths can arrive in a form strip_prefix does not match —
+/// through a symlink on Linux, or as `C:\...` against a canonical
+/// `\\?\C:\...` vault on Windows. The journal and the trash must still find
+/// the note, or the draft dies silently.
+#[cfg(unix)]
+#[test]
+fn a_note_path_through_a_symlink_still_journals_and_trashes() {
+    let real = temp_vault("b92-real");
+    let link = std::env::temp_dir().join(format!("zephyr-vault-test-b92-link-{}-{}", now_ms(), std::process::id()));
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let vault = real.canonicalize().unwrap();
+    let path = link.join("Note.md");
+    fs::write(&path, "old\n").unwrap();
+    // The picked form (through the link) against the canonical vault:
+    let placed = journal_path(&vault, &path);
+    assert!(placed.is_some(), "B92: a journal entry can be placed for a symlinked path");
+    journal_write(&vault, &path, "a kept draft\n", "test").unwrap();
+    assert!(journal_read_at(&vault, &path).unwrap().is_some(), "B92: and read back");
+    let trashed = move_to_trash(&vault, &path).unwrap();
+    assert!(trashed.exists(), "B92: the delete works from the picked form");
+    fs::remove_dir_all(&real).ok();
+    fs::remove_file(&link).ok();
+}
+
+/// B92: a journal entry that cannot be placed is an error, never a silent
+/// "your draft is kept" that keeps nothing.
+#[test]
+fn a_journal_entry_that_cannot_be_placed_is_an_error() {
+    let vault = temp_vault("b92-vault");
+    let outside = temp_vault("b92-outside");
+    let target = outside.join("Note.md");
+    fs::write(&target, "old\n").unwrap();
+    let err = journal_write(&vault, &target, "draft\n", "test").unwrap_err();
+    assert!(err.contains("not inside"), "B92: {err}");
+    fs::remove_dir_all(&vault).ok();
+    fs::remove_dir_all(&outside).ok();
+}
+
+/// B130: a note that is not UTF-8 is still listed, with the reason, instead
+/// of vanishing from the tree, search and stats while "already exists"
+/// blocks a new note of the same name.
+#[test]
+fn a_note_that_is_not_utf8_is_listed_as_unreadable() {
+    let root = temp_vault("b130");
+    let path = root.join("Latin1.md");
+    // "héllo" in Latin-1: 0xE9 is not valid UTF-8.
+    fs::write(&path, b"h\xe9llo\n").unwrap();
+    let meta = scan_note(&path).expect("B130: a non-UTF-8 note is still listed");
+    assert!(meta.unreadable.is_some(), "B130: and says why");
+    assert_eq!(meta.name, "Latin1.md");
+    assert_eq!(meta.size, 6, "the size is the file's real size");
+    fs::remove_dir_all(&root).ok();
+}

@@ -106,6 +106,10 @@ pub struct NoteMeta {
     pub headings: Vec<String>,
     /// Lowercased, sorted, deduplicated: frontmatter `tags:` plus inline #tags.
     pub tags: Vec<String>,
+    /// B130: why this file could not be read as text ("not UTF-8 text",
+    /// "cannot be read"). None for every note the index can read; the file is
+    /// still listed, so the tree and stats stop hiding it.
+    pub unreadable: Option<String>,
     /// The YAML block, kept from the one read the index makes, so the metadata
     /// table does not read the vault a second time. Backend-only.
     #[serde(skip)]
@@ -226,6 +230,9 @@ pub struct FileContent {
 #[derive(Serialize, Clone, Debug)]
 pub struct DiskState {
     pub exists: bool,
+    /// B108: the file is there but cannot be read right now (a lock, a
+    /// dropped network drive). Not the same as gone.
+    pub unreadable: bool,
     pub revision: String,
     pub bytes: usize,
     pub mtime_ms: u64,
