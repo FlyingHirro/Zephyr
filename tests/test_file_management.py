@@ -99,6 +99,26 @@ class EmptyFoldersTest(DragHelper):
 
         self.run_page(self.FILES, body)
 
+    def test_a_dialog_opened_while_the_vault_loads_still_gets_its_folders(self):
+        # Ctrl+N right after opening a vault: the folder list is still on its way,
+        # and the dropdown must not stay at "Vault root" for good.
+        def slow_folders(page):
+            self.server.invoke("harness_delay", {"ms": 1200, "commands": ["list_folders"]})
+
+        def body(page, root, expect):
+            page.click("#new-note")
+            options = page.locator("#modal-body select option")
+            expect(options).to_have_count(1)
+            page.fill("#modal-body input", "Epsilon")
+            expect(options).to_have_count(2)
+            self.assertEqual(page.locator("#modal-body input").input_value(), "Epsilon",
+                             "the name being typed survives the folders arriving")
+            page.locator("#modal-body select").select_option("Projects")
+            page.click("#modal-ok")
+            self.assertTrue(exists(root / "Projects" / "Epsilon.md"))
+
+        self.run_page(self.FILES, body, before=slow_folders)
+
 
 class DragMoveTest(DragHelper):
     """Notes and folders drag onto folders; the file on disk moves."""
