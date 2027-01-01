@@ -290,6 +290,34 @@ class GraphGenerationTest(GraphCalls, BrowserHarness):
         self.run_page(LINKED, body)
 
 
+class SaveRefreshIndexTest(GraphCalls, BrowserHarness):
+    """B134: a save's index refresh must not force a full rebuild - the
+    backend patches the cached index from the changed paths in a few
+    milliseconds instead of scanning the vault. The dev server counts the
+    forced vault_index calls apart, so this checks a count, not a time."""
+
+    FILES = LINKED
+
+    def test_a_save_refreshes_the_index_without_forcing(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.calls(page, reset=True)
+            page.fill("#editor", "# Alpha\n\nsaved words for the index")
+            page.keyboard.press("Control+s")
+            # The afterSave timer (800 ms) asks for the refresh; the watcher's
+            # own sync asks too, unforced. Give the timer room to fire.
+            page.wait_for_timeout(2500)
+            detail = page.evaluate(
+                "() => window.__TAURI__.core.invoke('harness_calls',"
+                " {reset: false, detail: true})")
+            self.assertGreaterEqual(detail["calls"].get("vault_index", 0), 1,
+                                    "the save never refreshed the index")
+            self.assertEqual(detail["forced_index"], 0,
+                             "the save's refresh forced a full index rebuild")
+
+        self.run_page(self.FILES, body)
+
+
 class PreviewImageTest(BrowserHarness):
     """Found by the P2.2 benchmark: on Linux and macOS no image in a preview ever
     loaded (the absolute path lost its leading slash), a folder with a space in

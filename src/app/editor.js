@@ -94,7 +94,11 @@ function afterSave(session) {
         notice('Kept as unsaved: you typed while it was writing');
     }
     clearTimeout(S.indexTimer);
-    S.indexTimer = setTimeout(() => refresh(true), 800);
+    // B134: a save changes one note's bytes - the backend patches the cached
+    // index from the changed paths in a few milliseconds. Forcing a full
+    // rebuild here sent the whole vault's index back over IPC on every burst
+    // of typing: 26 MB at 9,836 notes, 3.4 MB at 1,198.
+    S.indexTimer = setTimeout(() => refresh(), 800);
 }
 
 async function saveDocument(session) {
