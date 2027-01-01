@@ -88,16 +88,23 @@ fn an_unsupported_canvas_opens_read_only_and_is_never_written_back() {
 }
 
 #[test]
-fn canvas_rejects_duplicate_ids_dangling_edges_and_huge_files() {
+fn a_broken_canvas_opens_read_only_and_only_unparseable_files_are_refused() {
     let root = temp_vault("canvas-bad");
+    // B139/D11: a board Zephyr cannot draw or write losslessly opens
+    // read-only with its problems named - it is never refused. Only a file
+    // that cannot be parsed or is oversized stays a hard error.
     let dup = root.join("dup.canvas");
     fs::write(&dup, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"a","x":1,"y":1}]}"#).unwrap();
-    assert!(read_canvas_at(dup.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas node id"));
+    let read = read_canvas_at(dup.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("another node already uses")), "{:?}", read.problems);
 
-    // Two edges sharing an id would both go on one Delete: refused, as before.
+    // Two edges sharing an id would both go on one Delete: read-only, as before.
     let dup_edge = root.join("dup-edge.canvas");
     fs::write(&dup_edge, r#"{"nodes":[{"id":"a","x":0,"y":0},{"id":"b","x":1,"y":1}],"edges":[{"id":"x","fromId":"a","toId":"b"},{"id":" x ","fromId":"b","toId":"a"}]}"#).unwrap();
-    assert!(read_canvas_at(dup_edge.to_string_lossy().to_string()).unwrap_err().contains("Duplicate canvas edge id"));
+    let read = read_canvas_at(dup_edge.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("reuses an id")), "{:?}", read.problems);
 
     // A generated name never collides with an id another edge already has.
     let named = root.join("named.canvas");
@@ -110,23 +117,33 @@ fn canvas_rejects_duplicate_ids_dangling_edges_and_huge_files() {
     let dangling = root.join("bad.canvas");
     fs::write(&dangling, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e","fromId":"a","toId":"ghost"}]}"#)
         .unwrap();
-    assert!(read_canvas_at(dangling.to_string_lossy().to_string()).unwrap_err().contains("not on the canvas"));
+    let read = read_canvas_at(dangling.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("not on the canvas")), "{:?}", read.problems);
 
     let linkless = root.join("linkless.canvas");
     fs::write(&linkless, r#"{"nodes":[{"id":"a","type":"link","x":0,"y":0,"link":"   "}]}"#).unwrap();
-    assert!(read_canvas_at(linkless.to_string_lossy().to_string()).unwrap_err().contains("has no target"));
+    let read = read_canvas_at(linkless.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("has no target")), "{:?}", read.problems);
 
     let fileless = root.join("fileless.canvas");
     fs::write(&fileless, r#"{"nodes":[{"id":"a","type":"file","x":0,"y":0,"width":80,"height":40}]}"#).unwrap();
-    assert!(read_canvas_at(fileless.to_string_lossy().to_string()).unwrap_err().contains("has no file or url"));
+    let read = read_canvas_at(fileless.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("has no file or url")), "{:?}", read.problems);
 
     let nameless = root.join("nameless.canvas");
     fs::write(&nameless, r#"{"nodes":[{"id":"   ","x":0,"y":0}]}"#).unwrap();
-    assert!(read_canvas_at(nameless.to_string_lossy().to_string()).unwrap_err().contains("without an id"));
+    let read = read_canvas_at(nameless.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("has no id")), "{:?}", read.problems);
 
     let edgeless = root.join("edgeless.canvas");
     fs::write(&edgeless, r#"{"nodes":[{"id":"a","x":0,"y":0}],"edges":[{"id":"e"}]}"#).unwrap();
-    assert!(read_canvas_at(edgeless.to_string_lossy().to_string()).unwrap_err().contains("has no endpoints"));
+    let read = read_canvas_at(edgeless.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("has no endpoints")), "{:?}", read.problems);
 
     let huge = root.join("huge.canvas");
     let junk = "x".repeat(MAX_CANVAS_BYTES + 1);
@@ -142,7 +159,9 @@ fn canvas_rejects_duplicate_ids_dangling_edges_and_huge_files() {
         node_json.push_str(&format!("{{\"id\":\"n{i}\",\"x\":0,\"y\":0}}"));
     }
     fs::write(&many, format!("{{\"nodes\":[{node_json}],\"edges\":[]}}")).unwrap();
-    assert!(read_canvas_at(many.to_string_lossy().to_string()).unwrap_err().contains("max"));
+    let read = read_canvas_at(many.to_string_lossy().to_string()).unwrap();
+    assert!(read.read_only);
+    assert!(read.problems.iter().any(|p| p.contains("max")), "{:?}", read.problems);
 
     // A candidate too big to write is refused before the original is touched.
     let board = root.join("Board.canvas");
@@ -172,6 +191,27 @@ fn canvas_rejects_duplicate_ids_dangling_edges_and_huge_files() {
     let err = save_canvas_doc(&vault, &state, &board, fat, None).unwrap_err();
     assert!(err.contains("did not write it"), "{err}");
     assert_eq!(fs::read_to_string(&board).unwrap(), before, "an oversized canvas clobbered the file");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_web_link_board_opens_and_zephyr_writes_it_back() {
+    let root = temp_vault("canvas-web");
+    let path = root.join("Web.canvas");
+    // B139: the standard web-link card - `url`, not Zephyr's own `link` -
+    // used to stop the whole board from opening.
+    fs::write(&path, r#"{"nodes":[{"id":"a","type":"link","url":"https://example.com","x":0,"y":0,"width":200,"height":60,"text":"web"}],"edges":[]}"#).unwrap();
+    let read = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
+    assert!(!read.read_only, "{:?}", read.problems);
+    assert!(read.problems.is_empty(), "{:?}", read.problems);
+    assert_eq!(read.doc.nodes[0].url.as_deref(), Some("https://example.com"));
+    let state = vault_state(&root);
+    let vault = root.canonicalize().unwrap();
+    let wrote = save_canvas_doc(&vault, &state, &path, read.doc.clone(), Some(&read.revision)).unwrap();
+    assert_eq!(wrote.status, "saved");
+    let again = read_canvas_at(path.to_string_lossy().to_string()).unwrap();
+    assert!(!again.read_only, "{:?}", again.problems);
+    assert_eq!(again.doc.nodes[0].url.as_deref(), Some("https://example.com"), "the url did not survive the write");
     fs::remove_dir_all(&root).ok();
 }
 
