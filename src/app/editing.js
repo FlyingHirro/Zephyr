@@ -254,7 +254,8 @@ function toggleTaskLine() {
 
 // Ctrl+Shift+<letter> is the QoL layer: the palette's commands, without the palette.
 function applyFormat(ev) {
-    switch (ev.key.toLowerCase()) {
+    // B122: the QoL layer reads the key's position, not the character.
+    switch (Q.letterOf(ev)) {
         case 'b': wrapSelection('**', '**'); return true;
         case 'i': wrapSelection('*', '*'); return true;
         case 'c': wrapSelection('`', '`'); return true;

@@ -71,6 +71,15 @@ check('outline caps its length', Q.outline('# a\n'.repeat(300), 50).length === 5
 check('fenceOpen sees a fence behind a list marker', Q.fenceOpen('- ```py') === '```' && Q.fenceOpen('1. ~~~') === '~~~');
 check('fenceOpen still ignores prose and rules', Q.fenceOpen('- item') === null && Q.fenceOpen('---') === null && Q.fenceOpen('***') === null && Q.fenceOpen('- ```a`b') === null);
 
+// ---------- B122: key events that follow the layout ----------
+
+check('letterOf reads the character when the layout agrees', Q.letterOf({ key: 't', code: 'KeyT' }) === 't');
+check('letterOf falls back to the code on other layouts', Q.letterOf({ key: 'е', code: 'KeyT' }) === 't' && Q.letterOf({ key: 'T', code: '' }) === 't');
+check('letterOf gives up without a letter', Q.letterOf({ key: '&', code: 'Digit1' }) === '' && Q.letterOf({}) === '' && Q.letterOf(null) === '');
+check('digitOf reads the digit when the layout agrees', Q.digitOf({ key: '1', code: 'Digit1' }) === '1');
+check('digitOf falls back to the code on an AZERTY row', Q.digitOf({ key: '&', code: 'Digit2' }) === '2' && Q.digitOf({ key: '', code: 'Numpad3' }) === '3');
+check('digitOf gives up without a digit', Q.digitOf({ key: 'a', code: 'KeyQ' }) === '' && Q.digitOf({}) === '');
+
 // ---------- fuzzy matching ----------
 
 const direct = Q.fuzzy('alpha', 'Alpha Project');
@@ -776,7 +785,9 @@ test('zen really strips the chrome', () => {
 test('Ctrl+Shift+Z reaches zen, like the button promises', () => {
     const title = /id="toggle-zen"[^>]*title="([^"]+)"/.exec(html)[1];
     assert.ok(title.includes('Ctrl+Shift+Z'), title);
-    assert.ok(/ev\.key\.toLowerCase\(\) === 'z'/.test(appSrc), 'the shortcut the title promises is not bound');
+    // B122: the binding reads the key's position through letterOf, not the
+    // character the layout prints, so the regex follows the new rule.
+    assert.ok(/letter === 'z'[^}]*toggleZen/.test(appSrc), 'the shortcut the title promises is not bound');
 });
 
 test('the brand name never spills onto the vault buttons', () => {

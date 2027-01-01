@@ -508,8 +508,11 @@ function create(canvas, handlers) {
 
     canvas.addEventListener('keydown', (ev) => {
         // Ctrl+Z takes back the last deletion: Delete is instant and autosaved,
-        // so one stray Backspace used to be unrecoverable.
-        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+        // so one stray Backspace used to be unrecoverable. B122: the letter is
+        // read from the key's position too, so a layout that prints something
+        // else on KeyZ cannot kill the undo. (Self-contained on purpose: this
+        // file imports nothing.)
+        if ((ev.ctrlKey || ev.metaKey) && ((ev.key || '').toLowerCase() === 'z' || ev.code === 'KeyZ')) {
             if (restoreLastDeleted()) { h.onChange && h.onChange(); ev.preventDefault(); }
             return;
         }
