@@ -619,5 +619,79 @@ class PreviewTaskListTest(BrowserHarness):
         self.assertAlmostEqual(seen["task"], seen["plain"], delta=2, msg=seen)
 
 
+class SelectionStaysInView(BrowserHarness):
+    """B120: after about ten presses of the down arrow the selected row used to
+    sit below the visible list. The palette and the switcher keep it in view."""
+
+    FILES_20 = {f"Note {k:02d}.md": b"body\n" for k in range(20)}
+
+    def test_the_switcher_keeps_the_selection_in_view(self):
+        def body(page, root, expect):
+            # The switcher needs the index; wait for the tree before asking.
+            expect(page.locator(".tree-name")).to_have_count(20)
+            page.keyboard.press("Control+k")
+            expect(page.locator("#quick-switcher")).to_be_visible()
+            for _ in range(15):
+                page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(200)
+            self.selected_in_view(page, expect, "#switcher-list")
+
+        self.run_page(self.FILES_20, body)
+
+    def test_the_palette_keeps_the_selection_in_view(self):
+        def body(page, root, expect):
+            page.keyboard.press("Control+Shift+K")
+            expect(page.locator("#palette")).to_be_visible()
+            for _ in range(15):
+                page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(200)
+            self.selected_in_view(page, expect, "#palette-list")
+
+        self.run_page({"Alpha.md": b"body\n"}, body)
+
+    def selected_in_view(self, page, expect, list_id):
+        sel = page.locator(f"{list_id} .switch-item.selected")
+        expect(sel).to_have_count(1)
+        box = sel.bounding_box()
+        list_box = page.locator(list_id).bounding_box()
+        self.assertIsNotNone(box, "there is no selected row")
+        self.assertGreaterEqual(box["y"], list_box["y"] - 1, "the selection is above the visible list")
+        self.assertLessEqual(box["y"] + box["height"], list_box["y"] + list_box["height"] + 1,
+                             "the selection is below the visible list")
+
+
+class DailyTemplateOpensTheSecondTime(BrowserHarness):
+    """B123: the guide says to press Ctrl+T then Enter each morning. The second
+    time that day it used to say "File already exists" instead of opening the
+    note."""
+
+    def test_the_second_press_opens_todays_note(self):
+        def body(page, root, expect):
+            # The vault must be loaded before a template can be written.
+            expect(page.locator(".tree-name", has_text="Existing")).to_be_visible()
+            page.keyboard.press("Control+t")
+            expect(page.locator("#template-menu")).to_be_visible()
+            page.keyboard.press("Enter")
+            # The first press wrote today's daily note and opened it; the tree
+            # shows both notes once the create has landed.
+            expect(page.locator(".tree-name")).to_have_count(2)
+            made = [p for p in root.rglob("*.md") if p.name != "Existing.md"]
+            self.assertEqual(len(made), 1, made)
+            stem = made[0].stem
+            expect(page.locator("#current-file")).to_have_text(stem)
+
+            # The second press opens it instead of failing.
+            page.keyboard.press("Control+t")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(500)
+            expect(page.locator("#current-file")).to_have_text(stem)
+            self.assertFalse(page.locator("#modal").is_visible(),
+                             "the second press showed a modal instead of opening the note")
+            self.assertEqual(len([p for p in root.rglob("*.md") if p.name != "Existing.md"]), 1,
+                             "the second press created a second note")
+
+        self.run_page({"Existing.md": b"body\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()
