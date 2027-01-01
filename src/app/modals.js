@@ -247,11 +247,18 @@ function fail(err) {
 // A short line in the status bar. For "that worked": stopping someone with a
 // modal to announce a success is a tax, not a feature.
 let noticeTimer = 0;
-function notice(msg) {
+// A notice can carry one action - a date move offers Undo (B127). An action
+// notice stays on screen twice as long, so it can be read and clicked.
+function notice(msg, action) {
     const line = $('stat-notice');
     line.textContent = msg;
+    if (action) {
+        const b = el('button', 'notice-action', action.label);
+        b.onclick = () => { line.textContent = ''; action.run(); };
+        line.appendChild(b);
+    }
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { line.textContent = ''; }, 4000);
+    noticeTimer = setTimeout(() => { line.textContent = ''; }, action ? 8000 : 4000);
 }
 
 // Set while a dialog is open, so the backdrop and Esc can cancel it: hiding

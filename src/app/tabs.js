@@ -287,6 +287,11 @@ function editActiveTask(t, opts) {
 async function editTask(t, opts) {
     if (!state.root || !t || !t.file) { fail('Open a vault first (Ctrl+O).'); return false; }
     const session = docs.current(t.file);
+    // B127: a date move names the date it replaced and offers Undo. The undo
+    // re-applies the old row's date to the same line; the line's text has
+    // moved on by then, so the text check is skipped on purpose.
+    const dueNote = Q.dueMoveNote(t.due, opts.due);
+    const undoEdit = () => editTask({ ...t, text: null }, { done: t.done, due: t.due || '' });
     // A tick in the note you are looking at always goes through the buffer, dirty
     // or not: editing the file underneath an open editor is what lost unsaved
     // paragraphs, and clicking a checkbox should mean the same thing whether the
@@ -301,7 +306,9 @@ async function editTask(t, opts) {
             renderOutline();
             updateEditorStats();
             updateCaret();
-            notice(prefs.autosaveMs ? 'Changed in the buffer — it will be saved shortly'
+            // B127: the date move names the date it replaced, and Undo is there.
+            if (dueNote) notice(dueNote, { label: 'Undo', run: undoEdit });
+            else notice(prefs.autosaveMs ? 'Changed in the buffer — it will be saved shortly'
                 : 'Changed in the buffer — it stays unsaved until you save');
         } else {
             notice('Already as it should be');
@@ -333,6 +340,7 @@ async function editTask(t, opts) {
     // only sets an explicit state, and a null `done` means "leave the box alone".
     // The revision of that same read is the one the edit must match.
     let done = opts.done === undefined ? null : opts.done;
+    let prevDone = null;
     if (opts.toggle) {
         let read;
         try { read = await invoke('read_file', { path: t.file }); } catch (e) { fail(e); return false; }
@@ -344,6 +352,7 @@ async function editTask(t, opts) {
             await refresh(true);
             return false;
         }
+        prevDone = hit.done;
         done = !hit.done;
         disk = { exists: true, revision: read.revision };
     }
@@ -368,10 +377,19 @@ async function editTask(t, opts) {
                 refreshSaveBadge();
             }
         }
-        notice(outcome.status === 'unchanged' ? 'Already as it should be'
-            : done !== null
-                ? (done ? 'Task ticked' : 'Task reopened')
+        if (outcome.status === 'unchanged') {
+            notice('Already as it should be');
+        } else if (dueNote) {
+            // B127: the date is named, and Undo is offered.
+            notice(dueNote, { label: 'Undo', run: undoEdit });
+        } else {
+            // "Reopened" only when the box really was ticked before - B127:
+            // a date move used to report it for every move.
+            const wasDone = prevDone === null ? t.done : prevDone;
+            notice(done === true ? 'Task ticked'
+                : done === false && wasDone === true ? 'Task reopened'
                 : opts.due === '' ? 'Due date cleared' : 'Due date set');
+        }
         await refresh(true);
         return true;
     }
