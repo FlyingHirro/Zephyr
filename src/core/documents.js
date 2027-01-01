@@ -437,6 +437,12 @@ async function flush(transport, options) {
     }
     let moved = false;
     for (const session of pending) {
+      // B149: every wait below races the flush's own limit. A write that never
+      // lands used to hold the flush - and the window close behind it - forever;
+      // when the limit passes the document counts as stuck and the next pass
+      // answers. A late write still settles on its own, and the engine's re-arm
+      // saves it once the disk answers.
+      const left = () => Math.max(0, limit - (clock() - started));
       // A write already in flight is not a retry: wait for it, then look again.
       // Retrying a busy document spins the event loop and starves the very write
       // the flush is waiting on.
@@ -444,28 +450,55 @@ async function flush(transport, options) {
         moved = true;
         // A write that rejects is a stuck document, not an exception to propagate:
         // the caller (a window close) must still get a clean answer and unlock.
-        try {
-          await session.writePromise;
-          // Look again in the next pass: the write has answered, but its settle may
-          // not have run yet, and treating a still-busy document as stuck here would
-          // retry it.
-          continue;
-        } catch (err) {
-          session.writing = false;
-          session.writePromise = null;
-          session.state = 'blocked';
-          session.lastError = (err && err.message) || String(err);
-          stuck.add(session.path);
-          continue;
+        let raceTimer = null;
+        const outcome = await Promise.race([
+            session.writePromise.then(() => null, (err) => err),
+            new Promise((resolve) => { raceTimer = setTimeout(() => resolve('timeout'), left()); }),
+        ]);
+        // The losing side leaves no timer behind: a bound that never fires must
+        // not hold the event loop (or a test run) after the answer is out.
+        clearTimeout(raceTimer);
+        if (outcome === 'timeout') {
+            stuck.add(session.path);
+            continue;
         }
+        if (outcome) {
+            session.writing = false;
+            session.writePromise = null;
+            session.state = 'blocked';
+            session.lastError = (outcome && outcome.message) || String(outcome);
+            stuck.add(session.path);
+        }
+        // Look again in the next pass: the write has answered, but its settle may
+        // not have run yet, and treating a still-busy document as stuck here would
+        // retry it.
+        continue;
       }
       if (session.state === 'conflict' || session.state === 'missing' || session.state === 'blocked' || !session.dirty) {
         stuck.add(session.path);
         continue;
       }
       moved = true;
-      const result = await save(session, transport);
-      if (result.status !== 'saved') stuck.add(session.path);
+      let saveTimer = null;
+      const outcome = await Promise.race([
+          save(session, transport).then((r) => ({ r }), (err) => ({ err })),
+          new Promise((resolve) => { saveTimer = setTimeout(() => resolve(null), left()); }),
+      ]);
+      clearTimeout(saveTimer);
+      if (!outcome) {
+          // The limit passed while the save was in flight: the next pass answers.
+          stuck.add(session.path);
+          continue;
+      }
+      if (outcome.err) {
+          session.writing = false;
+          session.writePromise = null;
+          session.state = 'blocked';
+          session.lastError = (outcome.err && outcome.err.message) || String(outcome.err);
+          stuck.add(session.path);
+          continue;
+      }
+      if (outcome.r.status !== 'saved') stuck.add(session.path);
     }
     if (!moved) return { ok: stuck.size === 0, unresolved: Array.from(stuck) };
   }
