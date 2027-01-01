@@ -897,5 +897,42 @@ class QuotedAndNumberedTasksAreTasks(BrowserHarness):
         self.run_page(self.FILES, body)
 
 
+class DateMovesAnnounceAndUndo(BrowserHarness):
+    """B127: dragging a card to Backlog erased its due date without a word,
+    and every date move said "Task reopened". The notice now names the date
+    it replaced and offers Undo."""
+
+    # The heading is a canary: a wrong line number would eat it, and the task
+    # sits on line 3, so the drop exercises a real line offset.
+    FILES = {"Board.md": "# Board\n\n- [ ] march task 📅 2026-03-15\n".encode("utf-8")}
+
+    def test_a_backlog_drop_names_the_old_date_and_undoes(self):
+        def body(page, root, expect):
+            self.jump(page, "Board")
+            page.click("#toggle-board")
+            expect(page.locator(".board-card")).to_have_count(1)
+            # One shared DataTransfer, the way test_file_management drags.
+            page.evaluate("""() => {
+                const dt = new DataTransfer();
+                const card = document.querySelector('.board-card');
+                card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+                const col = document.querySelector('.board-col[data-col="backlog"]');
+                col.dispatchEvent(new DragEvent('dragenter', { bubbles: true, dataTransfer: dt }));
+                col.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: dt }));
+            }""")
+            notice = page.locator("#stat-notice")
+            expect(notice).to_contain_text("Due date cleared — was 📅 2026-03-15")
+            page.wait_for_timeout(1600)
+            self.assertEqual((root / "Board.md").read_text(encoding="utf-8"),
+                             "# Board\n\n- [ ] march task\n", "the date did not clear")
+            # Undo puts the March date back.
+            page.click("#stat-notice .notice-action")
+            page.wait_for_timeout(1600)
+            self.assertIn("📅 2026-03-15", (root / "Board.md").read_text(encoding="utf-8"),
+                          "Undo did not restore the date")
+
+        self.run_page(self.FILES, body)
+
+
 if __name__ == "__main__":
     unittest.main()

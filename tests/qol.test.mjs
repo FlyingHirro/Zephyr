@@ -133,6 +133,18 @@ check('diffLines on identical text leaves no changed region', (() => {
     return d.pre === 2 && d.suf === 0;
 })());
 
+// ---------- B127: a date move names the date it replaced ----------
+
+check('dueMoveNote names a cleared date',
+    Q.dueMoveNote('2026-03-15', '') === 'Due date cleared — was 📅 2026-03-15');
+check('dueMoveNote names a replaced date',
+    Q.dueMoveNote('2026-03-15', '2026-12-22') === 'Due date set to 2026-12-22 — was 📅 2026-03-15');
+check('dueMoveNote names a first date',
+    Q.dueMoveNote(null, '2026-12-22') === 'Due date set to 2026-12-22 — it had no date');
+check('dueMoveNote is silent when the date is untouched',
+    Q.dueMoveNote('2026-03-15', undefined) === null && Q.dueMoveNote('2026-03-15', '2026-03-15') === null
+    && Q.dueMoveNote(null, '') === null);
+
 // ---------- fuzzy matching ----------
 
 const direct = Q.fuzzy('alpha', 'Alpha Project');

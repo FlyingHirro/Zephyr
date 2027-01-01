@@ -463,6 +463,17 @@ body.writing #editor-host { opacity: 0.86; }
 #stat-sel { color: var(--accent-2); }
 /* A quiet "that worked" line; it never opens a dialog. */
 #stat-notice { color: var(--accent-2); }
+/* B127: the one action a notice can carry (Undo after a date move). */
+.notice-action {
+    margin-left: 8px;
+    padding: 0 6px;
+    border: 1px solid var(--accent-2);
+    border-radius: 4px;
+    background: none;
+    color: var(--accent-2);
+    font: inherit;
+    cursor: pointer;
+}
 #stat-notice:empty { display: none; }
 
 #preview {
