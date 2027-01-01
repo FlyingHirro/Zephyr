@@ -199,11 +199,11 @@ function wrapSelection(before, after) {
 }
 
 function prefixLine(prefix) {
-    const { start, end } = Q.lineBounds(editor.value, editor.selectionStart);
-    const bare = editor.value.slice(start, end).replace(/^(#{1,6}\s|>\s|[-*+]\s(?:\[[ xX]\]\s)?)/, '');
-    const next = prefix + bare;
-    editor.value = editor.value.slice(0, start) + next + editor.value.slice(end);
-    editor.selectionStart = editor.selectionEnd = start + next.length;
+    // B125: every touched line gets the prefix, and a task keeps its box.
+    const r = Q.reprefixLines(editor.value, editor.selectionStart, editor.selectionEnd, prefix);
+    editor.value = r.text;
+    editor.selectionStart = r.selStart;
+    editor.selectionEnd = r.selEnd;
     editor.dispatchEvent(new Event('input'));
     renderOutline();
     updateCaret();

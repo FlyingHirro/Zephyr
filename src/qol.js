@@ -225,6 +225,18 @@ function wrap(text, start, end, before, after) {
         const bare = inner.slice(before.length, inner.length - after.length);
         return { text: text.slice(0, start) + bare + text.slice(end), selStart: start, selEnd: start + bare.length };
     }
+    // B125: markers around the selection (or the caret) - the second press
+    // of a toggle takes them off instead of stacking a second pair, which
+    // is how "bold twice" used to end up as four stars on each side.
+    if (start >= before.length && end + after.length <= text.length &&
+        text.slice(start - before.length, start) === before &&
+        text.slice(end, end + after.length) === after) {
+        return {
+            text: text.slice(0, start - before.length) + inner + text.slice(end + after.length),
+            selStart: start - before.length,
+            selEnd: start - before.length + inner.length,
+        };
+    }
     const next = before + inner + after;
     const selStart = start + before.length;
     return { text: text.slice(0, start) + next + text.slice(end), selStart, selEnd: selStart + inner.length };
@@ -249,6 +261,46 @@ function outdentLines(text, start, end) {
         return l;
     }).join('\n');
     return { text: text.slice(0, from) + next + text.slice(end), selStart: from, selEnd: from + next.length };
+}
+
+// B125: Enter on a list line continues the list the way a writer expects.
+// An empty item ends the list instead of adding another marker, and an
+// ordered item counts up. Returns the new text and caret, or null when the
+// part of the line before the caret is not a list item.
+function continueList(text, caret, selEnd) {
+    const end = Math.max(caret, selEnd == null ? caret : selEnd);
+    const lineStart = text.lastIndexOf('\n', caret - 1) + 1;
+    const lineEnd = text.indexOf('\n', lineStart);
+    const full = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+    const m = /^(\s*)((?:[-*+]\s+\[[ xX]\]\s|[-*+]\s|\d+[.)]\s))/.exec(text.slice(lineStart, caret));
+    if (!m) return null;
+    // An empty item: the marker comes off, the list ends, the caret stays.
+    if (caret === end && caret === lineStart + full.length && full.trim() === m[0].trim()) {
+        return { text: text.slice(0, lineStart) + text.slice(lineStart + m[0].length), caret: lineStart };
+    }
+    let prefix = m[0].replace(/[xX]/, ' ');
+    // B125: ordered items count up - "1." continues as "2.".
+    prefix = prefix.replace(/^(\s*)(\d+)([.)])/, (w, sp, n, close) => `${sp}${Number(n) + 1}${close}`);
+    return {
+        text: text.slice(0, caret) + '\n' + prefix + text.slice(end),
+        caret: caret + 1 + prefix.length,
+    };
+}
+
+// B125: a line prefix applies to every touched line, not just the first,
+// and a task keeps its checkbox under the new prefix ("- [ ] x" survives
+// "- " instead of losing the box). Empty lines are left alone.
+function reprefixLines(text, start, end, prefix) {
+    const from = lineBounds(text, start).start;
+    let stop = end;
+    // A selection that ends right after a newline does not touch that line.
+    if (stop > from && text[stop - 1] === '\n') stop -= 1;
+    const to = lineBounds(text, stop).end;
+    const body = text.slice(from, to);
+    const next = body.split('\n')
+        .map((l) => (l.trim() ? prefix + l.replace(/^(?:#{1,6}\s|>\s|[-*+]\s+|\d+[.)]\s+)/, '') : l))
+        .join('\n');
+    return { text: text.slice(0, from) + next + text.slice(to), selStart: from, selEnd: from + next.length };
 }
 
 // Ctrl+Enter on a line: tick the box, untick it, or make the line a task.
@@ -1132,7 +1184,7 @@ function sizedCache(limit) {
 export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     letterOf, digitOf,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
-    indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
+    indentLines, outdentLines, continueList, reprefixLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
     graphSubset, taskFilter, groupTasks, matchLines, hslHex, luminance, folderHash, normalizeColor,
     folderColorFor, folderList, THEMES, isTheme, nextTheme, graphPalette, canvasPalette,
