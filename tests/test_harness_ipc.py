@@ -108,10 +108,15 @@ class HarnessIPCTest(DevServerCase):
     def test_search_scores_name_matches(self):
         result = self.invoke("search_files", {"root": str(self.vault), "query": "alpha"})
         self.assertTrue(result["ok"])
-        self.assertEqual(result["result"][0]["name"], "Alpha.md")
-        # lib.rs adds +20 when the file name contains the query (needle is a
-        # substring of the name, not the other way round).
-        self.assertEqual(result["result"][0]["score"], 21)
+        out = result["result"]
+        # B132: the reply carries the total count of matching notes and the
+        # shown list ranks title hits first. search.rs still adds +20 per
+        # query word found in the file name.
+        self.assertEqual(out["total"], 2)
+        self.assertEqual(out["results"][0]["name"], "Alpha.md")
+        self.assertEqual(out["results"][0]["score"], 21)
+        self.assertEqual(out["results"][1]["name"], "Beta.md")
+        self.assertEqual(out["results"][1]["score"], 1)
 
     def test_one_task_operation_ticks_only_the_marker(self):
         path = self.vault / "Alpha.md"

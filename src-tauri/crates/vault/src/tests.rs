@@ -757,3 +757,49 @@ fn a_note_that_is_not_utf8_is_listed_as_unreadable() {
     assert_eq!(meta.size, 6, "the size is the file's real size");
     fs::remove_dir_all(&root).ok();
 }
+/// B132: search matches every query word in any order (accents and case
+/// fold), ranks a note with query words in its title above body-only
+/// mentions, and reports the true total when the shown list is capped.
+#[test]
+fn search_matches_words_in_any_order_and_puts_titles_first() {
+    let root = temp_vault("b132-words");
+    // The words live on different lines: the old exact-phrase search missed this.
+    fs::write(root.join("Notes.md"), "The beta is quick\na nested brown fox\n").unwrap();
+    // The bug's complaint: 30 body mentions must not outrank one title hit.
+    fs::write(root.join("Journal.md"), "alpha mention\n".repeat(30)).unwrap();
+    fs::write(root.join("Alpha ideas.md"), "one alpha line\n").unwrap();
+    // Accents fold: "CAFE" finds "café".
+    fs::write(root.join("Cafe.md"), "I love café mornings\n").unwrap();
+
+    let out = search_in(&root, "nested beta").unwrap();
+    assert_eq!(out.total, 1, "B132: both words anywhere in the note is a match");
+    assert_eq!(out.results[0].name, "Notes.md");
+
+    let out = search_in(&root, "alpha").unwrap();
+    assert_eq!(out.total, 2);
+    assert_eq!(out.results[0].name, "Alpha ideas.md", "B132: the title ranks first");
+    assert_eq!(out.results[0].score, 21);
+    assert_eq!(out.results[1].name, "Journal.md");
+    assert_eq!(out.results[1].score, 30);
+
+    let out = search_in(&root, "CAFE").unwrap();
+    assert_eq!(out.total, 1, "B132: accents and case fold");
+    assert_eq!(out.results[0].name, "Cafe.md");
+
+    fs::remove_dir_all(&root).ok();
+}
+
+/// B132: the list is capped at MAX_SEARCH_FILES, but the total counts every
+/// matching file, so the page can say "60 of 137" instead of stopping silently.
+#[test]
+fn search_reports_the_total_beyond_the_shown_list() {
+    let root = temp_vault("b132-total");
+    for k in 0..65 {
+        fs::write(root.join(format!("Zzt {k}.md")), "zzt body\n").unwrap();
+    }
+    let out = search_in(&root, "zzt").unwrap();
+    assert_eq!(out.results.len(), MAX_SEARCH_FILES);
+    assert_eq!(out.total, 65, "B132: the total is not the length of the shown list");
+    assert_eq!(search_in(&root, "   ").unwrap().total, 0, "a blank query matches nothing");
+    fs::remove_dir_all(&root).ok();
+}

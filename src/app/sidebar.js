@@ -859,12 +859,18 @@ async function runSearch(term) {
     }
     const root = state.root;
     try {
-        const hits = await invoke('search_files', { root, query: term });
+        const out = await invoke('search_files', { root, query: term });
         if (seq !== searchSeq || root !== state.root || searchInput.value !== term) return;
+        const hits = out.results;
         results.textContent = '';
         tree.classList.add('hidden');
         results.classList.remove('hidden');
         if (!hits.length) { results.appendChild(el('div', 'empty-note', 'No matches')); return; }
+        // B132: the total counts every matching note, so a capped list says
+        // "60 of 137 notes" instead of stopping silently.
+        results.appendChild(el('div', 'result-count',
+            out.total > hits.length ? `${hits.length} of ${out.total} notes`
+                                    : `${out.total} ${out.total === 1 ? 'note' : 'notes'}`));
         for (const hit of hits) {
             const item = el('div', 'result-item');
             const head = el('div', 'result-file');

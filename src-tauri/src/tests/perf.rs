@@ -51,8 +51,8 @@ fn index_and_search_throughput_on_a_large_vault() {
     for _ in 0..3 {
         let started = Instant::now();
         let hits = search_in(&root, "zephyr").unwrap_or_else(|e| panic!("search failed: {e}"));
-        assert_eq!(hits.len(), MAX_SEARCH_FILES);
-        assert!(hits.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
+        assert_eq!(hits.results.len(), MAX_SEARCH_FILES);
+        assert!(hits.results.iter().all(|h| h.matches.len() <= MAX_MATCHES_PER_FILE));
         search.push(started.elapsed().as_millis() as u64);
     }
 

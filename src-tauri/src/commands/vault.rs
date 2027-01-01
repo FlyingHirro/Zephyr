@@ -116,11 +116,7 @@ pub fn open_external(url: String) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-pub fn search_files(
-    root: String,
-    query: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<Vec<SearchResult>, String> {
+pub fn search_files(root: String, query: String, state: tauri::State<'_, AppState>) -> Result<SearchOutcome, String> {
     search_in(&vault_path(&state, &root)?, &query)
 }
 
