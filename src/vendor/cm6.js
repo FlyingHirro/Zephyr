@@ -1,5 +1,6 @@
 // CodeMirror 6 for Zephyr, bundled by dev/cm6/build.mjs from dev/cm6/entry.js. Do not edit by hand.
-// Contains (MIT licences: https://github.com/codemirror/dev/blob/main/LICENSE and each package):
+// Contains (MIT licences: https://github.com/codemirror/dev/blob/main/LICENSE and each package);
+// the full licence texts ship alongside in src/vendor/cm6-licenses.txt (B145):
 //   @codemirror/commands@6.11.2 (MIT)
 //   @codemirror/lang-markdown@6.5.3 (MIT)
 //   @codemirror/language@6.13.1 (MIT)
