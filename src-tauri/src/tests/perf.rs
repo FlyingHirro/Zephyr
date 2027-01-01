@@ -104,6 +104,43 @@ fn heavy_commands_stay_off_the_main_thread() {
     }
 }
 
+/// B135: every save used to sync its file and its folder on the main thread -
+/// with slow syncs simulated at 1 s each, a real window froze about 2 s per
+/// autosave. The writes now run on the command pool like the heavy reads.
+/// Ordering stays sound: the save engine keeps at most one write in flight per
+/// document ("Ctrl+S and a timer can never queue a second write of the same
+/// file", core/documents.js), different files share no order, and the storage
+/// gate still checks the revision and swaps under one lock.
+#[test]
+fn write_commands_stay_off_the_main_thread() {
+    let source = [
+        include_str!("../commands/notes.rs"),
+        include_str!("../commands/canvas.rs"),
+        include_str!("../commands/attachments.rs"),
+        include_str!("../commands/tasks.rs"),
+        include_str!("../commands/journal.rs"),
+    ]
+    .concat();
+    for name in [
+        "write_file",
+        "create_file",
+        "delete_file",
+        "create_folder",
+        "move_path",
+        "rename_folder",
+        "rename_note",
+        "create_canvas",
+        "save_canvas",
+        "save_attachment",
+        "apply_task_edit",
+        "journal_save",
+        "journal_discard",
+    ] {
+        let wanted = format!("#[tauri::command(async)]\npub fn {name}(");
+        assert!(source.contains(&wanted), "{name} must be #[tauri::command(async)]");
+    }
+}
+
 /// Native backend numbers for a generated vault (dev/bench/make_vault.py), not
 /// part of the normal run:
 ///

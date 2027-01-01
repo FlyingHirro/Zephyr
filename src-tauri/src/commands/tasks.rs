@@ -3,7 +3,7 @@
 use crate::*;
 
 /// `due`: a date sets the token, an empty string removes it, nothing leaves it alone.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn apply_task_edit(
     path: String,
     line: usize,

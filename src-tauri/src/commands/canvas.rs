@@ -5,7 +5,7 @@ use crate::*;
 /// A brand-new board, validated like a save is. Going through `create_file` would
 /// write a board Zephyr refuses to open - a dangling edge, an unsupported node - and
 /// the recovery action would hand back something unreadable.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_canvas(path: String, doc: CanvasDoc, state: tauri::State<'_, AppState>) -> Result<WriteOutcome, String> {
     create_canvas_at(&state, &vault_path(&state, &path)?, doc)
 }
@@ -16,7 +16,7 @@ pub fn read_canvas(path: String, state: tauri::State<'_, AppState>) -> Result<Ca
     read_canvas_at(path)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_canvas(
     path: String,
     doc: CanvasDoc,

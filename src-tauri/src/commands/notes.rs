@@ -46,7 +46,7 @@ pub fn read_file(path: String, state: tauri::State<'_, AppState>) -> Result<File
 
 /// Save with the version the page read. A mismatch is a typed conflict, not an
 /// error, so the page can compare, save a copy, reload or overwrite deliberately.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn write_file(
     path: String,
     content: String,
@@ -59,7 +59,7 @@ pub fn write_file(
 
 /// A brand-new file, written only if the destination is free: exclusive creation,
 /// like the CLI's `add`, so a collision cannot overwrite another file.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_file(
     path: String,
     content: Option<String>,
@@ -76,7 +76,7 @@ pub fn create_file(
     create_at(&state.store, &path, &content.unwrap_or_default())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     let path = vault_path(&state, &path)?;
     let vault =
@@ -102,25 +102,25 @@ pub fn list_folders(root: String, state: tauri::State<'_, AppState>) -> Result<V
 }
 
 /// A new folder in the vault, created only where nothing is yet.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn create_folder(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
     create_folder_at(&state, &path)
 }
 
 /// Moves a note or a folder into another folder ("" = the vault root),
 /// answering the new absolute path. Nothing is overwritten.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn move_path(path: String, dest: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     move_path_in(&state, &path, &dest)
 }
 
 /// Renames a folder in place; files keep using rename_note.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_folder(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     rename_folder_at(&state, &path, &new_name)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rename_note(path: String, new_name: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
     vault_path(&state, &path)?;
     // Through the write gate, so a rename never lands between a save's version
