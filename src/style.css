@@ -432,6 +432,9 @@ body.writing #editor-host { opacity: 0.86; }
 /* Text starts at the margin, as it did in the textarea. */
 #editor .cm-line { padding: 0; }
 #editor ::selection, #editor::selection { background: var(--accent-soft); }
+
+/* B119: find marks every match of the query, focused or not. */
+#editor .cm-find-match { background: var(--accent-soft); border-radius: 2px; }
 #editor-host .cm-placeholder { color: var(--dim); }
 #editor-host .cm-gutters {
     background: transparent;

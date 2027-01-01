@@ -32,12 +32,16 @@ function openFind() {
 function hideFind() {
     findBar.classList.add('hidden');
     clearTimeout(findTimer);
+    editor.setFindQuery('', false);   // B119: the marks leave with the bar
     editor.focus();
 }
 
 function runFind() {
     findHits = Q.findMatches(editor.value, findInput.value, findOpts());
     findSel = findHits.length ? Q.matchAround(findHits, editor.selectionStart, 1) : -1;
+    // B119: the editor marks every match itself - a selection alone is not
+    // drawn while the find box holds the focus.
+    editor.setFindQuery(findInput.value, findOpts().caseSensitive);
     drawFindCount();
     if (findSel >= 0) highlightMatch(findHits[findSel]);
 }
