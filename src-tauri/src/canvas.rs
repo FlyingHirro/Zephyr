@@ -62,8 +62,8 @@ pub struct CanvasNode {
 }
 
 /// An edge. Both endpoint spellings are accepted, and whichever one the file used
-/// is the one written back: `fromId`/`toId` on Zephyr's own boards, `fromNode`/
-/// `toNode` on files from other tools.
+/// is the one written back. Edges Zephyr draws new are spelled the spec way,
+/// `fromNode`/`toNode` (B140), so other tools have ends to draw.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CanvasEdge {
     #[serde(default)]

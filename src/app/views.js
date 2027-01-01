@@ -295,7 +295,10 @@ function init() {
         if (S.drawing.selectionKind() === 'edge') { fail('That is an edge, not a node.'); return; }
         if (S.drawing.selectionKind() !== 'node') { fail('Select a node first.'); return; }
         const node = S.drawing.getData().nodes.find(n => n.id === S.drawing.selected());
-        const name = await ask('Link this node to a note', node && node.type === 'link' ? node.link : '');
+        // B140: note cards are file cards now; the old link field still
+        // pre-fills on boards Zephyr wrote before.
+        const name = await ask('Link this node to a note',
+            node && node.file ? node.file : node && node.type === 'link' ? (node.link || '') : '');
         if (name === null) return;
         if (!String(name).trim()) { S.drawing.unlinkSelected(); return; }
         S.drawing.linkSelected(baseName(String(name).trim()));

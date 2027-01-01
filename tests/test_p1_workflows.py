@@ -963,5 +963,39 @@ class WebLinkBoardsOpen(BrowserHarness):
         self.run_page({"Web.canvas": self.WEB, "Broken.canvas": self.BROKEN}, body)
 
 
+class NoteLinkCardIsAFileCard(BrowserHarness):
+    """B140: a note card Zephyr draws is saved as the spec's `file` card,
+    not a Zephyr-only link field - other tools get an endpoint to draw."""
+
+    FILES = {"Board.canvas": json.dumps({"nodes": [
+        {"id": "n1", "type": "text", "x": 0, "y": 0, "width": 800, "height": 600,
+         "text": "card"},
+    ], "edges": []}).encode("utf-8")}
+
+    def test_the_link_dialog_makes_a_file_card(self):
+        def body(page, root, expect):
+            self.jump(page, "Board")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            # A click without movement selects the card; the board fills the
+            # view, so the pane's middle is on it (the card-edit probe's trick).
+            box = page.locator("#drawing-canvas").bounding_box()
+            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.click("#canvas-link")
+            expect(page.locator("#modal-title")).to_have_text("Link this node to a note")
+            page.fill("#modal-body input", "Beta")
+            page.click("#modal-ok")
+            expect(page.locator("#modal")).to_be_hidden()
+            page.wait_for_timeout(1600)   # past the 700 ms autosave window
+            doc = json.loads((root / "Board.canvas").read_text(encoding="utf-8"))
+            self.assertEqual(doc["nodes"][0]["type"], "file",
+                             "the card is not a spec file card")
+            self.assertEqual(doc["nodes"][0].get("file"), "Beta",
+                             "the card has no file target")
+            self.assertNotIn("link", doc["nodes"][0],
+                             "the Zephyr-only link field is back")
+
+        self.run_page(self.FILES, body)
+
+
 if __name__ == "__main__":
     unittest.main()
