@@ -862,5 +862,40 @@ class CompareDialogStaysReachable(BrowserHarness):
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
 
+class QuotedAndNumberedTasksAreTasks(BrowserHarness):
+    """B126: the preview draws a checkbox for tasks in quotes and numbered
+    lists; the index, the board, the Tasks panel and the CLI left them out
+    and a click did nothing. A line that starts with a link whose text is
+    [x] is not a done task."""
+
+    FILES = {
+        "Hub.md": (b"# Hub\n\n> - [ ] quoted task\n\n1. [ ] numbered task\n\n"
+                   b"- [ ] plain task\n\n[x](https://example.com) as a link.\n"),
+    }
+
+    def test_the_index_reports_them_and_a_click_ticks_them(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            # The Tasks panel counts the index: quoted, numbered, plain - and
+            # not the link line.
+            page.click('.tab[data-tab="tasks"]')
+            expect(page.locator(".task-summary")).to_contain_text("of 3 done in the vault")
+            # Clicking the checkbox in the preview ticks the task in the
+            # buffer, keeping its shape, and the file gets it too.
+            page.click("#toggle-preview")
+            boxes = page.locator("#preview .task-box")
+            expect(boxes).to_have_count(3)
+            boxes.nth(0).click()
+            page.wait_for_timeout(300)
+            self.assertIn("> - [x] quoted task", page.evaluate(self.EDITOR_TEXT),
+                          "the quoted task did not tick in the buffer")
+            page.wait_for_timeout(1600)
+            disk = (root / "Hub.md").read_text(encoding="utf-8")
+            self.assertIn("> - [x] quoted task", disk, "the tick never reached the file")
+            self.assertIn("1. [ ] numbered task", disk, "the numbered task lost its shape")
+
+        self.run_page(self.FILES, body)
+
+
 if __name__ == "__main__":
     unittest.main()

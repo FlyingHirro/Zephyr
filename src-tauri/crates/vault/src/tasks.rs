@@ -5,24 +5,48 @@
 
 use crate::*;
 
-/// The checkbox of a task line as a byte range, plus whether it is ticked. Only a
-/// marker at the start of the line counts, so a literal `[ ]` inside the task's own
-/// text is never touched.
-pub fn task_marker(line: &str) -> Option<(usize, usize, bool)> {
-    let indent = line.len() - line.trim_start().len();
-    let body = &line[indent..];
-    let marker_start = match body.chars().next() {
-        Some('-' | '*' | '+') => {
-            let after = &body[1..];
-            if !after.trim_start().starts_with('[') {
-                return None;
+/// B126: quote prefixes (`> ` any number of times, whitespace allowed around
+/// them) off the front of a line, with the byte offset they consumed.
+fn skip_quotes(line: &str) -> (usize, &str) {
+    let mut pos = 0;
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start();
+        pos += rest.len() - trimmed.len();
+        rest = trimmed;
+        match rest.strip_prefix('>') {
+            Some(after) => {
+                pos += 1;
+                rest = after;
             }
-            indent + 1 + (after.len() - after.trim_start().len())
+            None => return (pos, rest),
         }
-        Some(_) if body.starts_with('[') => indent,
-        _ => return None,
-    };
-    let rest = &line[marker_start..];
+    }
+}
+
+/// B126: an ordered marker (`1. `, `12) `): its byte length including the
+/// whitespace after it, and whether that whitespace exists - the preview's
+/// list needs one.
+fn ordered_marker(rest: &str) -> Option<(usize, bool)> {
+    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    let after = rest.get(digits..)?;
+    match after.chars().next() {
+        Some('.') | Some(')') => {
+            let tail = &after[1..];
+            let ws = tail.len() - tail.trim_start().len();
+            Some((digits + 1 + ws, ws > 0))
+        }
+        _ => None,
+    }
+}
+
+/// The box at byte offset `pos`: exactly `[ ]`, `[x]` or `[X]`, followed by
+/// a space or the end of the line - B126: a `[x](link)` is a link whose text
+/// is x, not a done task.
+fn box_at(pos: usize, rest: &str) -> Option<(usize, usize, bool)> {
+    if !rest.starts_with('[') {
+        return None;
+    }
     let done = if rest.starts_with("[ ]") {
         false
     } else if rest.starts_with("[x]") || rest.starts_with("[X]") {
@@ -30,7 +54,61 @@ pub fn task_marker(line: &str) -> Option<(usize, usize, bool)> {
     } else {
         return None;
     };
-    Some((marker_start, marker_start + "[ ]".len(), done))
+    let after = &rest[3..];
+    if !(after.is_empty() || after.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    Some((pos, pos + 3, done))
+}
+
+/// The checkbox of a task line as a byte range, plus whether it is ticked. Only a
+/// marker at the start of the line counts, so a literal `[ ]` inside the task's own
+/// text is never touched. B126: quote prefixes (`> `) and ordered markers
+/// (`1. `, `12) `) join bullets and bare boxes.
+pub fn task_marker(line: &str) -> Option<(usize, usize, bool)> {
+    let (mut pos, mut rest) = skip_quotes(line);
+    if let Some(first) = rest.chars().next() {
+        if first.is_ascii_digit() {
+            let (marker_len, _) = ordered_marker(rest)?;
+            pos += marker_len;
+            rest = &rest[marker_len..];
+        } else if matches!(first, '-' | '*' | '+') {
+            let after = &rest[1..];
+            let ws = after.len() - after.trim_start().len();
+            pos += 1 + ws;
+            rest = &rest[1 + ws..];
+        }
+    }
+    box_at(pos, rest)
+}
+
+/// B126: the checkbox the preview draws as a task - a list item (bullet or
+/// ordered, optionally inside quotes) whose text starts with the box. A bare
+/// `[ ]` still toggles (task_marker), but it is prose to the preview, so the
+/// index does not report it; and the preview's list needs a space after the
+/// marker, so `-[ ]` is not reported either.
+pub fn listed_task_marker(line: &str) -> Option<(usize, usize, bool)> {
+    let (mut pos, mut rest) = skip_quotes(line);
+    let first = rest.chars().next()?;
+    if first.is_ascii_digit() {
+        let (marker_len, spaced) = ordered_marker(rest)?;
+        if !spaced {
+            return None;
+        }
+        pos += marker_len;
+        rest = &rest[marker_len..];
+    } else if matches!(first, '-' | '*' | '+') {
+        let after = &rest[1..];
+        let ws = after.len() - after.trim_start().len();
+        if ws == 0 {
+            return None;
+        }
+        pos += 1 + ws;
+        rest = &rest[1 + ws..];
+    } else {
+        return None;
+    }
+    box_at(pos, rest)
 }
 
 /// Tick or untick a task, leaving the rest of the line byte-for-byte intact.

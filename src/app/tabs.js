@@ -176,25 +176,43 @@ function renderTags() {
 
 const DUE_MARK = '\u{1F4C5}';   // 📅 — the same token the backend looks for
 
-// Only a marker at the start of the line counts, so a literal "[ ]" inside the
-// task's own text is never touched.
+// The checkbox of a task line, mirroring the vault crate's task_marker:
+// quote prefixes, then a bullet or ordered marker or nothing, then the box.
+// B126: quotes ("> " any number of times) and ordered markers ("1. ",
+// "12) ") join bullets and bare boxes, and the box must be followed by a
+// space or the end of the line - "[x](url)" is a link whose text is x,
+// not a done task.
 function taskMarkerOf(line) {
-    const indent = line.length - line.trimStart().length;
-    const body = line.slice(indent);
-    let start = null;
-    if (body.startsWith('-') || body.startsWith('*') || body.startsWith('+')) {
-        const after = body.slice(1);
-        if (!after.trimStart().startsWith('[')) return null;
-        start = indent + 1 + (after.length - after.trimStart().length);
-    } else if (body.startsWith('[')) {
-        start = indent;
-    } else {
-        return null;
+    let pos = 0;
+    let rest = line;
+    for (;;) {
+        const trimmed = rest.replace(/^\s+/, '');
+        pos += rest.length - trimmed.length;
+        rest = trimmed;
+        if (!rest.startsWith('>')) break;
+        pos += 1;
+        rest = rest.slice(1);
     }
-    const rest = line.slice(start);
-    if (rest.startsWith('[ ]')) return { start, end: start + 3, done: false };
-    if (rest.startsWith('[x]') || rest.startsWith('[X]')) return { start, end: start + 3, done: true };
-    return null;
+    const first = rest.charAt(0);
+    if (first >= '0' && first <= '9') {
+        const m = /^\d{1,9}[.)]/.exec(rest);
+        if (!m) return null;
+        pos += m[0].length;
+        rest = rest.slice(m[0].length);
+    } else if (first === '-' || first === '*' || first === '+') {
+        const after = rest.slice(1);
+        const ws = after.length - after.replace(/^\s+/, '').length;
+        pos += 1 + ws;
+        rest = after.slice(ws);
+    }
+    if (!rest.startsWith('[')) return null;
+    let done = null;
+    if (rest.startsWith('[ ]')) done = false;
+    else if (rest.startsWith('[x]') || rest.startsWith('[X]')) done = true;
+    else return null;
+    const after = rest.slice(3);
+    if (after !== '' && !/^\s/.test(after)) return null;
+    return { start: pos, end: pos + 3, done };
 }
 
 function taskTextOf(line) {

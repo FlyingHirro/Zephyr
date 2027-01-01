@@ -96,6 +96,9 @@ const cl6 = Q.continueList('  - a', 5, 5);
 check('continueList keeps the indent', cl6.text === '  - a\n  - ' && cl6.caret === 10, JSON.stringify(cl6));
 check('continueList leaves a plain line alone', Q.continueList('plain', 5, 5) === null);
 check('continueList leaves a caret before the marker alone', Q.continueList('  - x', 2, 2) === null);
+const cl7 = Q.continueList('1. [ ] a', 8, 8);
+check('continueList counts a numbered task up with its box',
+  cl7.text === '1. [ ] a\n2. [ ] ' && cl7.caret === 16, JSON.stringify(cl7));
 
 check('wrap takes markers off the text around the selection',
     JSON.stringify(Q.wrap('say **hi**', 6, 8, '**', '**')) === JSON.stringify({ text: 'say hi', selStart: 4, selEnd: 6 }));

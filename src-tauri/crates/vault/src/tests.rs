@@ -77,6 +77,24 @@ fn shared_text_rules_hold() {
     for c in f["task_text"].as_array().unwrap() {
         assert_eq!(task_text(c["line"].as_str().unwrap()), opt(&c["text"]), "task text of {:?}", c["line"]);
     }
+    // B126: the index reports exactly the checkboxes the preview draws.
+    for c in f["task_extract"].as_array().unwrap() {
+        let line = c["line"].as_str().unwrap();
+        let why = c["why"].as_str().unwrap_or(line);
+        let tasks = extract_tasks(&format!("{line}\n"), "n.md", "n.md");
+        let want = &c["task"];
+        if want.is_null() {
+            assert!(tasks.is_empty(), "B126 extraction of {line:?}: {} task(s) found ({why})", tasks.len());
+        } else {
+            assert_eq!(tasks.len(), 1, "B126 extraction of {line:?} ({why})");
+            let t = &tasks[0];
+            assert_eq!(t.done, want["done"].as_bool().unwrap(), "done of {line:?}");
+            assert_eq!(t.text, want["text"].as_str().unwrap(), "text of {line:?}");
+            if let Some(due) = want.get("due").and_then(|d| d.as_str()) {
+                assert_eq!(t.due.as_deref(), Some(due), "due of {line:?}");
+            }
+        }
+    }
     for c in f["line_body"].as_array().unwrap() {
         let got = line_body(c["content"].as_str().unwrap(), c["line"].as_u64().unwrap() as usize);
         assert_eq!(got, opt(&c["expect"]), "line {} of {:?}", c["line"], c["content"]);

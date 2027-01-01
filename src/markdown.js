@@ -990,8 +990,12 @@ function parseList(lines, i, used, offset) {
             body.push(expandTabs(l).slice(item.content));
             i++;
         }
-        const task = /^\[( |x|X)\s*\]\s?(.*)$/.exec(text[0]);
-        if (task) text[0] = task[2];
+        // B126: the box is exactly [ ], [x] or [X], and a space or the end
+        // of the line must follow - "[x](url)" is a link whose text is x,
+        // not a done task. This keeps the preview in step with what the
+        // index reports (tests/fixtures/text-rules.json "task_extract").
+        const task = /^\[( |x|X)\](\s+(.*))?$/.exec(text[0]);
+        if (task) text[0] = task[2] || '';
         const inner = text.map(parseInline).join('<br />')
             + (body.length ? parseMarkdown(body.join('\n'), used, offset + bodyAt, true) : '');
         if (task) {
