@@ -179,34 +179,18 @@ pub fn extract_tasks(content: &str, file: &str, file_name: &str) -> Vec<TaskItem
     let mut out = Vec::new();
     for prose in prose_lines(content) {
         let line = prose.raw;
-        let indent = line.len() - line.trim_start().len();
-        let body = line.trim_start();
-        let rest = match body
-            .strip_prefix("- [")
-            .or_else(|| body.strip_prefix("* ["))
-            .or_else(|| body.strip_prefix("+ ["))
-            .or_else(|| body.strip_prefix("["))
-        {
-            Some(r) => r,
-            None => continue,
-        };
-        let (done, tail) = if let Some(t) = rest.strip_prefix("x]") {
-            (true, t)
-        } else if let Some(t) = rest.strip_prefix("X]") {
-            (true, t)
-        } else if let Some(t) = rest.strip_prefix(" ]") {
-            (false, t)
-        } else {
-            continue;
-        };
-        let text = tail.trim().to_string();
+        // B126: the index reports exactly the checkboxes the preview draws -
+        // list items (bullet, ordered or quoted) with a box. A bare `[ ]`
+        // line is prose to the preview, so it is not reported here either.
+        let Some((_, end, done)) = listed_task_marker(line) else { continue };
+        let tail = &line[end..];
         out.push(TaskItem {
             file: file.to_string(),
             file_name: file_name.to_string(),
             line: prose.number,
-            text,
+            text: tail.trim().to_string(),
             done,
-            indent,
+            indent: line.len() - line.trim_start().len(),
             due: extract_due(tail),
         });
     }

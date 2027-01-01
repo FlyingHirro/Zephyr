@@ -272,7 +272,9 @@ function continueList(text, caret, selEnd) {
     const lineStart = text.lastIndexOf('\n', caret - 1) + 1;
     const lineEnd = text.indexOf('\n', lineStart);
     const full = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
-    const m = /^(\s*)((?:[-*+]\s+\[[ xX]\]\s|[-*+]\s|\d+[.)]\s))/.exec(text.slice(lineStart, caret));
+    // B126: a numbered task ("1. [ ] ") keeps its box when continued, like
+    // a bullet task does.
+    const m = /^(\s*)((?:[-*+]\s+\[[ xX]\]\s|\d+[.)]\s+\[[ xX]\]\s|[-*+]\s|\d+[.)]\s))/.exec(text.slice(lineStart, caret));
     if (!m) return null;
     // An empty item: the marker comes off, the list ends, the caret stays.
     if (caret === end && caret === lineStart + full.length && full.trim() === m[0].trim()) {

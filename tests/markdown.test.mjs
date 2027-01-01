@@ -46,6 +46,21 @@ check('spec: a bare ampersand is still an ampersand', spec('R&D') === '<p>R&amp;
   check('spec: B131 a question mark stays in the link name',
     out.includes('data-note="What is Rust?"'), out);
 }
+// B126: the preview draws the checkbox exactly for the lines the index reports
+// (tests/fixtures/text-rules.json "task_extract"), and for nothing else.
+{
+  const fx = JSON.parse((await import('node:fs')).readFileSync(
+    new URL('./fixtures/text-rules.json', import.meta.url), 'utf8'));
+  for (const c of fx.task_extract) {
+    const out = spec(c.line + '\n');
+    const boxes = (out.match(/class="task-box/g) || []).length;
+    check(`spec: B126 preview box for ${JSON.stringify(c.line)}`, boxes === (c.task ? 1 : 0), out);
+    if (c.task) {
+      check(`spec: B126 preview state for ${JSON.stringify(c.line)}`,
+        out.includes(c.task.done ? 'class="task-box done"' : 'class="task-box "'), out);
+    }
+  }
+}
 
 const src = [
   '# Title',
