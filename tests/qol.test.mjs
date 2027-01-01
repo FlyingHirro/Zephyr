@@ -115,6 +115,21 @@ check('reprefixLines leaves an empty line alone', rp4.text === '- a\n\n- b', rp4
 const rp5 = Q.reprefixLines('a\nb', 0, 2, '- ');
 check('reprefixLines stops at a selection end on the newline', rp5.text === '- a\nb', rp5.text);
 
+// ---------- B124: the compare dialog marks what differs ----------
+
+check('diffLines finds the changed middle',
+    JSON.stringify(Q.diffLines('a\nb\nc', 'a\nx\nc')) === JSON.stringify({ pre: 1, suf: 1 }));
+check('diffLines on a pure end insertion',
+    JSON.stringify(Q.diffLines('a\nb', 'a\nb\nc')) === JSON.stringify({ pre: 2, suf: 0 }));
+check('diffLines on wholly different text',
+    JSON.stringify(Q.diffLines('one', 'two')) === JSON.stringify({ pre: 0, suf: 0 }));
+check('diffLines never overlaps the suffix with the prefix',
+    JSON.stringify(Q.diffLines('x\ny\nz', 'x\nz')) === JSON.stringify({ pre: 1, suf: 1 }));
+check('diffLines on identical text leaves no changed region', (() => {
+    const d = Q.diffLines('a\nb', 'a\nb');
+    return d.pre === 2 && d.suf === 0;
+})());
+
 // ---------- fuzzy matching ----------
 
 const direct = Q.fuzzy('alpha', 'Alpha Project');

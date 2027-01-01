@@ -257,8 +257,10 @@ function adopt(session) {
 async function showCompare(session, kept) {
     const cmp = docs.compare(session);
     const body = el('div', 'compare');
-    body.appendChild(comparePane('Your draft', cmp.mine, cmp.editRevision));
-    body.appendChild(comparePane('On disk', cmp.theirs, cmp.diskRevision));
+    // B124: the draft and the disk pane mark the lines each side does not
+    // share - the conflict itself. The reference versions stay plain.
+    body.appendChild(comparePane('Your draft', cmp.mine, cmp.editRevision, cmp.theirs));
+    body.appendChild(comparePane('On disk', cmp.theirs, cmp.diskRevision, cmp.mine));
     body.appendChild(comparePane('Last saved by Zephyr', cmp.saved, cmp.savedRevision));
     if (kept) body.appendChild(comparePane('Kept by the backend', kept.content, `${kept.message} · ${new Date(kept.saved_ms).toLocaleString()}`));
     await modalChoice('Three versions of this file', body, [{ kind: 'back', label: 'Back' }]);

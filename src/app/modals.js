@@ -1,5 +1,6 @@
 // Zephyr — DOM helpers and the modal dialogs: ask, confirm, choose, compare, notices and failures.
 import * as Ipc from '../core/ipc.js';
+import * as Q from '../qol.js';
 import { $, modalBox, modalTitle, modalBody, modalOk, modalExtra, modalCancel } from './dom.js';
 import { state } from './state.js';
 
@@ -216,11 +217,25 @@ function modalChoice(title, bodyNode, actions) {
     });
 }
 
-function comparePane(label, text, sub) {
+function comparePane(label, text, sub, base) {
     const pane = el('div', 'compare-pane');
     pane.appendChild(el('div', 'compare-head', label));
     if (sub) pane.appendChild(el('div', 'compare-sub', sub));
-    pane.appendChild(el('pre', 'compare-text', text === null || text === undefined ? '(nothing on disk)' : text));
+    const shown = text === null || text === undefined ? '(nothing on disk)' : text;
+    const pre = el('pre', 'compare-text');
+    // B124: the lines this version does not share with the version it is
+    // compared against are marked, so the eye lands on the difference.
+    if (base !== null && base !== undefined && text !== null && text !== undefined && text !== base) {
+        const lines = shown.split('\n');
+        const d = Q.diffLines(shown, base);
+        const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        pre.innerHTML = lines.map((l, i) => (
+            i >= d.pre && i < lines.length - d.suf ? `<span class="cmp-diff">${esc(l)}</span>` : esc(l)
+        )).join('\n');
+    } else {
+        pre.textContent = shown;
+    }
+    pane.appendChild(pre);
     return pane;
 }
 

@@ -903,6 +903,9 @@ body.no-panel #resize-panel { display: none; }
     align-items: flex-start;
     justify-content: center;
     padding: 7vh 20px 20px;
+    /* B124: a tall dialog (the four-pane comparison) scrolls inside the
+       overlay, so its buttons never end up out of the window's reach. */
+    overflow-y: auto;
     z-index: 40;
     animation: fade var(--dur) ease;
 }
@@ -997,6 +1000,8 @@ body.no-panel #resize-panel { display: none; }
     line-height: 1.5;
     color: var(--text);
 }
+/* B124: a line the pane does not share with the version compared against. */
+.cmp-diff { background: var(--warn-bg); border-radius: 3px; }
 
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 18px; }
 
