@@ -14,7 +14,7 @@
     "GRAPH_GRAVITY_NODES": 400,
     "GRAPH_VELOCITY_CLAMP": 14,
     "GRAPH_DAMPING": 0.55,
-    "GRAPH_ALPHA_DECAY": 0.94,
+    "GRAPH_ALPHA_DECAY": 0.99,
     "GRAPH_ALPHA_FLOOR": 0.02,
     "GRAPH_DRAG_ALPHA_FLOOR": 0.12,
     "GRAPH_RELAX_SWEEPS": 3,
@@ -45,7 +45,7 @@
       "nodes": 25,
       "spokes": 8,
       "extras": 4,
-      "ticks": 200,
+      "ticks": 400,
       "backend_only": false,
       "invariants": {
         "overlapping_pairs_at_most": 0,
@@ -59,7 +59,7 @@
       "nodes": 300,
       "spokes": 60,
       "extras": 6,
-      "ticks": 240,
+      "ticks": 400,
       "backend_only": false,
       "invariants": {
         "overlapping_pairs_at_most": 5,
@@ -73,7 +73,7 @@
       "nodes": 1200,
       "spokes": 90,
       "extras": 6,
-      "ticks": 240,
+      "ticks": 400,
       "backend_only": true,
       "invariants": {
         "overlapping_pairs_at_most": 200,

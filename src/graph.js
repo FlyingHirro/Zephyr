@@ -31,7 +31,7 @@ const GRAPH_GRAVITY = 0.0012;
 const GRAPH_GRAVITY_NODES = 400;
 const GRAPH_VELOCITY_CLAMP = 14;
 const GRAPH_DAMPING = 0.55;
-const GRAPH_ALPHA_DECAY = 0.94;
+const GRAPH_ALPHA_DECAY = 0.99;
 const GRAPH_ALPHA_FLOOR = 0.02;
 const GRAPH_DRAG_ALPHA_FLOOR = 0.12;
 const GRAPH_RELAX_SWEEPS = 3;
@@ -87,6 +87,9 @@ function create(canvas, onSelect, sim) {
     // to this canvas instead of waiting on a frame that never lands.
     let backendLive = !!sim;
     let alpha = 0, raf = 0, drag = null, pan = null, mouse = { x: -1e4, y: -1e4 };
+    // B141: true once the user has taken the camera - a pan or a zoom - so
+    // the settle fit leaves it alone. A fresh layout resets it.
+    let userMovedCam = false;
     // The camera has a frame of its own: a pan repaints on the display's
     // rhythm whether or not the layout is moving, and never waits on Rust.
     let panRaf = 0;
@@ -183,7 +186,7 @@ function create(canvas, onSelect, sim) {
         // New nodes need a real settle; a plain refresh only nudges.
         const fresh = prev.size && list.every(n => prev.has(n.id));
         alpha = fresh ? Math.max(alpha, 0.15) : 1;
-        if (!fresh) fit();
+        if (!fresh) { fit(); userMovedCam = false; }
         kick();
     }
 
@@ -216,6 +219,13 @@ function create(canvas, onSelect, sim) {
         cam.x = anchor.x - (W / cam.scale) / 2;
         cam.y = anchor.y - (H / cam.scale) / 2;
         draw();
+    }
+
+    // B141: the layout has settled - fit the view to what became of it,
+    // unless the user has taken the camera. The view used to be fitted once,
+    // before the spread, and stayed zoomed in on part of the vault.
+    function settled() {
+        if (!userMovedCam) fit();
     }
 
     // Zoom keeping the screen point `at` fixed in world space.
@@ -401,7 +411,9 @@ function create(canvas, onSelect, sim) {
         ctx.textAlign = 'center';
         for (const p of nodes) {
             const s = toScreen(p.x, p.y);
-            const isActive = p.path === active;
+            // B143: an empty path is not the open note - "" === "" used to
+            // draw every unresolved link as the current note.
+            const isActive = active && p.path === active;
             const lit = focusId && (p.id === focusId || (focusSet && focusSet.has(p.id)));
             const r = (isActive ? p.r + 2.5 : p.r) * cam.scale;
             if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
@@ -474,7 +486,9 @@ function create(canvas, onSelect, sim) {
         for (const p of nodes) {
             const s = toScreen(p.x, p.y);
             if (s.x < -40 || s.x > W + 40 || s.y < -40 || s.y > H + 40) continue;
-            const isActive = p.path === active;
+            // B143: an empty path is not the open note - "" === "" used to
+            // draw every unresolved link as the current note.
+            const isActive = active && p.path === active;
             const lit = focusId && (p.id === focusId || (focusSet && focusSet.has(p.id)));
             if (isActive || lit) {
                 paintLabel(p, s.x, s.y + (isActive ? p.r + 2.5 : p.r) * cam.scale + fontPx,
@@ -567,6 +581,7 @@ function create(canvas, onSelect, sim) {
             if (!applyTick(tick)) { fallBack(); return; }
             draw();
             if (alpha > 0.02 || drag) kick();
+            else settled();
         }).catch(() => {
             if (stale()) return;
             inflight = 0;
@@ -610,6 +625,9 @@ function create(canvas, onSelect, sim) {
     }
 
     function resume() {
+        // B141: showing the view also hands it the keyboard - the 0 key did
+        // nothing until the canvas was clicked.
+        canvas.focus();
         if (visible) return;
         visible = true;
         if (alpha > 0.02) kick();
@@ -629,7 +647,7 @@ function create(canvas, onSelect, sim) {
             if (drag) applyDrag();                  // neighbours follow the held node
             step();
             draw();
-            if (alpha > 0.02 || drag) { raf = requestAnimationFrame(loop); } else { raf = 0; }
+            if (alpha > 0.02 || drag) { raf = requestAnimationFrame(loop); } else { raf = 0; settled(); }
         };
         raf = requestAnimationFrame(loop);
     }
@@ -672,7 +690,7 @@ function create(canvas, onSelect, sim) {
         const p = local(ev);
         const hit = nodeAt(p.x / cam.scale + cam.x, p.y / cam.scale + cam.y);
         if (hit) drag = { id: hit.id, node: hit, sx: p.x, sy: p.y, tx: hit.x, ty: hit.y, moved: false };
-        else pan = { sx: p.x, sy: p.y, px: p.x, py: p.y, cx: cam.x, cy: cam.y, moved: false };
+        else { userMovedCam = true; pan = { sx: p.x, sy: p.y, px: p.x, py: p.y, cx: cam.x, cy: cam.y, moved: false }; }
         canvas.style.cursor = hit ? 'grabbing' : 'move';
         // Keep tracking outside the pane: a drag that wanders off the canvas
         // should follow the pointer, not snap back when the cursor leaves.
@@ -716,6 +734,7 @@ function create(canvas, onSelect, sim) {
 
     canvas.addEventListener('wheel', (ev) => {
         ev.preventDefault();
+        userMovedCam = true;
         zoomBy(ev.deltaY < 0 ? 1.12 : 0.89, local(ev));
     }, { passive: false });
 
@@ -728,8 +747,8 @@ function create(canvas, onSelect, sim) {
     });
 
     canvas.addEventListener('keydown', (ev) => {
-        if (ev.key === '+' || ev.key === '=') { zoomBy(1.15); ev.preventDefault(); }
-        else if (ev.key === '-' || ev.key === '_') { zoomBy(0.87); ev.preventDefault(); }
+        if (ev.key === '+' || ev.key === '=') { userMovedCam = true; zoomBy(1.15); ev.preventDefault(); }
+        else if (ev.key === '-' || ev.key === '_') { userMovedCam = true; zoomBy(0.87); ev.preventDefault(); }
         else if (ev.key === '0') { fit(); ev.preventDefault(); }
         else if (ev.key === 'Escape' && selected) {
             // Clear the focus; the app's own Escape still leaves graph view.

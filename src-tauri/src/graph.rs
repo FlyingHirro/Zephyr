@@ -40,7 +40,9 @@ pub(crate) const GRAPH_VELOCITY_CLAMP: f64 = 14.0;
 
 pub(crate) const GRAPH_DAMPING: f64 = 0.55;
 
-pub(crate) const GRAPH_ALPHA_DECAY: f64 = 0.94;
+// B142: 0.94 cooled a layout out after ~62 steps, before groups had room to
+// separate; 0.99 runs ~390 steps to the same floor.
+pub(crate) const GRAPH_ALPHA_DECAY: f64 = 0.99;
 
 pub(crate) const GRAPH_ALPHA_FLOOR: f64 = 0.02;
 
