@@ -364,6 +364,9 @@ async function movePathTo(path, destDir) {
             }
         }
     }
+    // B147: the rename's warning, for the move - links written against the
+    // old path stop resolving, and nothing outside the moved file is rewritten.
+    const inbound = (state.index && state.index.backlinks[path]) || [];
     try {
         const moved = await invoke('move_path', { path, dest: destDir });
         const movedBook = followPath(path, moved);
@@ -385,7 +388,12 @@ async function movePathTo(path, destDir) {
         assetUrls.clear();
         await refresh(true);
         if (reopen) await navigate(reopen);
-        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`);
+        const now = (state.index && state.index.backlinks[moved]) || [];
+        const still = inbound.filter((p) => p !== path && !now.includes(p));
+        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`
+            + (still.length
+                ? ` — ${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(path)}” — their links were left as written`
+                : ''));
     } catch (e) { fail(e); }
 }
 

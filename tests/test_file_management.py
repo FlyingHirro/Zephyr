@@ -153,6 +153,28 @@ class DragMoveTest(DragHelper):
         self.run_page(self.FILES, body)
 
 
+class MoveWarnsTest(DragHelper):
+    """B147: a move says what it could not fix - the notes still linking to
+    the moved file by a path that no longer resolves, left as written - the
+    same warning the rename gives. A bare name (no folder) follows the file
+    by its stem, so the link here is written as a path, like the review's."""
+
+    FILES = {"Projects/Gamma.md": b"# g\n", "Zeta.md": b"see [[Projects/Gamma]]\n",
+             "Archive/Keep.md": b"# k\n"}
+
+    def test_moving_a_note_warns_about_the_links_left_behind(self):
+        def body(page, root, expect):
+            self.drag(page, '.tree-item:has(.tree-name:text-is("Gamma"))',
+                      '.tree-dir[data-dir="Archive"]')
+            expect(page.locator("#stat-notice")).to_contain_text("still link", timeout=8000)
+            # The link is left as written: nothing outside the moved file changed.
+            self.assertEqual((root / "Zeta.md").read_text(encoding="utf-8"),
+                             "see [[Projects/Gamma]]\n")
+            self.assertTrue((root / "Archive" / "Gamma.md").is_file())
+
+        self.run_page(self.FILES, body)
+
+
 class TreeMenuTest(DragHelper):
     """One right-click menu for notes and folders; every action reuses the
     existing paths; one Escape closes it and nothing below."""
