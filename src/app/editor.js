@@ -392,6 +392,34 @@ async function settleEverything(reason) {
             lockEditor(false);
         }
         if (result.ok && !docs.dirty().length) { refreshSaveBadge(); return true; }
+        // B149: a save that never lands used to hold the close forever with no
+        // word. The flush now answers after its limit; the drafts go to the
+        // journal - what is known - and the user decides: close anyway (the
+        // late write still lands on its own), or keep working.
+        if (!result.ok && result.message === 'the save did not finish in time') {
+            const names = [];
+            let journaled = false;
+            for (const path of result.unresolved) {
+                const stuck = docs.current(path);
+                if (!stuck) continue;
+                names.push(relPath(stuck.path));
+                const outcome = await docs.journalNow(stuck, transport,
+                    'the save did not finish before the close; the draft is kept');
+                journaled = journaled || Boolean(outcome);
+            }
+            const what = names.length ? names.join(', ') : 'the drafts';
+            const body = el('div', undefined,
+                `${what} did not save in time. `
+                + (journaled ? 'The draft is in the journal.'
+                    : 'The draft could not be journaled - closing loses it.')
+                + ' Close anyway?');
+            const action = await modalChoice(reason, body, [
+                { kind: 'close', label: 'Close anyway', danger: true },
+                { kind: 'wait', label: 'Keep working' },
+            ]);
+            if (action && action.kind === 'close') { refreshSaveBadge(); return true; }
+            return false;
+        }
         // The documents that did not land are blocked, so the badge says "save failed"
         // instead of the "Unsaved" the last keystroke left there.
         refreshSaveBadge();

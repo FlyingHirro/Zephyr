@@ -108,6 +108,39 @@ class CloseWithUnsavedTextTest(BrowserHarness, CloseStateMixin):
         self.run_page({"Alpha.md": b"alpha body\n"}, body)
 
 
+class CloseWithAHungSaveTest(BrowserHarness, CloseStateMixin):
+    """B149: a save that never lands used to hold the close forever with no
+    word. The flush now answers after its limit, the draft goes to the
+    journal - what is known - and the close is offered anyway."""
+
+    def test_a_hung_save_still_offers_the_close(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.keyboard.press("Control+Shift+M")     # autosave off: the draft stays dirty
+            page.fill("#editor", "words that will not land")
+            # A save that takes a minute: the flush's limit passes while the
+            # write is still in flight, and the write never lets go.
+            page.evaluate("(a) => window.__TAURI__.core.invoke(a.cmd, a.args)",
+                          {"cmd": "harness_delay",
+                           "args": {"ms": 60000, "commands": ["write_file"]}})
+            page.evaluate("window.__TAURI__.event.emit('close-requested')")
+            # Autosave is off, so the first question is the standing one; the
+            # flush behind "Save them all" is where a hung write holds the close.
+            expect(page.locator("#modal-title")).to_have_text("Unsaved changes")
+            page.locator("#modal button", has_text="Save them all").click()
+            expect(page.locator("#modal-title")).to_have_text("Closing Zephyr", timeout=25000)
+            text = page.locator("#modal-body").inner_text()
+            self.assertIn("journal", text.lower(),
+                          f"the offer does not mention the journal: {text}")
+            page.locator("#modal button", has_text="Close anyway").click()
+            expect(page.locator("#modal")).to_be_hidden()
+            self.assertEqual(self.wait_close_state(page, "authorized"), "authorized")
+            entries = page.evaluate("window.__TAURI__.core.invoke('journal_list')")
+            self.assertTrue(entries, "the draft never reached the journal")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+
 class OutsideChangeTest(BrowserHarness):
     def test_compare_copy_reload_then_typing_and_saving(self):
         def body(page, root, expect):
