@@ -393,6 +393,22 @@
    "tags": [
     "real"
    ]
+  },
+  {
+   "why": "B129: a fence opening on the list marker line is a fence, so the rest of the note stays prose",
+   "content": "- ```py\n  code\n  ```\n# after\n- [ ] task\n[[Note]] #tag\n",
+   "headings": [
+    "after"
+   ],
+   "task_lines": [
+    5
+   ],
+   "links": [
+    "Note"
+   ],
+   "tags": [
+    "tag"
+   ]
   }
  ],
  "dates": [

@@ -66,6 +66,10 @@ for (const c of textRules.prose) {
 check('outline line numbers count the fenced lines it skipped',
     Q.outline('~~~\n# no\n~~~\n# yes').map((h) => h.line).join() === '4');
 check('outline caps its length', Q.outline('# a\n'.repeat(300), 50).length === 50);
+// B129: a fence may open on the list marker line; the index, the outline and
+// the preview share this one rule (tests/fixtures/text-rules.json "prose").
+check('fenceOpen sees a fence behind a list marker', Q.fenceOpen('- ```py') === '```' && Q.fenceOpen('1. ~~~') === '~~~');
+check('fenceOpen still ignores prose and rules', Q.fenceOpen('- item') === null && Q.fenceOpen('---') === null && Q.fenceOpen('***') === null && Q.fenceOpen('- ```a`b') === null);
 
 // ---------- fuzzy matching ----------
 

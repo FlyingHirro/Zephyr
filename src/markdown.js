@@ -1107,7 +1107,9 @@ function parseMarkdown(md, used, offset, nested) {
             // digits and hyphens are allowed — a crafted fence cannot break out
             // of the attribute and inject markup (B110 sent the window elsewhere
             // with no click). Anything else gets no class.
-            const rawLang = line.trim().slice(fence.length).trim().toLowerCase();
+            // B129: the language sits after the fence, which may sit after a
+            // list marker ("- ```python"), so strip the marker before slicing.
+            const rawLang = line.trim().replace(/^([-*+]|\d{1,9}[.)])[ ]+/, '').slice(fence.length).trim().toLowerCase();
             const lang = /^[a-z0-9-]+$/.test(rawLang) ? rawLang : '';
             const body = [];
             i++;
