@@ -161,6 +161,7 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         journal_discard,
         search_files,
         vault_index,
+        vault_index_delta,
         get_backlinks,
         apply_task_edit,
         rename_note,

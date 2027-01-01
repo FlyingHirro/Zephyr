@@ -119,15 +119,51 @@ function refresh(force) {
 // panel does.
 const backlinksFor = (p) => invoke('get_backlinks', { root: state.root, filename: p }).catch(() => []);
 
+// B134 stage 3: fold the recorded changes into the page's copy of the index.
+// The tree, the board and the graph sort what they draw, so the merge only
+// has to be right about which entries exist - never about their order. A
+// note the delta does not mention is the note the page already has.
+function mergeDelta(index, reply) {
+    const files = new Map(index.files.map((f) => [f.path, f]));
+    for (const f of reply.files) files.set(f.path, f);
+    for (const p of reply.removed) files.delete(p);
+    const nodes = new Map(index.nodes.map((n) => [n.id, n]));
+    for (const n of reply.nodes) nodes.set(n.id, n);
+    for (const id of reply.removed_nodes) nodes.delete(id);
+    const changed = new Set(reply.tasks.map((t) => t.file));
+    for (const p of reply.removed) changed.add(p);
+    const tasks = index.tasks.filter((t) => !changed.has(t.file));
+    for (const t of reply.tasks) tasks.push(...t.tasks);
+    return {
+        ...index,
+        generation: reply.generation,
+        generated_ms: reply.generated_ms,
+        files: [...files.values()],
+        nodes: [...nodes.values()],
+        tasks,
+        tags: reply.tags || index.tags,
+        stats: reply.stats || index.stats,
+    };
+}
+
 async function refreshOnce(force) {
     const root = state.root;
     if (!root) return;
     let index, canvases, folders;
     try {
+        // B134 stage 3: a normal refresh asks for the changes since the
+        // page's generation and folds them into its copy of the index; a
+        // forced one (a rename, a move, a conflict), the first load, and any
+        // reply without a recorded chain still take the whole slim index.
         // B134 stage 2: the refresh asks without the graph's edges and the
         // backlinks table - the two heaviest shares of a measured vault -
         // and fetches what it needs per note or on demand.
-        index = await invoke('vault_index', { root, force: !!force, links: false });
+        if (force || !state.index || typeof state.index.generation !== 'number') {
+            index = await invoke('vault_index', { root, force: !!force, links: false });
+        } else {
+            const reply = await invoke('vault_index_delta', { root, since: state.index.generation, links: false });
+            index = reply.kind === 'full' ? reply.index : mergeDelta(state.index, reply);
+        }
         // Canvas files sit beside the notes but are not part of the .md index.
         canvases = await invoke('list_canvas', { root }).catch(() => []);
         // B89: the tree shows the disk, not just the notes — every folder, the

@@ -133,11 +133,15 @@ pub fn vault_index(
         return Err(format!("Not a directory: {root}"));
     }
     let index = index_for(path, &state.store, force.unwrap_or(false))?;
-    let mut value = serde_json::to_value(&*index).map_err(|e| e.to_string())?;
-    // B134 stage 2: the page's refreshes ask without the graph's edges and
-    // the backlinks table - 46% of the payload on a measured 1198-note
-    // vault - and fetch what they need per note (get_backlinks) or on
-    // demand (graph_edges). The full index stays one call away.
+    index_value(&index, links)
+}
+
+/// The index as the page receives it: everything, or without the graph's
+/// edges and the backlinks table when the refresh asked for the slim copy
+/// (B134 stage 2: the two heaviest shares of a measured vault, read only by
+/// the graph and the links panel, which fetch what they need on demand).
+fn index_value(index: &VaultIndex, links: Option<bool>) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(index).map_err(|e| e.to_string())?;
     if links == Some(false) {
         if let Some(obj) = value.as_object_mut() {
             obj.remove("edges");
@@ -145,6 +149,65 @@ pub fn vault_index(
         }
     }
     Ok(value)
+}
+
+/// B134 stage 3: the changes since the generation the page holds, or the full
+/// slim index when no recorded chain covers it. The page merges what it gets;
+/// the tree, the board and the graph sort what they draw, so a merge only has
+/// to be right about which entries exist, never about their order.
+#[tauri::command(async)]
+pub fn vault_index_delta(
+    root: String,
+    since: u64,
+    links: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let path = vault_path(&state, &root)?;
+    let path = path.as_path();
+    if !path.is_dir() {
+        return Err(format!("Not a directory: {root}"));
+    }
+    let index = index_for(path, &state.store, false)?;
+    if index.generation <= since {
+        // The page is current: nothing to carry, and no rebuild to pay for.
+        return Ok(serde_json::json!({
+            "kind": "delta",
+            "generation": index.generation,
+            "generated_ms": index.generated_ms,
+            "files": [],
+            "removed": [],
+            "nodes": [],
+            "removed_nodes": [],
+            "tasks": [],
+            "tags": null,
+            "stats": index.stats,
+        }));
+    }
+    let log = state.store.delta_log.lock().map_err(|e| e.to_string())?;
+    match delta::chain_for(&log, since, index.generation) {
+        Some(chain) => {
+            let merged = delta::merge(&chain);
+            Ok(serde_json::json!({
+                "kind": "delta",
+                "generation": index.generation,
+                "generated_ms": index.generated_ms,
+                "files": merged.files,
+                "removed": merged.removed,
+                "nodes": merged.nodes,
+                "removed_nodes": merged.removed_nodes,
+                "tasks": merged.tasks,
+                "tags": merged.tags,
+                "stats": merged.stats,
+            }))
+        }
+        None => {
+            // No chain covers the page's generation - the log kept fewer
+            // transitions than the gap, or a race broke one. The full index
+            // is always correct; it is just larger.
+            let full = index_value(&index, links)?;
+            Ok(serde_json::json!({ "kind": "full", "index": full }))
+        }
+    }
 }
 
 #[tauri::command(async)]

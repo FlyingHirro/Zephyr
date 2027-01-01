@@ -214,7 +214,8 @@ class ExternalChangeTest(BrowserHarness):
             self.jump(page, "Alpha")
             self.expect_text(page, "a\n")
             page.evaluate("(a) => window.__TAURI__.core.invoke('harness_delay', a)",
-                          {"ms": 1500, "commands": ["vault_index", "list_canvas"], "roots": [str(root)]})
+                          {"ms": 1500, "commands": ["vault_index", "vault_index_delta", "list_canvas"],
+                           "roots": [str(root)]})
             page.fill("#editor", "a, edited\n")
             page.clock.run_for(1000)             # the autosave lands
             expect(self.badge(page)).to_contain_text("Saved")
