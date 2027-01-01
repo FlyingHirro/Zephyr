@@ -287,12 +287,16 @@ function completeLinks(query, notes, limit) {
 // and the CLI never disagree about where a link goes.
 
 const NOTE_EXT = /\.md$/i;
+// B131: the characters joinVault strips when a link creates a note (the
+// Windows-illegal ones). Stripped on both sides of the key, so a link
+// resolves to the note its own click would have made.
+const UNSAFE_CHARS = /[:*?"<>|]/g;
 
 // A note's identity: its vault-relative path with `/` separators, the one
 // recognised extension dropped, case folded. A dot anywhere else is part of the
 // title ("Release 1.2").
 function noteKey(rel) {
-    return String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(NOTE_EXT, '').toLowerCase();
+    return String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(NOTE_EXT, '').replace(UNSAFE_CHARS, '').toLowerCase();
 }
 
 // What a link asks for, in the same shape. Anchors and aliases are already gone
@@ -303,7 +307,7 @@ function linkKey(ident) {
     s = s.replace(/\\/g, '/');
     while (s.startsWith('./')) s = s.slice(2);
     s = s.replace(/^\/+/, '').trim();
-    return s.replace(NOTE_EXT, '').toLowerCase();
+    return s.replace(NOTE_EXT, '').replace(UNSAFE_CHARS, '').toLowerCase();
 }
 
 // A line with its inline code spans blanked out, one mask character per

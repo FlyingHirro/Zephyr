@@ -35,6 +35,17 @@ check('spec: a bare ampersand is still an ampersand', spec('R&D') === '<p>R&amp;
   check('spec: the heading after a list-marker fence survives',
     /<h1[^>]*>Real<\/h1>/.test(out), out);
 }
+// B131: a link name's own emphasis can not leak into the note it names, and
+// an embed (![[photo.png]]) is text, not a link offering to create a note.
+{
+  const out = spec('[[My __strong init__]] and ![[photo.png]] [[What is Rust?]]');
+  check('spec: B131 bold inside a link name stays out of data-note',
+    out.includes('data-note="My __strong init__"'), out);
+  check('spec: B131 an embed is not a clickable wikilink',
+    (out.match(/class="wikilink"/g) || []).length === 2, out);
+  check('spec: B131 a question mark stays in the link name',
+    out.includes('data-note="What is Rust?"'), out);
+}
 
 const src = [
   '# Title',

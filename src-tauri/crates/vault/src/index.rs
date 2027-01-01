@@ -310,7 +310,7 @@ fn unreadable_note(path: &Path, reason: &str) -> NoteMeta {
 pub fn note_key(rel: &str) -> String {
     let s = rel.replace('\\', "/");
     let s = s.trim_start_matches('/');
-    strip_md(s).to_lowercase()
+    strip_unsafe(strip_md(s)).to_lowercase()
 }
 
 /// One trailing `.md`, in any case.
@@ -331,7 +331,14 @@ pub fn link_key(ident: &str) -> String {
         s = rest.to_string();
     }
     let s = s.trim_start_matches('/').trim();
-    strip_md(s).to_lowercase()
+    strip_unsafe(strip_md(s)).to_lowercase()
+}
+
+/// B131: the characters joinVault strips when a link creates a note (the
+/// Windows-illegal ones), stripped on both sides of the key so a link
+/// resolves to the note its own click would have made.
+fn strip_unsafe(s: &str) -> String {
+    s.replace([':', '*', '?', '"', '<', '>', '|'], "")
 }
 
 pub fn rel_of(root: &Path, path: &str) -> String {

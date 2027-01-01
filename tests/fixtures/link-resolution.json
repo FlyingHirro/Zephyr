@@ -8,6 +8,8 @@
     "Archive/Plan.md",
     "Work/Projects/Delta.md",
     "Release 1.2.md",
+    "What is Rust.md",
+    "Draft: plan.md",
     "Docs/Readme.MD"
   ],
   "resolve": [
@@ -26,6 +28,10 @@
     { "link": "Delta", "path": "Work/Projects/Delta.md", "candidates": ["Work/Projects/Delta.md"] },
     { "link": "Release 1.2", "path": "Release 1.2.md", "candidates": ["Release 1.2.md"], "why": "a dot in a title is not an extension" },
     { "link": "Release 1.2.md", "path": "Release 1.2.md", "candidates": ["Release 1.2.md"] },
+    { "link": "What is Rust?", "path": "What is Rust.md", "candidates": ["What is Rust.md"], "why": "B131: creation strips the ? from the name, so resolve strips it too" },
+    { "link": "what is rust", "path": "What is Rust.md", "candidates": ["What is Rust.md"], "why": "B131: the cleaned name finds the note as well" },
+    { "link": "Draft: plan", "path": "Draft: plan.md", "candidates": ["Draft: plan.md"], "why": "B131: the : is stripped on create and on resolve alike" },
+    { "link": "draft plan", "path": "Draft: plan.md", "candidates": ["Draft: plan.md"], "why": "B131: and so is the note's own name when it is indexed" },
     { "link": "Readme", "path": "Docs/Readme.MD", "candidates": ["Docs/Readme.MD"], "why": "the extension is recognised in any case" },
     { "link": "Gamma\\", "path": "Gamma.md", "candidates": ["Gamma.md"], "why": "[[Gamma\\|alias]] inside a table leaves the escape behind" },
     { "link": "Missing", "path": null, "candidates": [] },
@@ -37,6 +43,7 @@
     { "text": "See [[Projects/Gamma#Plan|Work]] and [[Alpha]].", "links": ["Projects/Gamma", "Alpha"] },
     { "text": "[[Gamma|Alias]] [[Gamma#Heading]] [[ Spaced ]]", "links": ["Gamma", "Gamma", "Spaced"] },
     { "text": "| [[Gamma\\|alias]] | cell |", "links": ["Gamma\\"] },
-    { "text": "[[]] [[#Only heading]] [[unclosed", "links": [] }
+    { "text": "[[]] [[#Only heading]] [[unclosed", "links": [] },
+    { "text": "![[photo.png]] and [[Alpha]]", "links": ["photo.png", "Alpha"], "why": "B131: an embed still counts as a link in the index; only the preview stops offering to create it" }
   ]
 }
