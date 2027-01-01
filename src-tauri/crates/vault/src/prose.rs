@@ -41,7 +41,11 @@ struct Fence {
 }
 
 fn fence_open(line: &str) -> Option<Fence> {
+    // B129: a fence can open on the same line as a list marker ("- ```py");
+    // strip the marker so the closing fence closes it instead of opening a
+    // fence that hides the rest of the note. Same rule as qol.js fenceOpen.
     let trimmed = line.trim_start();
+    let trimmed = list_marker_prefix(trimmed).unwrap_or(trimmed);
     let marker = *trimmed.as_bytes().first()?;
     if marker != b'`' && marker != b'~' {
         return None;
@@ -51,6 +55,31 @@ fn fence_open(line: &str) -> Option<Fence> {
         return None;
     }
     Some(Fence { marker, len })
+}
+
+/// The "- " / "* " / "+ " or "1. " / "1) " a fence may open behind (B129),
+/// with its spaces. A thematic break ("---", "***") has no space after the
+/// marker and is not one; neither is a marker without a space ("-item").
+fn list_marker_prefix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let i = if matches!(bytes.first(), Some(b'-' | b'*' | b'+')) {
+        1
+    } else {
+        let mut n = 0;
+        while n < 9 && bytes.get(n).is_some_and(u8::is_ascii_digit) {
+            n += 1;
+        }
+        if n == 0 || !matches!(bytes.get(n), Some(b'.' | b')')) {
+            return None;
+        }
+        n + 1
+    };
+    let rest = s.get(i..)?;
+    let spaces = rest.len() - rest.trim_start_matches(' ').len();
+    if spaces == 0 {
+        return None;
+    }
+    Some(&rest[spaces..])
 }
 
 fn fence_closes(line: &str, open: Fence) -> bool {
@@ -177,6 +206,11 @@ mod tests {
         assert_eq!(numbers("~~~ a`b\nx\n~~~\ny"), vec![4], "a tilde fence's info may");
         assert_eq!(numbers("```rust\nx\n```   \ny"), vec![4], "trailing spaces close");
         assert_eq!(numbers("```\nx\n``\ny"), Vec::<usize>::new(), "a shorter run does not close");
+        // B129: a fence may open on the list marker line ("- ```py"); the
+        // closing fence then closes it and the rest of the note stays prose.
+        assert_eq!(numbers("- ```py\nx\n```\n# y"), vec![4], "a fence behind a bullet is a fence");
+        assert_eq!(numbers("1. ```\nx\n```\ny"), vec![4], "and behind an ordered marker");
+        assert_eq!(numbers("- item\n```\nx"), vec![1], "a plain list item is not a fence");
     }
 
     #[test]

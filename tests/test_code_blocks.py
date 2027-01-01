@@ -30,6 +30,18 @@ Inline `[[FakeInline]]` is code too, but [[Ghost]] is a real link.
 - [ ] real task
 """
 
+LIST_FENCE_NOTE = b"""# List fence
+
+- ```py
+- [ ] fake task
+```
+
+## Real heading
+
+- [ ] real task
+[[Ghost]]
+"""
+
 G = "document.getElementById('graph-canvas').graph"
 
 
@@ -62,6 +74,37 @@ class CodeIsNotProseTest(BrowserHarness):
             expect(page.locator(".board-card", has_text="fake task")).to_have_count(0)
 
         self.run_page({"Snippets.md": CODE_NOTE}, body)
+
+    def test_a_fence_on_a_list_marker_line_does_not_hide_the_rest(self):
+        """B129: the opening fence sits on the list marker line. The old index
+        missed it, read the closing fence as an opening one, and hid every
+        later heading and task from the Outline and the board."""
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="List fence")).to_have_count(1)
+            self.jump(page, "List fence")
+            expect(page.locator("#current-file")).to_have_text("List fence")
+
+            # Outline: both real headings.
+            page.click("#toggle-outline")
+            items = page.locator("#panel-outline .outline-item .txt")
+            expect(items).to_have_count(2)
+            self.assertEqual(items.all_inner_texts(), ["List fence", "Real heading"])
+
+            # Graph: the link after the fence is a ghost node; none from code.
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            page.wait_for_function(f"() => {G}.positions().some(p => p.id === 'u:Ghost')")
+            ids = page.evaluate(f"{G}.positions().map(p => p.id)")
+            self.assertEqual([i for i in ids if "Fake" in i], [], f"code became graph nodes: {ids}")
+            page.keyboard.press("Escape")
+            expect(page.locator("#graph-canvas")).to_be_hidden()
+
+            # Task board: the real task only; the fenced one used to become a card.
+            page.keyboard.press("Control+Shift+g")
+            expect(page.locator(".board-card", has_text="real task")).to_have_count(1)
+            expect(page.locator(".board-card", has_text="fake task")).to_have_count(0)
+
+        self.run_page({"List fence.md": LIST_FENCE_NOTE}, body)
 
 
 if __name__ == "__main__":

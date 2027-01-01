@@ -26,6 +26,15 @@ check('spec: numeric references decode, upper or lower x',
   spec('&#X22; &#1234;'));
 check('spec: an unknown reference stays text', spec('&NotAnEntity;') === '<p>&amp;NotAnEntity;</p>', spec('&NotAnEntity;'));
 check('spec: a bare ampersand is still an ampersand', spec('R&D') === '<p>R&amp;D</p>', spec('R&D'));
+// B129: a fence opening on the list marker line is code; the notes after it
+// still render. The index shares this rule (text-rules.json "prose").
+{
+  const out = spec('- ```py\nprint(1)\n```\n\n# Real');
+  check('spec: a list-marker fence renders as code with its language',
+    out.includes('<pre><code class="lang-py"') && out.includes('print'), out);
+  check('spec: the heading after a list-marker fence survives',
+    /<h1[^>]*>Real<\/h1>/.test(out), out);
+}
 
 const src = [
   '# Title',

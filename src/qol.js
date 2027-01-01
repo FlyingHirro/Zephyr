@@ -26,9 +26,11 @@ function uniqueSlug(text, used) {
 
 // A fence opens on three or more backticks or tildes (a backtick fence's info
 // holds no backtick) and closes on a run of the same character, at least as
-// long, alone on its line. Same rule as crates/vault/src/prose.rs.
+// long, alone on its line. A list marker in front ("- ```py", B129) does not
+// hide the fence: the index, the outline and the preview must agree on what
+// is code. Same rule as crates/vault/src/prose.rs.
 function fenceOpen(line) {
-    const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    const m = /^\s*(?:[-*+][ ]+|\d{1,9}[.)][ ]+)?(`{3,}|~{3,})(.*)$/.exec(line);
     if (!m || (m[1][0] === '`' && m[2].includes('`'))) return null;
     return m[1];
 }
