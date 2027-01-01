@@ -181,15 +181,13 @@ function init() {
             return;
         }
         if (ev.key === 'Enter' && !ev.ctrlKey && !ev.shiftKey) {
-            const start = editor.selectionStart;
-            const lineStart = editor.value.lastIndexOf('\n', start - 1) + 1;
-            const line = editor.value.slice(lineStart, start);
-            const m = line.match(/^\s*(?:[-*+]\s+\[[ xX]\]\s|[-*+]\s|\d+[.)]\s)/);
-            if (m) {
+            // B125: the list rule lives in qol.js so it is tested: an empty
+            // item ends the list, ordered items count up.
+            const r = Q.continueList(editor.value, editor.selectionStart, editor.selectionEnd);
+            if (r) {
                 ev.preventDefault();
-                const prefix = m[0].replace(/[xX]/, ' ');
-                editor.value = editor.value.slice(0, start) + '\n' + prefix + editor.value.slice(editor.selectionEnd);
-                editor.selectionStart = editor.selectionEnd = start + 1 + prefix.length;
+                editor.value = r.text;
+                editor.selectionStart = editor.selectionEnd = r.caret;
                 editor.dispatchEvent(new Event('input'));
             }
         }

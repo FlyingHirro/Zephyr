@@ -80,6 +80,41 @@ check('digitOf reads the digit when the layout agrees', Q.digitOf({ key: '1', co
 check('digitOf falls back to the code on an AZERTY row', Q.digitOf({ key: '&', code: 'Digit2' }) === '2' && Q.digitOf({ key: '', code: 'Numpad3' }) === '3');
 check('digitOf gives up without a digit', Q.digitOf({ key: 'a', code: 'KeyQ' }) === '' && Q.digitOf({}) === '');
 
+// ---------- B125: Enter, prefixes and wraps that toggle ----------
+
+const cl1 = Q.continueList('- a\n- b', 7, 7);
+check('continueList adds the next bullet', cl1.text === '- a\n- b\n- ' && cl1.caret === 10, JSON.stringify(cl1));
+const cl2 = Q.continueList('- a\n- ', 6, 6);
+check('continueList on an empty item ends the list', cl2.text === '- a\n' && cl2.caret === 4, JSON.stringify(cl2));
+const cl3 = Q.continueList('1. a\n1. b', 9, 9);
+check('continueList counts an ordered item up', cl3.text === '1. a\n1. b\n2. ' && cl3.caret === 13, JSON.stringify(cl3));
+const cl4 = Q.continueList('1) a', 4, 4);
+check('continueList counts a paren style up', cl4.text === '1) a\n2) ' && cl4.caret === 8, JSON.stringify(cl4));
+const cl5 = Q.continueList('- [x] a', 7, 7);
+check('continueList keeps a task open', cl5.text === '- [x] a\n- [ ] ' && cl5.caret === 14, JSON.stringify(cl5));
+const cl6 = Q.continueList('  - a', 5, 5);
+check('continueList keeps the indent', cl6.text === '  - a\n  - ' && cl6.caret === 10, JSON.stringify(cl6));
+check('continueList leaves a plain line alone', Q.continueList('plain', 5, 5) === null);
+check('continueList leaves a caret before the marker alone', Q.continueList('  - x', 2, 2) === null);
+
+check('wrap takes markers off the text around the selection',
+    JSON.stringify(Q.wrap('say **hi**', 6, 8, '**', '**')) === JSON.stringify({ text: 'say hi', selStart: 4, selEnd: 6 }));
+const b1 = Q.wrap('say hi', 4, 6, '**', '**');
+const b2 = Q.wrap(b1.text, b1.selStart, b1.selEnd, '**', '**');
+check('wrap twice toggles back instead of stacking four stars',
+    b2.text === 'say hi' && b2.selStart === 4 && b2.selEnd === 6, JSON.stringify(b2));
+
+const rp1 = Q.reprefixLines('alpha\nbeta', 0, 10, '- ');
+check('reprefixLines prefixes every touched line', rp1.text === '- alpha\n- beta' && rp1.selStart === 0, rp1.text);
+const rp2 = Q.reprefixLines('- [ ] x\nplain', 0, 13, '- ');
+check('reprefixLines keeps a task checkbox', rp2.text === '- [ ] x\n- plain', rp2.text);
+const rp3 = Q.reprefixLines('# Head\n> q', 0, 9, '- ');
+check('reprefixLines swaps a heading or quote prefix', rp3.text === '- Head\n- q', rp3.text);
+const rp4 = Q.reprefixLines('a\n\nb', 0, 4, '- ');
+check('reprefixLines leaves an empty line alone', rp4.text === '- a\n\n- b', rp4.text);
+const rp5 = Q.reprefixLines('a\nb', 0, 2, '- ');
+check('reprefixLines stops at a selection end on the newline', rp5.text === '- a\nb', rp5.text);
+
 // ---------- fuzzy matching ----------
 
 const direct = Q.fuzzy('alpha', 'Alpha Project');

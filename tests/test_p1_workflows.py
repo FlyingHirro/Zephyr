@@ -761,5 +761,69 @@ class ShortcutsFollowTheKeyNotTheCharacter(BrowserHarness):
         self.run_page({"Alpha.md": b"seed\n"}, body)
 
 
+class ListAndFormatKeysBehave(BrowserHarness):
+    """B125: Enter on an empty item ends the list, ordered items count up,
+    bold toggles instead of stacking four stars, and the bullet prefix
+    touches every selected line while keeping a task's checkbox."""
+
+    VALUE = "document.getElementById('editor-host').editor.value"
+
+    def value(self, page):
+        return page.evaluate(self.VALUE)
+
+    def caret_to_end(self, page):
+        page.click("#editor")
+        page.keyboard.press("Control+End")
+
+    def test_enter_on_an_empty_item_ends_the_list(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("- milk")
+            page.keyboard.press("Enter")      # continues the list as "- "
+            page.keyboard.press("Enter")      # empty item: the list ends
+            self.assertEqual(self.value(page), "# Alpha\n- milk\n")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_ordered_items_count_up(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("1. one")
+            page.keyboard.press("Enter")
+            self.assertEqual(self.value(page), "# Alpha\n1. one\n2. ")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_bold_twice_toggles_back(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("say hi")
+            page.keyboard.press("Shift+ArrowLeft")
+            page.keyboard.press("Shift+ArrowLeft")   # "hi" is selected
+            page.keyboard.press("Control+Shift+b")   # wraps it
+            page.keyboard.press("Control+Shift+b")   # and takes it off again
+            self.assertEqual(self.value(page), "# Alpha\nsay hi")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_bullet_prefix_touches_every_line_and_keeps_tasks(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("alpha")
+            page.keyboard.press("Enter")
+            page.keyboard.type("beta")
+            page.evaluate("""() => { const e = document.getElementById('editor-host').editor;
+                e.selectionStart = 8; e.selectionEnd = 19; }""")
+            page.keyboard.press("Control+Shift+l")
+            self.assertEqual(self.value(page), "# Alpha\n- alpha\n- beta")
+            page.evaluate("""() => { const e = document.getElementById('editor-host').editor;
+                e.value = "- [ ] x\\n"; e.selectionStart = 0; e.selectionEnd = 7;
+                e.dispatchEvent(new Event('input')); }""")
+            page.keyboard.press("Control+Shift+l")
+            self.assertEqual(self.value(page), "- [ ] x\n")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()
