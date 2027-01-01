@@ -244,3 +244,37 @@ fn a_large_vault_gets_a_map_not_a_knot() {
         );
     }
 }
+
+#[test]
+fn dense_clusters_stay_separated_when_the_layout_settles() {
+    // B142: two clusters whose links stay inside them (a ring each plus a few
+    // links between) used to overlap when the layout stopped: the 0.94 decay
+    // cooled out after about 62 steps, before the groups had room to separate.
+    let mut ids = Vec::new();
+    let mut flat = Vec::new();
+    for c in 0..2 {
+        for i in 0..40 {
+            ids.push(format!("c{c}n{i}"));
+            flat.push(c * 40 + i);
+            flat.push(c * 40 + (i + 1) % 40);
+        }
+    }
+    flat.extend([0, 40, 5, 45, 10, 50, 20, 60]);
+    let mut sim = make_sim(ids, flat).expect("sim");
+    while sim.alpha > GRAPH_ALPHA_FLOOR {
+        sim_step(&mut sim);
+    }
+    let mut min_inter = f64::MAX;
+    for a in 0..40 {
+        for b in 40..80 {
+            let dx = sim.pos[2 * a] - sim.pos[2 * b];
+            let dy = sim.pos[2 * a + 1] - sim.pos[2 * b + 1];
+            min_inter = min_inter.min((dx * dx + dy * dy).sqrt());
+        }
+    }
+    let touching = (sim.radius[0] + sim.radius[40]) * GRAPH_CONTACT_GAP;
+    assert!(
+        min_inter >= touching * 2.0,
+        "clusters overlap: closest cross-cluster pair is {min_inter:.1}px; two touching notes need {touching:.1}px"
+    );
+}
