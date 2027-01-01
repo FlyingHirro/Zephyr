@@ -830,6 +830,24 @@ function parseInline(text) {
 
     s = esc(s);
 
+    // B131: wiki links are read before emphasis, so a name's own __ or * can
+    // never become markup inside the note it names: [[My __strong init__]]
+    // used to hand the creator "My <strong>strong init</strong>", and the "/"
+    // in "</strong>" even made a folder. The note is stashed like a URL, so
+    // no later pass can touch it. An embed (![[photo.png]]) is not a link:
+    // it stays text instead of offering to create a note named after the
+    // image. s is already escaped here, so the label must not be escaped
+    // again (that turned [[A & B]] into the visible text "A &amp; B").
+    // [[Note]], [[Note#Heading]] and [[Note|alias]] all work; the anchor becomes
+    // the heading id so the preview can scroll to it after opening the note.
+    s = s.replace(/(?<!!)\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) => {
+        const raw = name.trim();
+        const hash = raw.indexOf('#');
+        const target = hash < 0 ? raw : raw.slice(0, hash);
+        const id = hash < 0 ? '' : slug(raw.slice(hash + 1));
+        return `<a class="wikilink" data-note="${hold(target)}"${id ? ` data-anchor="${id}"` : ''}>${alias || raw}</a>`;
+    });
+
     s = s.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
     s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
@@ -869,17 +887,7 @@ function parseInline(text) {
         s = s.replace(/\[([^\[\]]+)\]\[([^\[\]]*)\]/g, link);
         s = s.replace(/(?<![\[\]!\w])\[([^\[\]]+)\](?![[(\]:])/g, (whole, text) => link(whole, text, ''));
     }
-    // s is already escaped here, so the label must not be escaped again
-    // (that turned [[A & B]] into the visible text "A &amp; B").
-    // [[Note]], [[Note#Heading]] and [[Note|alias]] all work; the anchor becomes
-    // the heading id so the preview can scroll to it after opening the note.
-    s = s.replace(/\[\[([^\]|]+)(\|([^\]]+))?\]\]/g, (_, name, _x, alias) => {
-        const raw = name.trim();
-        const hash = raw.indexOf('#');
-        const target = hash < 0 ? raw : raw.slice(0, hash);
-        const id = hash < 0 ? '' : slug(raw.slice(hash + 1));
-        return `<a class="wikilink" data-note="${target}"${id ? ` data-anchor="${id}"` : ''}>${alias || raw}</a>`;
-    });
+    // (Wiki links are read right after escaping, before emphasis: B131.)
     s = s.replace(/(^|[\s(])#([\p{L}\p{N}_\/-]+)/gu, (whole, pre, raw) => {
         const tag = normalizeTag(raw);
         return tag ? `${pre}<span class="tag" data-tag="${tag}">#${raw}</span>` : whole;

@@ -79,6 +79,46 @@ class UnresolvedLinkTest(BrowserHarness):
         self.run_page(self.FILES, body)
 
 
+class UnresolvedClickCreatesTheRightNote(BrowserHarness):
+    """B131: clicking a link whose name needs cleaning creates the note the
+    link can then find; a name with __ stays one note instead of inventing a
+    folder; an embed is text, not a link that offers to create a note."""
+
+    FILES = {
+        "Hub.md": b"[[What is Rust?]] [[My __strong init__]] ![[photo.png]]\n",
+    }
+
+    def test_a_cleaned_name_creates_the_note_the_link_finds(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            page.click("#toggle-preview")
+            # The embed is text, not a link: two wikilinks, not three.
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            # The __ name kept its underscores: no bold markup in the note
+            # it names.
+            self.assertEqual(links.nth(1).get_attribute("data-note"), "My __strong init__")
+
+            # Clicking it creates the note with the ? cleaned away...
+            links.nth(0).click()
+            expect(page.locator(".tree-name", has_text="What is Rust")).to_have_count(1)
+            self.assertTrue((root / "What is Rust.md").is_file())
+            # ...and the link now resolves, so a second click opens it instead
+            # of failing on "already exists".
+            self.jump(page, "Hub")
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            assert "unresolved" not in (links.nth(0).get_attribute("class") or "")
+            # Nothing else was invented: no folder from the bold markup, no
+            # note from the embed.
+            self.assertFalse((root / "My strong").exists())
+            self.assertFalse((root / "photo.png.md").exists())
+            self.assertEqual(sorted(p.name for p in root.rglob("*.md")),
+                             ["Hub.md", "What is Rust.md"])
+
+        self.run_page(self.FILES, body)
+
+
 class RenameTest(BrowserHarness):
     """P1.1: renaming to "Release 1.2" makes "Release 1.2.md", which stays in the
     tree, reopens, and leaves nothing at the old path."""
