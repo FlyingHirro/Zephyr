@@ -437,7 +437,22 @@ function showTreeMenu(ev, target) {
             menuEv.preventDefault();
             menuEv.stopPropagation();          // one Escape closes the menu, nothing below it
             closeTreeMenu();
+            return;
         }
+        // B148: the menu keeps the keyboard. Arrows walk it, Tab cycles inside
+        // rather than leaking the focus Escape could no longer get back, and
+        // Home/End jump. While the menu is open, focus stays on a button.
+        const buttons = [...menu.querySelectorAll('button')];
+        if (!buttons.length) return;
+        const at = buttons.findIndex((b) => b === document.activeElement);
+        const down = menuEv.key === 'ArrowDown' || (menuEv.key === 'Tab' && !menuEv.shiftKey);
+        const from = at < 0 ? (down ? -1 : 0) : at;
+        const go = (i) => buttons[((i % buttons.length) + buttons.length) % buttons.length].focus();
+        if (menuEv.key === 'ArrowDown') { menuEv.preventDefault(); go(from + 1); }
+        else if (menuEv.key === 'ArrowUp') { menuEv.preventDefault(); go(from - 1); }
+        else if (menuEv.key === 'Tab') { menuEv.preventDefault(); go(from + (menuEv.shiftKey ? -1 : 1)); }
+        else if (menuEv.key === 'Home') { menuEv.preventDefault(); go(0); }
+        else if (menuEv.key === 'End') { menuEv.preventDefault(); go(buttons.length - 1); }
     });
     const first = menu.querySelector('button');
     if (first) first.focus();

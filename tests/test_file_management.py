@@ -237,6 +237,35 @@ class TreeMenuTest(DragHelper):
 
         self.run_page(self.FILES, body)
 
+    def test_the_menu_keeps_the_keyboard_while_it_is_open(self):
+        # B148: arrow keys did nothing, Tab left the menu, and Escape then no
+        # longer closed it - the focus was gone. The menu walks with the
+        # arrows, Tab cycles inside, and Escape closes from anywhere in it.
+        def body(page, root, expect):
+            page.locator('.tree-dir[data-dir="Projects"]').click(button="right")
+            menu = page.locator(".tree-menu")
+            expect(menu).to_be_visible()
+            labels = ("New note here…", "New folder here…", "Rename…", "Move to trash")
+            expect(menu.locator(".menu-item")).to_have_count(4)
+
+            def active():
+                return page.evaluate(
+                    "document.activeElement ? document.activeElement.textContent : null")
+
+            self.assertEqual(active(), labels[0], "focus does not start on the first item")
+            page.keyboard.press("ArrowDown")
+            self.assertEqual(active(), labels[1], "ArrowDown does not walk the menu")
+            page.keyboard.press("ArrowUp")
+            page.keyboard.press("ArrowUp")
+            self.assertEqual(active(), labels[3], "ArrowUp does not wrap to the end")
+            page.keyboard.press("Tab")
+            self.assertIn(active(), labels, "Tab left the menu")
+            page.keyboard.press("Escape")
+            self.assertEqual(page.locator(".tree-menu").count(), 0,
+                             "Escape does not close the menu after a Tab")
+
+        self.run_page(self.FILES, body)
+
 
     def test_renaming_a_folder_saves_the_open_draft_first(self):
         """B99: a folder rename moves everything under it, and the reopen
