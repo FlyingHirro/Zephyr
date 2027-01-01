@@ -693,5 +693,73 @@ class DailyTemplateOpensTheSecondTime(BrowserHarness):
         self.run_page({"Existing.md": b"body\n"}, body)
 
 
+class ShortcutsFollowTheKeyNotTheCharacter(BrowserHarness):
+    """B122: on a Russian layout every shortcut tried was dead, because the
+    handlers compared event.key - the character the layout prints - instead
+    of event.code - the key's position. Alt+1..4 also never worked while the
+    editor had focus."""
+
+    def test_ctrl_t_works_on_a_russian_layout(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_be_visible()
+            # A Russian layout prints "е" where QWERTY has T: the physical
+            # KeyT still means Ctrl+T.
+            page.evaluate("""(key) => document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: key, code: 'KeyT', ctrlKey: true, bubbles: true, cancelable: true }))""", "е")
+            expect(page.locator("#template-menu")).to_be_visible()
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_alt_digits_reach_the_tabs_from_the_editor(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            expect(page.locator("#current-file")).to_have_text("Alpha")
+            # An AZERTY digit row prints "&" where QWERTY has 1, and the
+            # editor keeps the focus: the Tasks tab still switches.
+            page.evaluate("""() => (document.querySelector('#editor-host .cm-content')
+                || document.getElementById('editor-host')).dispatchEvent(new KeyboardEvent('keydown', {
+                key: '&', code: 'Digit2', altKey: true, bubbles: true, cancelable: true }))""")
+            expect(page.locator("#panel-tasks")).to_be_visible()
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_graph_letters_follow_the_key_position(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            read = """() => { for (const k of Object.keys(localStorage)) {
+                const v = localStorage.getItem(k);
+                if (v && v.includes('graphLabels')) return JSON.parse(v).graphLabels; } return null; }"""
+            before = page.evaluate(read)
+            # "в" is what a Russian layout prints on the physical KeyL.
+            page.evaluate("""() => document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'в', code: 'KeyL', bubbles: true, cancelable: true }))""")
+            page.wait_for_timeout(250)
+            self.assertNotEqual(page.evaluate(read), before,
+                                "the graph letter shortcut was dead on the layout")
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_editor_undo_survives_a_russian_layout(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.click("#editor-host .cm-content")
+            page.keyboard.type("keepme")
+            page.wait_for_timeout(200)
+            before = page.evaluate(self.EDITOR_TEXT)
+            self.assertIn("keepme", before)
+            # A Russian layout prints "я" on KeyZ; CodeMirror's undo used to
+            # bind the character and stay dead.
+            page.evaluate("""() => document.querySelector('#editor-host .cm-content').dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'я', code: 'KeyZ', ctrlKey: true,
+                                               bubbles: true, cancelable: true }))""")
+            page.wait_for_timeout(300)
+            self.assertNotIn("keepme", page.evaluate(self.EDITOR_TEXT),
+                             "Ctrl+Z was dead on the layout: the typing did not undo")
+
+        self.run_page({"Alpha.md": b"seed\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -147,6 +147,18 @@ function init() {
         if (!suggest.classList.contains('hidden') && suggestKey(ev)) return;
         if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') { ev.preventDefault(); toggleTaskLine(); return; }
         if ((ev.ctrlKey || ev.metaKey) && ev.shiftKey && applyFormat(ev)) { ev.preventDefault(); return; }
+        // B122: CodeMirror's undo binds the printed character, so a layout
+        // that prints "я" on KeyZ killed Ctrl+Z. Re-send the press as the
+        // letter CM knows. The re-sent event carries key "z", so this does
+        // not recurse, and a Latin Ctrl+Z still goes straight to CM.
+        if ((ev.ctrlKey || ev.metaKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() !== 'z'
+            && Q.letterOf(ev) === 'z') {
+            ev.target.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'z', code: ev.code || 'KeyZ', ctrlKey: ev.ctrlKey, metaKey: ev.metaKey,
+                bubbles: true, cancelable: true,
+            }));
+            return;
+        }
         // Tab indents the whole selection; Shift+Tab takes it back off.
         if (ev.key === 'Tab' && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
             ev.preventDefault();
@@ -261,15 +273,22 @@ function init() {
             return;
         }
 
-        // Alt+1..4 reach the panel tabs without touching the mouse.
-        if (ev.altKey && !(ev.ctrlKey || ev.metaKey) && !inField(ev)) {
-            const tab = ['links', 'tasks', 'tags', 'outline'][Number(ev.key) - 1];
+        // Alt+1..4 reach the panel tabs without touching the mouse. B122: the
+        // digit's position (event.code), not the character the layout prints
+        // on it (an AZERTY digit row is &é"'), and a focused editor does not
+        // swallow it: Alt+digits type nothing, and AltGr arrives as ctrl+alt,
+        // already excluded here.
+        if (ev.altKey && !(ev.ctrlKey || ev.metaKey)) {
+            const digit = Q.digitOf(ev);
+            const tab = digit && ['links', 'tasks', 'tags', 'outline'][Number(digit) - 1];
             if (tab) { ev.preventDefault(); switchTab(tab); return; }
         }
 
-        // Bare letters drive the graph while it is on screen.
+        // Bare letters drive the graph while it is on screen. B122: the
+        // letter is read from the key's position, so the letters work on a
+        // layout that prints something else there.
         if (state.view === 'graph' && !inField(ev) && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-            switch (ev.key.toLowerCase()) {
+            switch (Q.letterOf(ev)) {
                 case 'l': ev.preventDefault(); toggleGraphLabels(); return;
                 case 'u': ev.preventDefault(); toggleGraphUnresolved(); return;
                 case 'c': ev.preventDefault(); toggleFolderColors(); return;
@@ -282,20 +301,25 @@ function init() {
         if (!switcher.classList.contains('hidden') || !templateMenu.classList.contains('hidden') || !modalBox.classList.contains('hidden')) return;
         if (ev.shiftKey) {
             // Ctrl+Shift+<letter> is the QoL layer; palette letters stay theirs.
-            if (ev.key.toLowerCase() === 's') {
+            // B122: the letter is read from the key's position, so the layer
+            // works on a layout that prints something else there.
+            const letter = Q.letterOf(ev);
+            if (letter === 's') {
                 ev.preventDefault();
                 if (settingsOpen()) hideSettings(); else openSettings();
                 return;
             }
-            if (ev.key.toLowerCase() === 'z') { ev.preventDefault(); toggleZen(); return; }
-            if (ev.key.toLowerCase() === 'v') { ev.preventDefault(); toggleTable(); return; }
-            if (ev.key.toLowerCase() === 'g') { ev.preventDefault(); toggleBoard(); return; }
-            if (ev.key.toLowerCase() === 'a') { ev.preventDefault(); openCellEditor(); return; }
-            if (ev.key.toLowerCase() === 'x') { ev.preventDefault(); requestClose(); return; }
+            if (letter === 'z') { ev.preventDefault(); toggleZen(); return; }
+            if (letter === 'v') { ev.preventDefault(); toggleTable(); return; }
+            if (letter === 'g') { ev.preventDefault(); toggleBoard(); return; }
+            if (letter === 'a') { ev.preventDefault(); openCellEditor(); return; }
+            if (letter === 'x') { ev.preventDefault(); requestClose(); return; }
             if (applyFormat(ev)) { ev.preventDefault(); return; }   // 'd' already lives in applyFormat
             return;
         }
-        switch (ev.key.toLowerCase()) {
+        // B122: the switch reads the key's position (event.code as the
+        // fallback), so Ctrl+S and friends work on any layout.
+        switch (Q.letterOf(ev)) {
             case 's': ev.preventDefault(); saveNow(); break;
             case 'n': ev.preventDefault(); newNoteFlow(); break;
             case 'o': ev.preventDefault(); if (state.root) openSwitcher(); else pickVault(); break;
@@ -407,7 +431,9 @@ function init() {
     // preventDefault stops the reload, not the page.
     document.addEventListener('contextmenu', (ev) => { ev.preventDefault(); });
     document.addEventListener('keydown', (ev) => {
-        if (ev.key === 'F5' || ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'r')) {
+        // B122: the letter is read from the key's position, so a Russian
+        // layout cannot slip a reload past the blocker.
+        if (ev.key === 'F5' || ((ev.ctrlKey || ev.metaKey) && Q.letterOf(ev) === 'r')) {
             ev.preventDefault();
         }
     }, true);

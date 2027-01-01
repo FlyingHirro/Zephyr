@@ -83,6 +83,26 @@ function fuzzy(query, text) {
     return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
 }
 
+// ---------- key events that follow the layout ----------
+
+// B122: a shortcut means the key's position, not the character the layout
+// prints on it. event.key is the truth where the two agree; event.code (the
+// physical key) is the fallback on a Russian layout, an AZERTY digit row and
+// anywhere else the character differs. Both read a plain {key, code} object.
+function letterOf(ev) {
+    const k = String((ev && ev.key) || '').toLowerCase();
+    if (/^[a-z]$/.test(k)) return k;
+    const m = /^Key([A-Z])$/.exec(String((ev && ev.code) || ''));
+    return m ? m[1].toLowerCase() : '';
+}
+
+function digitOf(ev) {
+    const k = String((ev && ev.key) || '');
+    if (/^[1-9]$/.test(k)) return k;
+    const m = /^(?:Digit|Numpad)([1-9])$/.exec(String((ev && ev.code) || ''));
+    return m ? m[1] : '';
+}
+
 // ---------- find & replace ----------
 
 function findMatches(text, needle, opts) {
@@ -1110,6 +1130,7 @@ function sizedCache(limit) {
 }
 
 export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
+    letterOf, digitOf,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
     indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
