@@ -114,12 +114,20 @@ function refresh(force) {
     return refreshing;
 }
 
+// B134 stage 2: backlinks arrive per note - the refresh no longer carries the
+// vault's table - and the move/rename warnings ask for them like the links
+// panel does.
+const backlinksFor = (p) => invoke('get_backlinks', { root: state.root, filename: p }).catch(() => []);
+
 async function refreshOnce(force) {
     const root = state.root;
     if (!root) return;
     let index, canvases, folders;
     try {
-        index = await invoke('vault_index', { root, force: !!force });
+        // B134 stage 2: the refresh asks without the graph's edges and the
+        // backlinks table - the two heaviest shares of a measured vault -
+        // and fetches what it needs per note or on demand.
+        index = await invoke('vault_index', { root, force: !!force, links: false });
         // Canvas files sit beside the notes but are not part of the .md index.
         canvases = await invoke('list_canvas', { root }).catch(() => []);
         // B89: the tree shows the disk, not just the notes — every folder, the
@@ -366,7 +374,7 @@ async function movePathTo(path, destDir) {
     }
     // B147: the rename's warning, for the move - links written against the
     // old path stop resolving, and nothing outside the moved file is rewritten.
-    const inbound = (state.index && state.index.backlinks[path]) || [];
+    const inbound = await backlinksFor(path);
     try {
         const moved = await invoke('move_path', { path, dest: destDir });
         const movedBook = followPath(path, moved);
@@ -388,7 +396,7 @@ async function movePathTo(path, destDir) {
         assetUrls.clear();
         await refresh(true);
         if (reopen) await navigate(reopen);
-        const now = (state.index && state.index.backlinks[moved]) || [];
+        const now = await backlinksFor(moved);
         const still = inbound.filter((p) => p !== path && !now.includes(p));
         notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`
             + (still.length
@@ -748,7 +756,7 @@ async function renameCurrent(raw) {
     // The backend keeps the document's own extension: "Release 1.2" stays a note,
     // and typing ".canvas" on a note is refused instead of converting it.
     const oldPath = state.file;
-    const inbound = (state.index && state.index.backlinks[oldPath]) || [];
+    const inbound = await backlinksFor(oldPath);
     lockEditor(true);
     try {
         docs.clearFlush(session);
@@ -777,7 +785,7 @@ async function renameCurrent(raw) {
         await navigate(path);
         // Inbound links are left as written: rewriting other notes is a separate,
         // previewed operation, not a side effect of renaming this one.
-        const now = (state.index && state.index.backlinks[path]) || [];
+        const now = await backlinksFor(path);
         const still = inbound.filter((p) => p !== oldPath && !now.includes(p));
         if (still.length) notice(`${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`);
     } catch (e) { fail(e); }

@@ -25,6 +25,20 @@ import { wideChip } from './events.js';
 // data while it is hidden just marks it stale; opening it draws once from the
 // current index, and leaving it stops the layout here and in Rust.
 let graphStale = true;
+// B134 stage 2: a fetch is in flight, and the graph view's resume is waiting
+// for the draw that follows it.
+let graphPendingDraw = false;
+let graphResumeLater = false;
+
+// B134 stage 2: showing the graph view resumes its layout - unless the edges
+// are on their way, in which case the resume waits for the draw: resume
+// re-seeds the layout the backend forgot, and a seed over data that is about
+// to be replaced is work thrown away - and a second seed the tests count.
+function resumeGraph() {
+    if (!S.graph) return;
+    if (graphPendingDraw) { graphResumeLater = true; return; }
+    S.graph.resume();
+}
 function renderGraph() {
     if (state.view !== 'graph') { graphStale = true; return; }
     graphStale = false;
@@ -42,24 +56,81 @@ function renderGraph() {
         applyView();
         return;
     }
-    const subset = Q.graphSubset(state.index, { tag: S.graphTag, showUnresolved: prefs.graphUnresolved });
-    const words = new Map(state.index.files.map(f => [f.path, f.words]));
-    const chosen = Q.folderColors(store, state.root);
-    const nodes = subset.nodes.map((n) => {
-        const folder = n.resolved ? folderOf(n.id) : '';
-        return {
-            id: n.id,
-            name: n.name,
-            degree: n.degree,
-            path: n.resolved ? n.id : null,
-            unresolved: !n.resolved,
-            words: words.get(n.id) || 0,
-            folder,
-            // One colour per folder: what you picked, else a hue from its name.
-            color: prefs.graphFolderColors ? Q.folderColorFor(folder, chosen, prefs.paletteSeed) : null
-        };
+    // B134 stage 2: the graph's edges arrive on demand - the refresh no
+    // longer carries them. The draw waits for the fetch; a view change
+    // during it leaves the draw to nobody. The resume waits for the draw
+    // too (resumeGraph defers it), so the layout seeds once, over the data
+    // that will actually be drawn.
+    graphPendingDraw = true;
+    graphEdges().then((edges) => {
+        graphPendingDraw = false;
+        if (state.view !== 'graph') { graphResumeLater = false; return; }
+        drawGraph(edges);
+        if (graphResumeLater) {
+            graphResumeLater = false;
+            if (S.graph) S.graph.resume();
+        }
     });
-    S.graph.setData(nodes, subset.edges, state.file);
+}
+
+// B134 stage 2: the graph's edges, fetched on demand and cached against the
+// vault and the index generation, so a refreshed index re-fetches the next
+// time the graph draws and a new vault never sees the old one's edges.
+let graphEdgesCache = null;
+let graphEdgesKey = '';
+let graphEdgesPending = null;
+let graphEdgesPendingKey = '';
+function graphEdges() {
+    const key = state.root && state.index ? `${state.root}:${state.index.generation}` : '';
+    if (graphEdgesCache && graphEdgesKey === key) return Promise.resolve(graphEdgesCache);
+    if (graphEdgesPending && graphEdgesPendingKey === key) return graphEdgesPending;
+    graphEdgesPendingKey = key;
+    graphEdgesPending = invoke('graph_edges', { root: state.root })
+        .then((edges) => {
+            graphEdgesCache = edges || [];
+            graphEdgesKey = key;
+            graphEdgesPending = null;
+            return graphEdgesCache;
+        })
+        .catch(() => { graphEdgesPending = null; return []; });
+    return graphEdgesPending;
+}
+
+// B134 stage 2: what drawGraph last drew, so a render over unchanged data
+// re-applies the options without seeding the layout a second time.
+let drawnKey = '';
+let drawnEdges = null;
+
+function drawGraph(edges) {
+    // A second render over the same data - a refresh landing while the graph
+    // is open, two view switches in one burst - re-applies the options but
+    // must not seed again: the seed counter is a promise these tests keep,
+    // and a layout that re-seeds on every render scatters itself (the same
+    // reason a refresh nudges positions instead of resetting them).
+    const key = `${state.root}|${state.index.generation}|${S.graphTag}|${prefs.graphUnresolved}`;
+    const fresh = !(drawnKey === key && drawnEdges === edges);
+    if (fresh) {
+        drawnKey = key;
+        drawnEdges = edges;
+        const subset = Q.graphSubset({ ...state.index, edges }, { tag: S.graphTag, showUnresolved: prefs.graphUnresolved });
+        const words = new Map(state.index.files.map(f => [f.path, f.words]));
+        const chosen = Q.folderColors(store, state.root);
+        const nodes = subset.nodes.map((n) => {
+            const folder = n.resolved ? folderOf(n.id) : '';
+            return {
+                id: n.id,
+                name: n.name,
+                degree: n.degree,
+                path: n.resolved ? n.id : null,
+                unresolved: !n.resolved,
+                words: words.get(n.id) || 0,
+                folder,
+                // One colour per folder: what you picked, else a hue from its name.
+                color: prefs.graphFolderColors ? Q.folderColorFor(folder, chosen, prefs.paletteSeed) : null
+            };
+        });
+        S.graph.setData(nodes, subset.edges, state.file);
+    }
     S.graph.setOptions({
         labels: prefs.graphLabels,
         tooltip: true,
@@ -312,6 +383,6 @@ function init() {
     };
 }
 
-export { graphStale, renderGraph, touchCanvas, ensureDrawing, newCanvasFlow, CANVAS_COLORS, toggleCanvasSnap,
+export { graphStale, renderGraph, resumeGraph, touchCanvas, ensureDrawing, newCanvasFlow, CANVAS_COLORS, toggleCanvasSnap,
     toggleGraphLabels, toggleGraphUnresolved, toggleFolderColors, shufflePalette, chipButton, openFromTable,
     database, renderTable, invalidateMeta, todayIso, board, renderBoard, moveTask, setup, init };

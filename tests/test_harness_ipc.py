@@ -105,6 +105,24 @@ class HarnessIPCTest(DevServerCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"], [str(self.vault / "Beta.md")])
 
+    def test_vault_index_can_drop_the_link_table_and_graph_edges_stand_alone(self):
+        # B134 stage 2: the page's refreshes carry no edges and no backlinks -
+        # the graph fetches its edges on demand, the links panel its backlinks
+        # per note - while the full index stays one call away. Measured on a
+        # generated 1198-note vault, those two shares are 46% of the payload.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        full = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        slim = self.invoke("vault_index", {"root": str(self.vault), "links": False})["result"]
+        self.assertIn("edges", full)
+        self.assertIn("backlinks", full)
+        self.assertNotIn("edges", slim)
+        self.assertNotIn("backlinks", slim)
+        # The notes stay: the tree, the tabs' lists and the graph hint read them.
+        self.assertIn("nodes", slim)
+        self.assertLess(len(json.dumps(slim)), len(json.dumps(full)))
+        edges = self.invoke("graph_edges", {"root": str(self.vault)})["result"]
+        self.assertEqual(edges, full["edges"])
+
     def test_search_scores_name_matches(self):
         result = self.invoke("search_files", {"root": str(self.vault), "query": "alpha"})
         self.assertTrue(result["ok"])
