@@ -303,6 +303,19 @@ function reprefixLines(text, start, end, prefix) {
     return { text: text.slice(0, from) + next + text.slice(to), selStart: from, selEnd: from + next.length };
 }
 
+// B124: the compare dialog marks the lines a version does not share with
+// the version it is compared against. The common prefix and suffix line
+// counts: everything between them is the changed region, on both sides.
+function diffLines(a, b) {
+    const la = String(a).split('\n'), lb = String(b).split('\n');
+    let pre = 0;
+    while (pre < la.length && pre < lb.length && la[pre] === lb[pre]) pre++;
+    let suf = 0;
+    while (suf < la.length - pre && suf < lb.length - pre
+        && la[la.length - 1 - suf] === lb[lb.length - 1 - suf]) suf++;
+    return { pre, suf };
+}
+
 // Ctrl+Enter on a line: tick the box, untick it, or make the line a task.
 function toggleTaskAt(text, caret) {
     const { start, end } = lineBounds(text, caret);
@@ -1184,7 +1197,7 @@ function sizedCache(limit) {
 export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
     letterOf, digitOf,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
-    indentLines, outdentLines, continueList, reprefixLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
+    indentLines, outdentLines, continueList, reprefixLines, diffLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
     graphSubset, taskFilter, groupTasks, matchLines, hslHex, luminance, folderHash, normalizeColor,
     folderColorFor, folderList, THEMES, isTheme, nextTheme, graphPalette, canvasPalette,

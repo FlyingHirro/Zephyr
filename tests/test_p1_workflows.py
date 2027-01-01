@@ -825,5 +825,42 @@ class ListAndFormatKeysBehave(BrowserHarness):
         self.run_page({"Alpha.md": b"# Alpha\n"}, body)
 
 
+class CompareDialogStaysReachable(BrowserHarness):
+    """B124: the conflict comparison is taller than the window: it must
+    scroll inside, mark what differs between the versions, and leave Back
+    reachable by mouse."""
+
+    LONG = "".join(f"line {k}\n" for k in range(40))
+
+    def test_the_compare_dialog_scrolls_marks_and_returns(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.keyboard.press("Control+Shift+M")     # autosave off
+            page.fill("#editor", self.LONG)
+            (root / "Alpha.md").write_text(self.LONG.replace("line 5\n", "line five\n", 1),
+                                           encoding="utf-8")
+            page.keyboard.press("Control+s")
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+            page.locator("#modal button", has_text="Compare").click()
+            expect(page.locator("#modal-title")).to_have_text("Three versions of this file")
+            # The dialog is taller than the window: it must scroll inside.
+            moved = page.locator("#modal").evaluate(
+                "(e) => { e.scrollTop = 99999; const ok = e.scrollTop > 0; e.scrollTop = 0; return ok; }")
+            self.assertTrue(moved, "the tall compare dialog cannot be scrolled")
+            # Each pane scrolls its own long text.
+            pane = page.locator(".compare-text").first
+            self.assertGreater(pane.evaluate("(e) => e.scrollHeight"),
+                               pane.evaluate("(e) => e.clientHeight"),
+                               "a pane does not scroll its text")
+            # What differs between the draft and the disk is marked.
+            self.assertGreater(page.locator("#modal .cmp-diff").count(), 0,
+                               "nothing marks what differs")
+            # Back is reachable: clicking it returns to the dialog.
+            page.locator("#modal button", has_text="Back").click()
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+
 if __name__ == "__main__":
     unittest.main()
