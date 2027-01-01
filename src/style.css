@@ -494,6 +494,11 @@ body.writing #editor-host { opacity: 0.86; }
 #preview h3 { font-size: 1.15em; margin: 1em 0 0.35em; }
 #preview h4, #preview h5, #preview h6 { font-size: 1em; margin: 0.9em 0 0.35em; color: var(--muted); }
 #preview p { margin: 0.7em 0; line-height: 1.8; }
+
+/* B138: footnotes - the reference sup and the collected section. */
+.fnref a { text-decoration: none; }
+.footnotes { margin-top: 1.2em; border-top: 1px solid var(--line-soft); padding-top: 0.4em; font-size: 0.92em; }
+.fnback { text-decoration: none; }
 #preview ul, #preview ol { margin: 0.6em 0 0.6em 1.4em; line-height: 1.8; }
 #preview li { margin: 0.3em 0; }
 #preview code {

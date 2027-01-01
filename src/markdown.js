@@ -774,6 +774,34 @@ function calendar(tasks, today, code) {
 const REF_DEF = /^ {0,3}\[([^\]^][^\]]*)\]:[ \t]*(<[^>]*>|\S+)(?:[ \t]+("[^"]*"|'[^']*'|\([^)]*\)))?[ \t]*$/;
 const refKey = (label) => label.trim().replace(/\s+/g, ' ').toLowerCase();
 let refs = new Map();
+// B138: footnote definitions, and the first reference of each so the
+// definition's backlink has somewhere to point. Both are per document: the
+// top-level parse resets them, and a nested call must not re-collect.
+let footnotes = new Map();
+let fnSeen = new Map();
+
+// `[^1]: text` defines a footnote. Single-line definitions: the reference
+// links to it and the definition collects at the end of the note.
+const FOOT_DEF = /^ {0,3}\[\^([^\]]+)\]:[ \t]*(.*)$/;
+function collectFootnotes(lines) {
+    const found = new Map();
+    for (let i = 0; i < lines.length; i++) {
+        const fence = Q.fenceOpen(lines[i]);
+        if (fence) {
+            i++;
+            while (i < lines.length && !Q.fenceCloses(lines[i], fence)) i++;
+            continue;
+        }
+        const m = FOOT_DEF.exec(lines[i]);
+        if (!m) continue;
+        // Keyed the way parseInline sees the label: escaped, then slugged.
+        const id = slug(esc(m[1].trim()));
+        if (!id || found.has(id)) continue;
+        found.set(id, { id, text: m[2].trim() });
+    }
+    return found;
+}
+const isFootDef = (line) => FOOT_DEF.test(line);
 
 function collectRefs(lines) {
     const found = new Map();
@@ -800,6 +828,17 @@ const isRefDef = (line) => {
     const m = REF_DEF.exec(line);
     return !!m && refs.has(refKey(esc(m[1])));
 };
+
+// A line ending inside an unclosed construct: an open `[`, or an odd run of
+// `**` or of single `*` (B138). Code spans are not consulted here - the
+// heuristic may merge a line whose asterisk sits inside backticks, which
+// changes a break into a space and nothing else.
+function wrapsBreak(t) {
+    if (/\[[^\]]*$/.test(t)) return true;
+    const dbl = (t.match(/\*\*/g) || []).length;
+    const stars = (t.match(/\*/g) || []).length;
+    return dbl % 2 === 1 || (stars - 2 * dbl) % 2 === 1;
+}
 
 function parseInline(text) {
     const stash = [];
@@ -848,6 +887,16 @@ function parseInline(text) {
         return `<a class="wikilink" data-note="${hold(target)}"${id ? ` data-anchor="${id}"` : ''}>${alias || raw}</a>`;
     });
 
+    // B138: a footnote reference - [^1], [^note 1] - links to the collected
+    // definition; one without a definition stays text. The first reference
+    // carries the id the definition's backlink points at.
+    s = s.replace(/\[\^([^\]\s]+(?:\s[^\]\s]+)*)\]/g, (whole, label) => {
+        const id = slug(label.trim());
+        if (!footnotes.has(id)) return whole;
+        const first = !fnSeen.has(id);
+        fnSeen.set(id, true);
+        return `<sup class="fnref"${first ? ` id="fnref-${id}"` : ''}><a href="#fn-${id}">${label}</a></sup>`;
+    });
     s = s.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
     s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/__(.+?)__/g, '<strong>$1</strong>');
@@ -917,8 +966,8 @@ function parseInline(text) {
 function listItem(line) {
     const m = /^([ \t]*)([-*+]|\d{1,9}[.)])( +|$)(.*)$/.exec(line);
     if (!m) return null;
-    // `---` and `***` are rules, not items.
-    if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) return null;
+    // `---`, `***`, `* * *` and `- - -` are rules, not items.
+    if (/^(?:-{3,}|_{3,}|\*{3,})$/.test(line.trim().replace(/[ \t]/g, ''))) return null;
     const indent = expandTabs(m[1]).length;
     const gap = m[3].length > 4 ? 1 : Math.max(m[3].length, 1);
     return {
@@ -1056,7 +1105,11 @@ function parseMarkdown(md, used, offset, nested) {
     const lines = md.split('\n');
     let html = '';
     let i = 0;
-    if (!nested) refs = collectRefs(lines);
+    if (!nested) {
+        refs = collectRefs(lines);
+        footnotes = collectFootnotes(lines);
+        fnSeen = new Map();
+    }
 
     // Frontmatter as chips; tags become clickable tag chips.
     const block = nested ? null : frontmatter(lines);
@@ -1175,24 +1228,51 @@ function parseMarkdown(md, used, offset, nested) {
             continue;
         }
 
-        // Tables
-        if (line.trim().startsWith('|') && line.includes('|')) {
-            if (/^\|[\s\-:|]+\|$/.test(line.trim())) {
+        // Tables: the header row and its delimiter row, with or without the
+        // outer pipes (B138: a table written without them showed as plain
+        // text). A pipe-less header only starts a table when the delimiter
+        // row follows; inside a table, any line with a pipe is a row - and a
+        // dash-only row past the header is a row, not a second delimiter
+        // (B136: those vanished).
+        if (line.includes('|')) {
+            const t = line.trim();
+            const delim = /^[\s\-:|]+$/.test(t) && t.includes('-');
+            const alignOf = (row) => tableCells(row).map((c) => (/^:-+:$/.test(c) ? 'center'
+                : /^:-+$/.test(c) ? 'left' : /^-+:$/.test(c) ? 'right' : ''));
+            if (delim && tableRows.length <= 1 && (inTable || t.startsWith('|'))) {
                 // The delimiter row: `:--` left, `:-:` centre, `--:` right.
-                tableAlign = tableCells(line).map((c) => (/^:-+:$/.test(c) ? 'center'
-                    : /^:-+$/.test(c) ? 'left' : /^-+:$/.test(c) ? 'right' : ''));
+                tableAlign = alignOf(t);
                 i++;
                 continue;
             }
-            inTable = true;
-            tableRows.push(line);
-            i++;
-            continue;
+            if (delim && tableRows.length >= 2) {
+                tableRows.push(line);   // a dash-only data row
+                i++;
+                continue;
+            }
+            if (inTable) {
+                tableRows.push(line);
+                i++;
+                continue;
+            }
+            const nxt = (lines[i + 1] || '').trim();
+            const nxtDelim = /^[\s\-:|]+$/.test(nxt) && nxt.includes('-');
+            if (t.startsWith('|') || (nxtDelim && nxt.includes('|'))) {
+                // A header row. Pipe-less headers need their delimiter below;
+                // pipe-bounded ones start as before, delimiter or not.
+                if (nxtDelim) tableAlign = alignOf(nxt);
+                inTable = true;
+                tableRows = [line];
+                i += nxtDelim ? 2 : 1;
+                continue;
+            }
+            // A pipe-less line with no delimiter below: prose, not a table.
         }
         closeTable();
 
-        // Reference definitions render as nothing.
-        if (isRefDef(line)) { i++; continue; }
+        // Reference definitions render as nothing; a footnote definition
+        // collects into the note's footnote section (B138).
+        if (isRefDef(line) || isFootDef(line)) { i++; continue; }
 
         // Headings
         const h = line.match(/^(#{1,6})\s+(.+)$/);
@@ -1202,8 +1282,10 @@ function parseMarkdown(md, used, offset, nested) {
             continue;
         }
 
-        // Rules
-        if (/^(-{3,}|_{3,}|\*{3,})$/.test(line.trim())) {
+        // Rules: three or more -, _ or *, optionally spaced apart - `* * *`,
+        // `- - -` and cron-style `* * * * *` are rules, not lists (B136: the
+        // stars vanished into nested emphasis).
+        if (/^(?:-{3,}|_{3,}|\*{3,})$/.test(line.trim().replace(/[ \t]/g, ''))) {
             html += '<hr />';
             i++;
             continue;
@@ -1232,6 +1314,16 @@ function parseMarkdown(md, used, offset, nested) {
             const under = /^ {0,3}(=+|-+)[ \t]*$/.exec(lines[i]);
             if (under) { setext = under[1][0] === '=' ? 1 : 2; i++; break; }
             if (isRefDef(lines[i])) break;
+            // B138: a construct that wraps the line break - a link whose
+            // brackets are open, emphasis whose markers are unpaired - is one
+            // piece; the lines merge so the inline pass sees it whole. GFM
+            // renders a soft break inside a construct as a space anyway.
+            const prev = para[para.length - 1];
+            if (wrapsBreak(prev)) {
+                para[para.length - 1] = prev + ' ' + lines[i];
+                i++;
+                continue;
+            }
             para.push(lines[i]);
             i++;
         }
@@ -1244,6 +1336,14 @@ function parseMarkdown(md, used, offset, nested) {
     }
 
     closeTable();
+    // B138: the footnote section, once per document, at the end.
+    if (!nested && footnotes.size) {
+        const items = [...footnotes.values()].map((f) =>
+            `<li id="fn-${f.id}">${parseInline(f.text)}`
+            + (fnSeen.has(f.id) ? ` <a href="#fnref-${f.id}" class="fnback">↩</a>` : '')
+            + '</li>').join('');
+        html += `<section class="footnotes"><ol>${items}</ol></section>`;
+    }
     return html;
 }
 

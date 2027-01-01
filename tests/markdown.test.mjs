@@ -381,3 +381,29 @@ check('B136: a readable mermaid diagram still renders', M.parse(mmGood).includes
 check('B138: a bare URL becomes a link', M.parse('see https://example.com now').includes('<a href="https://example.com">https://example.com</a>'), M.parse('see https://example.com now'));
 check('B138: trailing punctuation is not part of the link', M.parse('go to https://example.com.').includes('<a href="https://example.com">https://example.com</a>.'), M.parse('go to https://example.com.'));
 check('B138: an explicit link is not doubled', M.parse('[x](https://example.com)') === '<p><a href="https://example.com">x</a></p>', M.parse('[x](https://example.com)'));
+
+// B136 (the rest): star and dash lines with spaces are rules, as CommonMark
+// says - `* * *`, `- - -` and cron-style `* * * * *` are horizontal rules,
+// not lists whose stars vanish into nested emphasis.
+check('B136: spaced stars are a rule', M.parse('* * *') === '<hr />', M.parse('* * *'));
+check('B136: cron-style stars are a rule', M.parse('* * * * *') === '<hr />', M.parse('* * * * *'));
+check('B136: spaced dashes are a rule', M.parse('- - -') === '<hr />', M.parse('- - -'));
+check('B136: a rule interrupts a paragraph', M.parse('text\n* * *\nafter') === '<p>text</p><hr /><p>after</p>', M.parse('text\n* * *\nafter'));
+check('B136: a plain star list still is one', M.parse('* one\n* two').includes('<li>one</li>'), M.parse('* one\n* two'));
+// B136: a dash-only row past the header is a row, not a second delimiter.
+check('B136: a dash-only data row survives', M.parse('| a | b |\n| --- | --- |\n| 1 | 2 |\n| - | - |').includes('<td>-</td>'), M.parse('| a | b |\n| --- | --- |\n| 1 | 2 |\n| - | - |'));
+// B138: a table without outer pipes is a table - the header above the
+// delimiter row, the rows below it.
+check('B138: a pipe-less table renders', M.parse('Name | Age\n--- | ---\nBob | 30') === '<table><tr><th>Name</th><th>Age</th></tr><tr><td>Bob</td><td>30</td></tr></table>', M.parse('Name | Age\n--- | ---\nBob | 30'));
+check('B138: pipe-less alignment reads', M.parse('a | b\n:--- | ---:\nx | y').includes('text-align:left') && M.parse('a | b\n:--- | ---:\nx | y').includes('text-align:right'), M.parse('a | b\n:--- | ---:\nx | y'));
+check('B138: prose with a pipe is not a table', !M.parse('a | b\nc | d').includes('<table'), M.parse('a | b\nc | d'));
+// B138: emphasis and links that wrap the line break are one construct.
+check('B138: bold wrapping the line break', M.parse('**whole\nline bold** end') === '<p><strong>whole line bold</strong> end</p>', M.parse('**whole\nline bold** end'));
+check('B138: emphasis wrapping the line break', M.parse('*whole\nline em* end') === '<p><em>whole line em</em> end</p>', M.parse('*whole\nline em* end'));
+check('B138: a link that wraps', M.parse('See [long link\ntext](Alpha.md) here.') === '<p>See <a href="Alpha.md">long link text</a> here.</p>', M.parse('See [long link\ntext](Alpha.md) here.'));
+// B138: footnotes - the reference links, the definition collects at the end.
+const fnOut = M.parse('See [^1].\n\n[^1]: the note.');
+check('B138: a footnote reference links', fnOut.includes('<sup') && fnOut.includes('href="#fn-1"'), fnOut);
+check('B138: the definition collects', fnOut.includes('id="fn-1"') && fnOut.includes('the note'), fnOut);
+check('B138: the definition line is not shown as text', !fnOut.includes('[^1]:'), fnOut);
+check('B138: an undefined footnote stays text', M.parse('See [^9].').includes('[^9]'), M.parse('See [^9].'));
