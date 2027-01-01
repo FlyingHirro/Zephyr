@@ -712,7 +712,26 @@ pub fn index_for(root: &Path, state: &Store, force: bool) -> Result<Arc<VaultInd
                         .as_ref()
                         .is_some_and(|(folder, since)| folder.as_path() == root && hit.scan_started_ms > *since);
                     if watched || is_fresh(root, &next) {
-                        return store_index(state, next);
+                        // B134 stage 3: record what the patch changed, so the
+                        // next vault_index_delta can carry the changes instead
+                        // of the vault. The transition is recorded only when
+                        // this index is the one the cache now holds: a race it
+                        // resolved the other way leaves no chain, and a page
+                        // without a chain gets the full index - always correct.
+                        let next = Arc::new(next);
+                        let delta = crate::delta::diff(&hit, &next);
+                        store_index(state, next.clone())?;
+                        let held = state.cache.lock().map_err(|e| e.to_string())?.clone();
+                        if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, &next)) {
+                            if let Ok(mut log) = state.delta_log.lock() {
+                                log.push(delta);
+                                if log.len() > crate::delta::LOG_MAX {
+                                    let drain = log.len() - crate::delta::LOG_MAX;
+                                    log.drain(..drain);
+                                }
+                            }
+                        }
+                        return Ok(next);
                     }
                 }
             }
@@ -722,13 +741,13 @@ pub fn index_for(root: &Path, state: &Store, force: bool) -> Result<Arc<VaultInd
     // counter past this value, so the index it produces is already stale and the
     // next request builds again. Nothing is ever "cleared".
     let generation = state.changes.current();
-    store_index(state, build_index_at(root, generation))
+    store_index(state, Arc::new(build_index_at(root, generation)))
 }
 
 /// Cache a new index (unless a newer one got there first) and drop the change
-/// log entries it has taken in.
-fn store_index(state: &Store, index: VaultIndex) -> Result<Arc<VaultIndex>, String> {
-    let index = Arc::new(index);
+/// log entries it has taken in. The caller keeps the Arc: B134 stage 3 records
+/// a transition only when this very index is the one the cache now holds.
+fn store_index(state: &Store, index: Arc<VaultIndex>) -> Result<Arc<VaultIndex>, String> {
     let mut slot = state.cache.lock().map_err(|e| e.to_string())?;
     keep_newest(&mut slot, index.clone());
     if let Some(held) = slot.as_ref() {

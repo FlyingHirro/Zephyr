@@ -20,6 +20,7 @@ use walkdir::WalkDir;
 
 pub mod changes;
 pub mod cli;
+pub mod delta;
 pub mod frontmatter;
 pub mod incremental;
 pub mod index;
@@ -66,6 +67,11 @@ pub struct Store {
     /// Every Zephyr write goes through this gate, so two saves of one file cannot
     /// interleave and a version check cannot be undercut by a concurrent write.
     pub gate: Mutex<()>,
+    /// B134 stage 3: the last few index transitions (see delta.rs), so a
+    /// refresh can carry the changes since the page's generation instead of
+    /// the whole vault. A page further behind than the log gets the full
+    /// index, which is always correct.
+    pub delta_log: Mutex<Vec<delta::IndexDelta>>,
     /// Counter for temporary-file names, so two saves never share one.
     pub tmp: AtomicU64,
 }
@@ -156,7 +162,7 @@ pub struct GraphEdge {
     pub to: String,
 }
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 pub struct VaultStats {
     pub notes: usize,
     pub words: usize,

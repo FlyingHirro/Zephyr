@@ -123,6 +123,86 @@ class HarnessIPCTest(DevServerCase):
         edges = self.invoke("graph_edges", {"root": str(self.vault)})["result"]
         self.assertEqual(edges, full["edges"])
 
+    def test_vault_index_delta_carries_only_what_changed(self):
+        # B134 stage 3: a refresh asks for the changes since the generation the
+        # page holds, and gets one note's worth of delta - not the vault. The
+        # notes, their tasks and the ripple the new link makes (the ghost the
+        # link names, the degree of the note whose links changed) all travel;
+        # a note nothing touched does not.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        empty = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(empty["kind"], "delta")
+        self.assertEqual(empty["files"], [])
+        self.assertEqual(empty["removed"], [])
+        self.assertEqual(empty["nodes"], [])
+        self.assertEqual(empty["tasks"], [])
+        self.assertIsNone(empty["tags"])
+        beta = self.vault / "Beta.md"
+        self.invoke("write_file", {"path": str(beta),
+                                   "content": "# Beta\n\n[[Alpha]] [[Zeta]]\n\n- [ ] a new task\n"})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual([f["name"] for f in delta["files"]], ["Beta.md"])
+        self.assertEqual(delta["removed"], [])
+        self.assertEqual({t["file"] for t in delta["tasks"]}, {str(beta)})
+        task_texts = " ".join(t["text"] for tf in delta["tasks"] for t in tf["tasks"])
+        self.assertIn("a new task", task_texts)
+        node_ids = {n["id"] for n in delta["nodes"]}
+        self.assertIn("u:Zeta", node_ids)                    # the ghost the new link names
+        self.assertIn(str(self.vault / "Beta.md"), node_ids)  # its own links changed
+        self.assertNotIn(str(self.vault / "Alpha.md"), node_ids)  # nothing about Alpha moved
+
+    def test_vault_index_delta_chains_across_several_changes(self):
+        # Two writes land with an index request in between: the log holds one
+        # transition per patch, and the reply covers the whole chain from the
+        # page's generation to the present.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        alpha = self.vault / "Alpha.md"
+        self.invoke("write_file", {"path": str(alpha), "content": "# Alpha\n\n[[Beta]] [[Gamma]]\n"})
+        self.invoke("vault_index", {"root": str(self.vault)})
+        beta = self.vault / "Beta.md"
+        self.invoke("write_file", {"path": str(beta), "content": "# Beta\n\n[[Alpha]]\n"})
+        self.invoke("vault_index", {"root": str(self.vault)})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual({f["name"] for f in delta["files"]}, {"Alpha.md", "Beta.md"})
+
+    def test_vault_index_delta_reports_removals(self):
+        # A deleted note leaves through the delta: its path in `removed`, its
+        # node gone, and the ghost its old links name on its way.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        self.invoke("delete_file", {"path": str(self.vault / "Beta.md")})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertIn(str(self.vault / "Beta.md"), delta["removed"])
+        self.assertNotIn("Beta.md", [f["name"] for f in delta["files"]])
+        self.assertIn("u:Beta", {n["id"] for n in delta["nodes"]})  # Alpha still links to it
+
+    def test_one_notes_delta_is_a_fraction_of_a_bigger_index(self):
+        # B134's own ask: a test that counts bytes. On a vault of a hundred
+        # notes and more, one changed note's delta is a small fraction of the
+        # whole slim index - the payload a typing burst used to resend.
+        for i in range(120):
+            (self.vault / f"Note {i:03}.md").write_text(
+                f"# Note {i:03}\n\nSome words about note {i}. "
+                f"[[Note {(i + 1) % 120:03}]]\n\n- [ ] task {i}\n",
+                encoding="utf-8")
+        self.invoke("vault_index", {"root": str(self.vault)})
+        first = self.invoke("vault_index", {"root": str(self.vault)})["result"]
+        gen = first["generation"]
+        self.assertGreater(len(first["files"]), 100)
+        self.invoke("write_file", {"path": str(self.vault / "Note 042.md"),
+                                    "content": "# Note 042\n\nChanged words. "
+                                               "[[Note 043]] [[Note 044]]\n\n- [ ] task 42\n- [ ] task 42b\n"})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual(len(delta["files"]), 1)
+        ratio = len(json.dumps(delta)) / len(json.dumps(first))
+        self.assertLess(ratio, 0.05, ratio)
+
     def test_search_scores_name_matches(self):
         result = self.invoke("search_files", {"root": str(self.vault), "query": "alpha"})
         self.assertTrue(result["ok"])

@@ -246,7 +246,11 @@ class GraphStillTest(GraphCalls, BrowserHarness):
                 self.changed(page)
                 page.wait_for_timeout(700)
             self.ticks_settle(page)
-            self.assertGreaterEqual(self.calls(page).get("vault_index", 0), 3, "the refreshes happened")
+            # B134 stage 3: the refreshes ask for the changes since the page's
+            # generation - counted by either route.
+            calls = self.calls(page)
+            self.assertGreaterEqual(calls.get("vault_index", 0) + calls.get("vault_index_delta", 0), 3,
+                                    "the refreshes happened")
             self.assertEqual(self.graph_calls(page), {"graph_seed": 0, "graph_tick": 0, "graph_stop": 0})
             self.assertEqual(self.drift(settled, page.evaluate(f"{self.G}.positions()")), 0)
 
@@ -310,7 +314,10 @@ class SaveRefreshIndexTest(GraphCalls, BrowserHarness):
             detail = page.evaluate(
                 "() => window.__TAURI__.core.invoke('harness_calls',"
                 " {reset: false, detail: true})")
-            self.assertGreaterEqual(detail["calls"].get("vault_index", 0), 1,
+            # B134 stage 3: the save's refresh asks for the changes since the
+            # page's generation - counted by either route.
+            calls = detail["calls"]
+            self.assertGreaterEqual(calls.get("vault_index", 0) + calls.get("vault_index_delta", 0), 1,
                                     "the save never refreshed the index")
             self.assertEqual(detail["forced_index"], 0,
                              "the save's refresh forced a full index rebuild")
@@ -339,6 +346,28 @@ class SlimIndexTest(GraphCalls, BrowserHarness):
             self.ticks_settle(page)
             counts = self.calls(page)
             self.assertGreaterEqual(counts.get("graph_edges", 0), 1, counts)
+
+        self.run_page(self.FILES, body)
+
+    def test_a_typing_burst_carries_changes_not_the_vault(self):
+        """B134 stage 3: the save's refresh folds the change into the page's
+        copy of the index instead of resending it - counted, not timed."""
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "# Alpha\n\n[[Beta]] [[Hub]]\n")
+            self.calls(page, reset=True)
+            page.click("#editor")
+            page.keyboard.press("Control+End")
+            page.keyboard.type(" See [[Zeta]]")
+            expect(self.badge(page)).to_contain_text("Saved")
+            # The merged index feeds the stats: the vault already carries one
+            # unresolved link (Gamma's [[Missing]]), so the new [[Zeta]] makes
+            # two - and "2 unresolved" is text only the merged index renders.
+            # The expect waits for the refresh to land and render.
+            expect(page.locator("#stat-index")).to_contain_text("2 unresolved")
+            counts = self.calls(page)
+            self.assertGreaterEqual(counts.get("vault_index_delta", 0), 1, counts)
+            self.assertEqual(counts.get("vault_index", 0), 0, counts)
 
         self.run_page(self.FILES, body)
 
