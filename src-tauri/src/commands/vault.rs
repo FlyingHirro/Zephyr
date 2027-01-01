@@ -124,14 +124,27 @@ pub fn search_files(root: String, query: String, state: tauri::State<'_, AppStat
 pub fn vault_index(
     root: String,
     force: Option<bool>,
+    links: Option<bool>,
     state: tauri::State<'_, AppState>,
-) -> Result<Arc<VaultIndex>, String> {
+) -> Result<serde_json::Value, String> {
     let path = vault_path(&state, &root)?;
     let path = path.as_path();
     if !path.is_dir() {
         return Err(format!("Not a directory: {root}"));
     }
-    index_for(path, &state.store, force.unwrap_or(false))
+    let index = index_for(path, &state.store, force.unwrap_or(false))?;
+    let mut value = serde_json::to_value(&*index).map_err(|e| e.to_string())?;
+    // B134 stage 2: the page's refreshes ask without the graph's edges and
+    // the backlinks table - 46% of the payload on a measured 1198-note
+    // vault - and fetch what they need per note (get_backlinks) or on
+    // demand (graph_edges). The full index stays one call away.
+    if links == Some(false) {
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("edges");
+            obj.remove("backlinks");
+        }
+    }
+    Ok(value)
 }
 
 #[tauri::command(async)]

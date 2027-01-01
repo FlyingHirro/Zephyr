@@ -318,6 +318,31 @@ class SaveRefreshIndexTest(GraphCalls, BrowserHarness):
         self.run_page(self.FILES, body)
 
 
+class SlimIndexTest(GraphCalls, BrowserHarness):
+    """B134 stage 2: the refresh carries no edges and no backlinks. The graph
+    fetches its edges when it opens; the links panel its backlinks per note -
+    both counted here, so the check does not depend on the machine's speed."""
+
+    FILES = LINKED
+
+    def test_graph_and_panel_fetch_what_the_refresh_no_longer_carries(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.expect_text(page, "# Alpha\n\n[[Beta]] [[Hub]]\n")
+            # Alpha has two backlinks: Hub and Delta link to it. The panel
+            # fills from the per-note command now.
+            expect(page.locator("#backlinks-list .link-item")).to_have_count(2)
+            # The graph fetches its edges when it opens.
+            self.calls(page, reset=True)
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            self.ticks_settle(page)
+            counts = self.calls(page)
+            self.assertGreaterEqual(counts.get("graph_edges", 0), 1, counts)
+
+        self.run_page(self.FILES, body)
+
+
 class PreviewImageTest(BrowserHarness):
     """Found by the P2.2 benchmark: on Linux and macOS no image in a preview ever
     loaded (the absolute path lost its leading slash), a folder with a space in

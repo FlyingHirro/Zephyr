@@ -171,6 +171,7 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         save_attachment,
         read_asset,
         graph_seed,
+        graph_edges,
         graph_tick,
         graph_stop,
         watch_vault
