@@ -5,6 +5,7 @@ removed in 70f5ffb; see git history). Shares the throwaway-vault harness of test
 
 Run: python tests/test_p1_workflows.py   (or: python -m unittest discover -s tests)
 """
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -932,6 +933,34 @@ class DateMovesAnnounceAndUndo(BrowserHarness):
                           "Undo did not restore the date")
 
         self.run_page(self.FILES, body)
+
+
+class WebLinkBoardsOpen(BrowserHarness):
+    """B139: a standard web-link card used to stop the whole board from
+    opening. A board with url links opens editable now, and a board Zephyr
+    cannot write safely opens read-only instead of being refused."""
+
+    WEB = json.dumps({"nodes": [
+        {"id": "a", "type": "link", "url": "https://example.com",
+         "x": 0, "y": 0, "width": 200, "height": 60, "text": "web"},
+        {"id": "b", "type": "text", "x": 300, "y": 0, "width": 200, "height": 60, "text": "note"},
+    ], "edges": [{"id": "e1", "fromNode": "a", "toNode": "b"}]}).encode("utf-8")
+
+    BROKEN = json.dumps({"nodes": [
+        {"id": "a", "type": "text", "x": 0, "y": 0, "width": 200, "height": 60, "text": "a"},
+        {"id": "c", "type": "link", "x": 300, "y": 0, "width": 200, "height": 60},
+    ], "edges": [{"id": "e1", "fromNode": "a", "toNode": "ghost"}]}).encode("utf-8")
+
+    def test_a_url_link_board_opens_and_a_broken_one_opens_read_only(self):
+        def body(page, root, expect):
+            self.jump(page, "Web")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            expect(self.badge(page)).not_to_have_text("read-only")
+            self.jump(page, "Broken")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            expect(self.badge(page)).to_have_text("read-only")
+
+        self.run_page({"Web.canvas": self.WEB, "Broken.canvas": self.BROKEN}, body)
 
 
 if __name__ == "__main__":

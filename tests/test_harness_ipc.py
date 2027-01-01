@@ -349,19 +349,37 @@ class HarnessIPCTest(DevServerCase):
         self.assertIn("cannot write this board", refused["error"])
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["nodes"][0]["type"], "sticky")
 
-    def test_canvas_rejects_duplicate_ids_dangling_edges_and_junk(self):
+    def test_a_broken_board_opens_read_only_and_junk_is_still_refused(self):
+        # B139/D11: structural damage opens read-only with its problems named;
+        # only a file that cannot be parsed or is oversized stays a hard error.
         dup = self.vault / "dup.canvas"
         dup.write_text(json.dumps({"nodes": [{"id": "a"}, {"id": "a"}]}), encoding="utf-8")
-        self.assertIn("Duplicate canvas node id", self.invoke("read_canvas", {"path": str(dup)})["error"])
+        read = self.invoke("read_canvas", {"path": str(dup)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("another node already uses" in p for p in read["problems"]), read["problems"])
 
         dangling = self.vault / "dangling.canvas"
         dangling.write_text(json.dumps({"nodes": [{"id": "a"}],
                                         "edges": [{"id": "e", "fromId": "a", "toId": "ghost"}]}), encoding="utf-8")
-        self.assertIn("not on the canvas", self.invoke("read_canvas", {"path": str(dangling)})["error"])
+        read = self.invoke("read_canvas", {"path": str(dangling)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("not on the canvas" in p for p in read["problems"]), read["problems"])
 
         linkless = self.vault / "linkless.canvas"
         linkless.write_text(json.dumps({"nodes": [{"id": "a", "type": "link", "link": "  "}]}), encoding="utf-8")
-        self.assertIn("has no target", self.invoke("read_canvas", {"path": str(linkless)})["error"])
+        read = self.invoke("read_canvas", {"path": str(linkless)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("has no target" in p for p in read["problems"]), read["problems"])
+
+        # B139: the standard web-link card - `url`, not Zephyr's own `link` -
+        # opens clean, which is the whole point of the fix.
+        web = self.vault / "web.canvas"
+        web.write_text(json.dumps({"nodes": [
+            {"id": "a", "type": "link", "url": "https://example.com",
+             "x": 0, "y": 0, "width": 200, "height": 60}]}), encoding="utf-8")
+        read = self.invoke("read_canvas", {"path": str(web)})["result"]
+        self.assertFalse(read["read_only"], read["problems"])
+        self.assertEqual(read["doc"]["nodes"][0]["url"], "https://example.com")
 
         junk = self.vault / "junk.canvas"
         junk.write_text("not json at all", encoding="utf-8")
