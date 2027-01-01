@@ -216,6 +216,27 @@ fn a_web_link_board_opens_and_zephyr_writes_it_back() {
 }
 
 #[test]
+fn a_new_edge_is_spelled_the_spec_way_on_disk() {
+    // B140: an edge Zephyr draws carries fromNode/toNode - the JSON Canvas
+    // spelling - while a file's own spelling round-trips untouched.
+    let doc: CanvasDoc = serde_json::from_str(
+        r#"{"nodes":[{"id":"a","type":"text","x":0,"y":0,"width":80,"height":40},{"id":"b","type":"text","x":100,"y":0,"width":80,"height":40}],"edges":[{"id":"e1","fromId":"a","toId":"b"}]}"#,
+    ).unwrap();
+    let json = serialize_canvas(&doc).unwrap();
+    assert!(json.contains("\"fromId\": \"a\""), "the file's own spelling changed: {json}");
+    assert!(!json.contains("fromNode"), "{json}");
+    let mut spec = doc.clone();
+    let e = &mut spec.edges[0];
+    e.from_id = None;
+    e.to_id = None;
+    e.from_node = Some("a".to_string());
+    e.to_node = Some("b".to_string());
+    let json = serialize_canvas(&spec).unwrap();
+    assert!(json.contains("\"fromNode\": \"a\""), "{json}");
+    assert!(!json.contains("fromId"), "{json}");
+}
+
+#[test]
 fn list_canvas_finds_canvas_files_and_skips_junk_dirs() {
     let root = temp_vault("canvas-list");
     write(&root.join("Board.canvas"), r#"{"nodes":[],"edges":[]}"#);
