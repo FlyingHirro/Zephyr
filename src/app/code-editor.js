@@ -21,6 +21,40 @@ import * as Q from '../qol.js';
 // app announces its edits with dispatchEvent(new Event('input')), as before.
 const fromApp = CM.Annotation.define();
 
+// B119: find marks every match of the query as a decoration, so the matches
+// stay marked whether or not the view has focus - a selection alone is not
+// drawn while the find box holds the focus. The query rides in an effect; the
+// set is recomputed when the query or the document changes, never on plain
+// selection moves, and it uses the same offsets the bar counts with
+// (Q.findMatches), so the two can never disagree.
+const findQuery = CM.StateEffect.define();
+const findMark = CM.Decoration.mark({ class: 'cm-find-match' });
+const findField = CM.StateField.define({
+    create: () => ({ query: null, set: CM.Decoration.none }),
+    update(value, tr) {
+        let query = value.query;
+        let dirty = false;
+        for (const e of tr.effects) {
+            if (!e.is(findQuery)) continue;
+            const q = e.value;
+            if (!query || query.text !== q.text || query.caseSensitive !== q.caseSensitive) {
+                query = q;
+                dirty = true;
+            }
+        }
+        if (tr.docChanged) dirty = true;
+        if (!query || !query.text) return { query, set: CM.Decoration.none };
+        if (!dirty) return value;
+        const hits = Q.findMatches(tr.state.doc.toString(), query.text,
+            { caseSensitive: !!query.caseSensitive });
+        const set = hits.length
+            ? CM.Decoration.set(hits.map((h) => findMark.range(h.start, h.end)), true)
+            : CM.Decoration.none;
+        return { query, set };
+    },
+    provide: (f) => CM.EditorView.decorations.from(f, (v) => v.set),
+});
+
 const markdownStyle = CM.HighlightStyle.define([
     { tag: CM.tags.heading, class: 'md-heading' },
     { tag: CM.tags.strong, class: 'md-strong' },
@@ -131,6 +165,7 @@ class TextEditor {
                 CM.keymap.of(editorKeys),
                 new CM.LanguageSupport(markdown, [sectionFold]),
                 CM.syntaxHighlighting(markdownStyle),
+                findField,
                 CM.codeFolding({ placeholderText: '…' }),
                 CM.foldGutter(),
                 CM.EditorView.lineWrapping,
@@ -261,6 +296,12 @@ class TextEditor {
         if (this.flags[name] === on) return;
         this.flags[name] = on;
         this.view.dispatch({ effects: this.access.reconfigure(this.accessRules()) });
+    }
+
+    /** B119: the query the find decorations mark; empty text clears the marks.
+     * @param {string} text @param {boolean} caseSensitive */
+    setFindQuery(text, caseSensitive) {
+        this.view.dispatch({ effects: findQuery.of({ text: String(text || ''), caseSensitive: !!caseSensitive }) });
     }
 
     focus() { this.view.focus(); }

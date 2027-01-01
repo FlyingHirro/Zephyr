@@ -13,6 +13,47 @@ import unittest
 from test_note_switch import BrowserHarness
 
 
+class FindHighlightTest(BrowserHarness):
+    """B119: find marks its matches in the editor itself - a selection alone
+    is not drawn while the find box holds the focus."""
+
+    FILES = {"Alpha.md": b"one small cat two\ncat nap cat\n"}
+
+    def test_matches_are_marked_while_the_find_box_holds_focus(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.act(page, "toggle-find")
+            page.fill("#find-input", "cat")
+            # The bar re-runs its search on a 120 ms debounce; let it land.
+            page.wait_for_timeout(300)
+            # The focus is in the find box, exactly the state the review found
+            # nothing marked in.
+            self.assertEqual(page.evaluate("document.activeElement.id"), "find-input")
+            expect(page.locator("#editor .cm-find-match")).to_have_count(3)
+            # The count still agrees with what is marked.
+            self.assertEqual(page.locator("#find-count").inner_text(), "1 / 3")
+
+        self.run_page(self.FILES, body)
+
+    def test_the_marks_follow_the_text_and_leave_with_the_bar(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.act(page, "toggle-find")
+            page.fill("#find-input", "cat")
+            page.wait_for_timeout(300)
+            expect(page.locator("#editor .cm-find-match")).to_have_count(3)
+            # Typing in the editor re-runs the marks against the new text.
+            page.click("#editor")
+            page.keyboard.press("Control+End")
+            page.keyboard.type(" cat")
+            expect(page.locator("#editor .cm-find-match")).to_have_count(4)
+            # Closing the bar clears every mark.
+            page.keyboard.press("Escape")
+            expect(page.locator("#editor .cm-find-match")).to_have_count(0)
+
+        self.run_page(self.FILES, body)
+
+
 class FindReplaceTest(BrowserHarness):
     FILES = {"Alpha.md": b"one small cat two\n"}
 
