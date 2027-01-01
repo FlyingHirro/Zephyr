@@ -221,8 +221,61 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
     } else {
         mark_path_changed(&state.store.changes, &src);
         mark_path_changed(&state.store.changes, &target);
+        // B147: a note's images live beside it and its links resolve against
+        // the note - carry copies of the ones it references along.
+        copy_note_attachments(&src, &target);
     }
     Ok(target.to_string_lossy().to_string())
+}
+
+/// B147: a note's pasted images live in `.attachments/` beside it and its
+/// links resolve against the note, so a move to another folder used to leave
+/// "Cannot read .attachments/..." behind. The referenced images are copied
+/// along so the note keeps reading them; the originals stay, because notes in
+/// the old folder may link to them too. A folder move needs none of this: its
+/// `.attachments/` moves with the folder.
+fn copy_note_attachments(old: &Path, new: &Path) {
+    let (Some(old_dir), Some(new_dir)) = (old.parent(), new.parent()) else {
+        return;
+    };
+    if old_dir == new_dir {
+        return; // a rename in place keeps its folder - the links still resolve
+    }
+    let Ok(content) = fs::read_to_string(new) else {
+        return;
+    };
+    let src_att = old_dir.join(ATTACHMENT_DIR);
+    let dst_att = new_dir.join(ATTACHMENT_DIR);
+    for name in attachment_refs(&content) {
+        let from = src_att.join(&name);
+        if !from.is_file() || dst_att.join(&name).exists() {
+            continue;
+        }
+        if fs::create_dir_all(&dst_att).is_err() {
+            return;
+        }
+        let _ = fs::copy(&from, dst_att.join(&name));
+    }
+}
+
+/// The `.attachments/<name>` tokens a note's text references: the paste and
+/// drop flows link them relative to the note, and a token ends at the first
+/// character that cannot be part of a file name.
+fn attachment_refs(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(at) = rest.find(".attachments/") {
+        let tail = &rest[at + ".attachments/".len()..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '`' | '(' | '<' | '>' | '\\' | '|'))
+            .unwrap_or(tail.len());
+        let name = &tail[..end];
+        if !name.is_empty() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+        rest = &tail[end..];
+    }
+    out
 }
 
 /// Two paths name one file (a case-only rename on a case-insensitive disk).
