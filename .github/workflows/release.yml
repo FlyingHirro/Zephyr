@@ -98,6 +98,14 @@ jobs:
           tag="${GITHUB_REF_NAME#v}"
           docker run --rm -e TAG="$tag" -e REPO="$GITHUB_REPOSITORY" -v "$PWD":/src -w /src \
             archlinux:latest bash -ec '
+              # The floating image drifted (v0.2.6, 2027-01-02): its keyring
+              # could no longer sign the keyring reinstall, and pacman refused
+              # to continue - "There is no secret key available to sign with".
+              # Initialise the keyring first, as the error itself suggests, and
+              # repopulate trust from the installed keyring package before
+              # syncing.
+              pacman-key --init
+              pacman-key --populate archlinux
               pacman -Sy --noconfirm archlinux-keyring
               pacman -S --noconfirm --needed base-devel sudo git curl rust \
                 webkit2gtk-4.1 gtk3 libsoup3
