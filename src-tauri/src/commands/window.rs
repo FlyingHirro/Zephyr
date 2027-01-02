@@ -10,20 +10,14 @@ pub fn close_cancel(state: tauri::State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// Closes the window once the page has resolved unsaved work. Only this path
-/// authorizes a close; every other request is deferred to the page.
+/// Closes the window once the page has resolved unsaved work. This is the
+/// page's side of the guarded close; the guard's own last resort for a page
+/// that stopped answering (B149) takes the same path through the same
+/// authorization.
 #[tauri::command]
 pub fn close_window<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    state.close_state.store(CLOSE_AUTHORIZED, Ordering::Release);
-    // The page has resolved its unsaved work, so closing is safe. Tauri hands out
-    // the windows as a map; whichever one this is, it closes.
-    let windows = app.webview_windows();
-    match windows.get("main").cloned().or_else(|| windows.values().next().cloned()) {
-        Some(window) => window.close().map_err(|e| e.to_string())?,
-        None => app.exit(0),
-    }
-    Ok(())
+    authorize_and_close(&app, &state.close_state)
 }

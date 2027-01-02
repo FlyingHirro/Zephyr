@@ -31,7 +31,7 @@ const canvas = {
     getContext: () => ctx,
     addEventListener: (type, fn) => { listeners[type] = fn; },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: W, height: H }),
-    width: 0, height: 0, style: {}, tabIndex: 0, focus() {}
+    width: 0, height: 0, style: {}, tabIndex: 0, focus() { focusCount++; }
 };
 
 globalThis.window = { devicePixelRatio: 1, addEventListener: () => {}, removeEventListener: () => {} };
@@ -60,6 +60,8 @@ globalThis.cancelAnimationFrame = (id) => {
 const GraphView = await import(new URL('../src/graph.js', import.meta.url));
 
 let opened = null;
+// B141: showing the view hands the canvas the keyboard; the fake records it.
+let focusCount = 0;
 const api = GraphView.create(canvas, (node) => { opened = node; });
 
 function fire(type, ev) {
@@ -609,7 +611,9 @@ for (const case_ of PHYSICS.cases) {
     crowded.pause();
     crowded.resume();                    // no backend here: step() runs on this canvas
     let frames = 0;
-    while (frames < 200 && rafQueue.length) { rafFlush(); frames++; }
+    // B142: the 0.99 decay runs ~390 steps to the floor, so the drain cap
+    // follows it (the loop still ends early when the layout settles).
+    while (frames < 450 && rafQueue.length) { rafFlush(); frames++; }
     crowded.pause();
 
     const inv = case_.invariants;
@@ -724,3 +728,62 @@ check('a note that leaves the graph ends the focus', api.selected() === null, JS
         JSON.stringify({ label: lab, node: now }));
     view.select(null);
 }
+
+// ---------- B141: the view fits when the layout settles ----------
+// The view used to be fitted once, before the layout spread out, and never
+// again: a settled 344-note vault showed 63 notes. The 0 key only worked
+// after the canvas was clicked, because nothing gave it the keyboard.
+
+const drain = () => { let f = 0; while (f < 500 && rafQueue.length) { rafFlush(); f++; } };
+const ring = (n) => Array.from({ length: n }, (_, i) => ({ from: `n${i}`, to: `n${(i + 1) % n}` }));
+
+const settleApi = GraphView.create(canvas, () => {});
+settleApi.setData(nodes(40), ring(40), null);
+drain();
+const sc = settleApi.camera();
+check('B141: the settled graph is framed, not zoomed into part of it',
+    settleApi.positions().every(p => {
+        const x = (p.x - sc.x) * sc.scale, y = (p.y - sc.y) * sc.scale;
+        return x >= -1 && x <= W + 1 && y >= -1 && y <= H + 1;
+    }), JSON.stringify(sc));
+
+// The camera the user moved is theirs: a wheel zoom during the settle keeps
+// its place when the layout stops.
+const keepApi = GraphView.create(canvas, () => {});
+keepApi.setData(nodes(40), ring(40), null);
+rafFlush();
+fire('wheel', { deltaY: -240, clientX: W / 2, clientY: H / 2 });
+const camZoomed = keepApi.camera();
+drain();
+const after = keepApi.camera();
+check('B141: the camera the user moved stays put through the settle',
+    after.scale === camZoomed.scale && after.x === camZoomed.x && after.y === camZoomed.y,
+    JSON.stringify({ camZoomed, after }));
+
+// The pointerdown handler focuses the canvas too, so the check is the jump
+// resume() makes: showing the view hands it the keyboard by itself.
+const focusBefore = focusCount;
+settleApi.pause();
+settleApi.resume();
+check('B141: showing the graph gives the canvas the keyboard', focusCount > focusBefore,
+    `focus calls: ${focusCount}`);
+
+// ---------- B143: an unresolved link is a ghost, not the open note ----------
+
+const ghostApi = GraphView.create(canvas, () => {});
+ghostApi.setData([
+    { id: 'u', name: 'ghost', path: '', degree: 1, unresolved: true },
+    { id: 'v', name: 'real', path: 'real.md', degree: 1, unresolved: false }
+], [{ from: 'u', to: 'v' }], null);
+drain();
+ghostApi.setActive('');            // no note open; setActive takes the raw path
+painted.length = 0;
+ghostApi.redraw();
+check('B143: with no note open an unresolved link is drawn as a ghost',
+    !painted.includes('#56cbb8') && painted.includes('rgba(240, 181, 100, 0.45)'),
+    painted.slice(0, 10).join(' '));
+ghostApi.setActive('real.md');
+painted.length = 0;
+ghostApi.redraw();
+check('B143: the open note is still drawn as active',
+    painted.includes('#56cbb8'), painted.slice(0, 10).join(' '));

@@ -153,6 +153,28 @@ class DragMoveTest(DragHelper):
         self.run_page(self.FILES, body)
 
 
+class MoveWarnsTest(DragHelper):
+    """B147: a move says what it could not fix - the notes still linking to
+    the moved file by a path that no longer resolves, left as written - the
+    same warning the rename gives. A bare name (no folder) follows the file
+    by its stem, so the link here is written as a path, like the review's."""
+
+    FILES = {"Projects/Gamma.md": b"# g\n", "Zeta.md": b"see [[Projects/Gamma]]\n",
+             "Archive/Keep.md": b"# k\n"}
+
+    def test_moving_a_note_warns_about_the_links_left_behind(self):
+        def body(page, root, expect):
+            self.drag(page, '.tree-item:has(.tree-name:text-is("Gamma"))',
+                      '.tree-dir[data-dir="Archive"]')
+            expect(page.locator("#stat-notice")).to_contain_text("still link", timeout=8000)
+            # The link is left as written: nothing outside the moved file changed.
+            self.assertEqual((root / "Zeta.md").read_text(encoding="utf-8"),
+                             "see [[Projects/Gamma]]\n")
+            self.assertTrue((root / "Archive" / "Gamma.md").is_file())
+
+        self.run_page(self.FILES, body)
+
+
 class TreeMenuTest(DragHelper):
     """One right-click menu for notes and folders; every action reuses the
     existing paths; one Escape closes it and nothing below."""
@@ -234,6 +256,65 @@ class TreeMenuTest(DragHelper):
                             f"the menu stretched to {box['width']}px — it sizes to its items, not the window")
             self.assertLess(box["x"] + box["width"], viewport["width"] - 100,
                             "the menu reaches for the window's right edge")
+
+        self.run_page(self.FILES, body)
+
+    def test_the_menu_keeps_the_keyboard_while_it_is_open(self):
+        # B148: arrow keys did nothing, Tab left the menu, and Escape then no
+        # longer closed it - the focus was gone. The menu walks with the
+        # arrows, Tab cycles inside, and Escape closes from anywhere in it.
+        def body(page, root, expect):
+            page.locator('.tree-dir[data-dir="Projects"]').click(button="right")
+            menu = page.locator(".tree-menu")
+            expect(menu).to_be_visible()
+            labels = ("New note here…", "New folder here…", "Rename…", "Move to trash")
+            expect(menu.locator(".menu-item")).to_have_count(4)
+
+            def active():
+                return page.evaluate(
+                    "document.activeElement ? document.activeElement.textContent : null")
+
+            self.assertEqual(active(), labels[0], "focus does not start on the first item")
+            page.keyboard.press("ArrowDown")
+            self.assertEqual(active(), labels[1], "ArrowDown does not walk the menu")
+            page.keyboard.press("ArrowUp")
+            page.keyboard.press("ArrowUp")
+            self.assertEqual(active(), labels[3], "ArrowUp does not wrap to the end")
+            page.keyboard.press("Tab")
+            self.assertIn(active(), labels, "Tab left the menu")
+            page.keyboard.press("Escape")
+            self.assertEqual(page.locator(".tree-menu").count(), 0,
+                             "Escape does not close the menu after a Tab")
+
+        self.run_page(self.FILES, body)
+
+
+    def test_renaming_a_folder_saves_the_open_draft_first(self):
+        """B99: a folder rename moves everything under it, and the reopen
+        closes the open session. A dirty document must be saved first — its
+        unsaved text must not die with the closed session. The probe turns
+        autosave off, so the draft is genuinely dirty when the rename starts."""
+        def body(page, root, expect):
+            self.jump(page, "Delta")
+            page.keyboard.press("Control+Shift+M")   # autosave off: the draft stays dirty
+            page.fill("#editor", "# d\n\ntyped while dirty\n")
+            page.locator('.tree-dir[data-dir="Projects"]').click(button="right")
+            menu = page.locator(".tree-menu")
+            expect(menu).to_be_visible()
+            menu.locator(".menu-item", has_text="Rename").click()
+            expect(page.locator("#modal-title")).to_have_text("Rename folder")
+            page.fill("#modal-body input", "Projects2")
+            page.click("#modal-ok")
+            # The settle-first save lands before the rename: the text is on
+            # disk under the new folder, not lost with the closed session.
+            landed = root / "Projects2" / "Delta.md"
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not landed.exists():
+                time.sleep(0.05)
+            self.assertTrue(landed.exists(), "the note moved with the folder")
+            self.assertIn("typed while dirty", landed.read_text(),
+                          "B99: the unsaved draft survived the folder rename")
+            self.assertFalse((root / "Projects").exists(), "the old folder is gone")
 
         self.run_page(self.FILES, body)
 

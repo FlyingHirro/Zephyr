@@ -62,8 +62,8 @@ pub struct CanvasNode {
 }
 
 /// An edge. Both endpoint spellings are accepted, and whichever one the file used
-/// is the one written back: `fromId`/`toId` on Zephyr's own boards, `fromNode`/
-/// `toNode` on files from other tools.
+/// is the one written back. Edges Zephyr draws new are spelled the spec way,
+/// `fromNode`/`toNode` (B140), so other tools have ends to draw.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CanvasEdge {
     #[serde(default)]
@@ -160,14 +160,15 @@ pub(crate) fn collect_canvas_files(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The id every edge ends up with: its own, trimmed, or a generated `e{i}` that no
-/// other edge already uses. Two edges with the same explicit id are refused: the
-/// board deletes and selects edges by id, so one Delete would remove both.
-pub(crate) fn edge_ids(edges: &[CanvasEdge]) -> Result<Vec<String>, String> {
+/// other edge already uses. Two edges sharing an explicit id are not refused here -
+/// inspect_canvas reports the board read-only, because the board deletes and
+/// selects edges by id and one Delete would remove both.
+pub(crate) fn edge_ids(edges: &[CanvasEdge]) -> Vec<String> {
     let mut taken = std::collections::HashSet::new();
     for e in edges {
         let id = e.id.trim();
-        if !id.is_empty() && !taken.insert(id.to_string()) {
-            return Err(format!("Duplicate canvas edge id \"{id}\""));
+        if !id.is_empty() {
+            taken.insert(id.to_string());
         }
     }
     let mut out = Vec::with_capacity(edges.len());
@@ -186,30 +187,46 @@ pub(crate) fn edge_ids(edges: &[CanvasEdge]) -> Result<Vec<String>, String> {
         taken.insert(name.clone());
         out.push(name);
     }
-    Ok(out)
+    out
 }
 
-/// What a canvas can and cannot round-trip. Structural damage is an error; anything
-/// merely unsupported is reported and opens read-only, so no edit can quietly drop
-/// a type, a field, a length or an edge shape Zephyr does not understand.
+/// What a canvas can and cannot round-trip. B139/D11: nothing here is refused -
+/// structural damage and unsupported shapes alike are reported and open the board
+/// read-only, so no edit can quietly drop a type, a field, a length or an edge
+/// shape Zephyr does not understand. Only a file that cannot be parsed at all
+/// (read_canvas_at) stays a hard error.
 pub(crate) fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), String> {
-    if doc.nodes.len() > MAX_CANVAS_NODES {
-        return Err(format!("Canvas has {} nodes (max {MAX_CANVAS_NODES})", doc.nodes.len()));
-    }
-    if doc.edges.len() > MAX_CANVAS_EDGES {
-        return Err(format!("Canvas has {} edges (max {MAX_CANVAS_EDGES})", doc.edges.len()));
-    }
-
+    // B139/D11: a board Zephyr cannot draw or write losslessly opens read-only
+    // with its problems named - it is never refused. Only a file that cannot
+    // be parsed at all, or is oversized, stays a hard error (read_canvas_at).
     let mut ids = std::collections::HashSet::new();
     let mut problems = Vec::new();
     let mut read_only = false;
-    for n in &doc.nodes {
+    if doc.nodes.len() > MAX_CANVAS_NODES {
+        read_only = true;
+        problems.push(format!(
+            "Canvas has {} nodes (max {MAX_CANVAS_NODES}), so Zephyr will not write it",
+            doc.nodes.len()
+        ));
+    }
+    if doc.edges.len() > MAX_CANVAS_EDGES {
+        read_only = true;
+        problems.push(format!(
+            "Canvas has {} edges (max {MAX_CANVAS_EDGES}), so Zephyr will not write it",
+            doc.edges.len()
+        ));
+    }
+    for (index, n) in doc.nodes.iter().enumerate() {
         let id = n.id.trim();
         if id.is_empty() {
-            return Err("Canvas node without an id".to_string());
+            read_only = true;
+            problems.push(format!("node {index} has no id, so Zephyr will not write it"));
+            continue;
         }
         if !ids.insert(id.to_string()) {
-            return Err(format!("Duplicate canvas node id \"{id}\""));
+            read_only = true;
+            problems.push(format!("node \"{id}\" has an id another node already uses"));
+            continue;
         }
         if !CANVAS_NODE_TYPES.contains(&n.kind.as_str()) {
             read_only = true;
@@ -249,32 +266,48 @@ pub(crate) fn inspect_canvas(doc: &CanvasDoc) -> Result<(Vec<String>, bool), Str
                 ));
             }
         }
-        if n.kind == "link" && n.link.as_ref().map(|l| l.trim().is_empty()).unwrap_or(true) {
-            return Err(format!("Link node \"{id}\" has no target"));
+        // B139: a link node is standard with a `url`; Zephyr's own `link`
+        // counts too. A node with neither is a problem to read around, not
+        // a refusal to open.
+        if n.kind == "link"
+            && n.link.as_ref().map(|l| l.trim().is_empty()).unwrap_or(true)
+            && n.url.as_ref().map(|u| u.trim().is_empty()).unwrap_or(true)
+        {
+            read_only = true;
+            problems.push(format!("link node \"{id}\" has no target, so Zephyr will not write it"));
         }
         if n.kind == "file"
             && n.file.as_ref().map(|f| f.trim().is_empty()).unwrap_or(true)
             && n.url.as_ref().map(|u| u.trim().is_empty()).unwrap_or(true)
         {
-            return Err(format!("File node \"{id}\" has no file or url"));
+            read_only = true;
+            problems.push(format!("file node \"{id}\" has no file or url, so Zephyr will not write it"));
         }
     }
 
-    let names = edge_ids(&doc.edges)?;
+    let names = edge_ids(&doc.edges);
+    let mut seen = std::collections::HashSet::new();
     for (i, e) in doc.edges.iter().enumerate() {
+        let id = e.id.trim();
+        if !id.is_empty() && !seen.insert(id.to_string()) {
+            // One id on two edges would put both on one Delete.
+            read_only = true;
+            problems.push(format!("edge \"{id}\" reuses an id another edge has, so Zephyr will not write it"));
+        }
         let (from, to) = edge_endpoints(e);
         if from.trim().is_empty() || to.trim().is_empty() {
-            return Err(format!("Edge \"{}\" has no endpoints", e.id.trim()));
-        }
-        if !ids.contains(from.as_str()) || !ids.contains(to.as_str()) {
-            return Err(format!("Edge \"{}\" points at a node that is not on the canvas", e.id.trim()));
+            read_only = true;
+            problems.push(format!("edge \"{}\" has no endpoints, so Zephyr will not write it", names[i]));
+        } else if !ids.contains(from.as_str()) || !ids.contains(to.as_str()) {
+            read_only = true;
+            problems.push(format!("edge \"{}\" points at a node that is not on the canvas", names[i]));
         }
         if let Some(label) = &e.label {
             if label.chars().count() > MAX_CANVAS_LABEL {
                 read_only = true;
                 problems.push(format!(
                     "edge \"{}\" has a label of {} characters (max {MAX_CANVAS_LABEL})",
-                    e.id.trim(),
+                    names[i],
                     label.chars().count()
                 ));
             }
@@ -319,7 +352,7 @@ pub(crate) fn read_canvas_at(path: String) -> Result<CanvasRead, String> {
     }
     let (problems, read_only) = inspect_canvas(&doc)?;
     // Edges without an id still need one to be selectable; the problems say it happened.
-    let names = edge_ids(&doc.edges)?;
+    let names = edge_ids(&doc.edges);
     for (e, name) in doc.edges.iter_mut().zip(names) {
         e.id = name;
     }

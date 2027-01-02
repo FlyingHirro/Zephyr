@@ -66,6 +66,84 @@ for (const c of textRules.prose) {
 check('outline line numbers count the fenced lines it skipped',
     Q.outline('~~~\n# no\n~~~\n# yes').map((h) => h.line).join() === '4');
 check('outline caps its length', Q.outline('# a\n'.repeat(300), 50).length === 50);
+// B129: a fence may open on the list marker line; the index, the outline and
+// the preview share this one rule (tests/fixtures/text-rules.json "prose").
+check('fenceOpen sees a fence behind a list marker', Q.fenceOpen('- ```py') === '```' && Q.fenceOpen('1. ~~~') === '~~~');
+check('fenceOpen still ignores prose and rules', Q.fenceOpen('- item') === null && Q.fenceOpen('---') === null && Q.fenceOpen('***') === null && Q.fenceOpen('- ```a`b') === null);
+
+// ---------- B122: key events that follow the layout ----------
+
+check('letterOf reads the character when the layout agrees', Q.letterOf({ key: 't', code: 'KeyT' }) === 't');
+check('letterOf falls back to the code on other layouts', Q.letterOf({ key: 'е', code: 'KeyT' }) === 't' && Q.letterOf({ key: 'T', code: '' }) === 't');
+check('letterOf gives up without a letter', Q.letterOf({ key: '&', code: 'Digit1' }) === '' && Q.letterOf({}) === '' && Q.letterOf(null) === '');
+check('digitOf reads the digit when the layout agrees', Q.digitOf({ key: '1', code: 'Digit1' }) === '1');
+check('digitOf falls back to the code on an AZERTY row', Q.digitOf({ key: '&', code: 'Digit2' }) === '2' && Q.digitOf({ key: '', code: 'Numpad3' }) === '3');
+check('digitOf gives up without a digit', Q.digitOf({ key: 'a', code: 'KeyQ' }) === '' && Q.digitOf({}) === '');
+
+// ---------- B125: Enter, prefixes and wraps that toggle ----------
+
+const cl1 = Q.continueList('- a\n- b', 7, 7);
+check('continueList adds the next bullet', cl1.text === '- a\n- b\n- ' && cl1.caret === 10, JSON.stringify(cl1));
+const cl2 = Q.continueList('- a\n- ', 6, 6);
+check('continueList on an empty item ends the list', cl2.text === '- a\n' && cl2.caret === 4, JSON.stringify(cl2));
+const cl3 = Q.continueList('1. a\n1. b', 9, 9);
+check('continueList counts an ordered item up', cl3.text === '1. a\n1. b\n2. ' && cl3.caret === 13, JSON.stringify(cl3));
+const cl4 = Q.continueList('1) a', 4, 4);
+check('continueList counts a paren style up', cl4.text === '1) a\n2) ' && cl4.caret === 8, JSON.stringify(cl4));
+const cl5 = Q.continueList('- [x] a', 7, 7);
+check('continueList keeps a task open', cl5.text === '- [x] a\n- [ ] ' && cl5.caret === 14, JSON.stringify(cl5));
+const cl6 = Q.continueList('  - a', 5, 5);
+check('continueList keeps the indent', cl6.text === '  - a\n  - ' && cl6.caret === 10, JSON.stringify(cl6));
+check('continueList leaves a plain line alone', Q.continueList('plain', 5, 5) === null);
+check('continueList leaves a caret before the marker alone', Q.continueList('  - x', 2, 2) === null);
+const cl7 = Q.continueList('1. [ ] a', 8, 8);
+check('continueList counts a numbered task up with its box',
+  cl7.text === '1. [ ] a\n2. [ ] ' && cl7.caret === 16, JSON.stringify(cl7));
+
+check('wrap takes markers off the text around the selection',
+    JSON.stringify(Q.wrap('say **hi**', 6, 8, '**', '**')) === JSON.stringify({ text: 'say hi', selStart: 4, selEnd: 6 }));
+const b1 = Q.wrap('say hi', 4, 6, '**', '**');
+const b2 = Q.wrap(b1.text, b1.selStart, b1.selEnd, '**', '**');
+check('wrap twice toggles back instead of stacking four stars',
+    b2.text === 'say hi' && b2.selStart === 4 && b2.selEnd === 6, JSON.stringify(b2));
+
+const rp1 = Q.reprefixLines('alpha\nbeta', 0, 10, '- ');
+check('reprefixLines prefixes every touched line', rp1.text === '- alpha\n- beta' && rp1.selStart === 0, rp1.text);
+const rp2 = Q.reprefixLines('- [ ] x\nplain', 0, 13, '- ');
+check('reprefixLines keeps a task checkbox', rp2.text === '- [ ] x\n- plain', rp2.text);
+const rp3 = Q.reprefixLines('# Head\n> q', 0, 9, '- ');
+check('reprefixLines swaps a heading or quote prefix', rp3.text === '- Head\n- q', rp3.text);
+const rp4 = Q.reprefixLines('a\n\nb', 0, 4, '- ');
+check('reprefixLines leaves an empty line alone', rp4.text === '- a\n\n- b', rp4.text);
+const rp5 = Q.reprefixLines('a\nb', 0, 2, '- ');
+check('reprefixLines stops at a selection end on the newline', rp5.text === '- a\nb', rp5.text);
+
+// ---------- B124: the compare dialog marks what differs ----------
+
+check('diffLines finds the changed middle',
+    JSON.stringify(Q.diffLines('a\nb\nc', 'a\nx\nc')) === JSON.stringify({ pre: 1, suf: 1 }));
+check('diffLines on a pure end insertion',
+    JSON.stringify(Q.diffLines('a\nb', 'a\nb\nc')) === JSON.stringify({ pre: 2, suf: 0 }));
+check('diffLines on wholly different text',
+    JSON.stringify(Q.diffLines('one', 'two')) === JSON.stringify({ pre: 0, suf: 0 }));
+check('diffLines never overlaps the suffix with the prefix',
+    JSON.stringify(Q.diffLines('x\ny\nz', 'x\nz')) === JSON.stringify({ pre: 1, suf: 1 }));
+check('diffLines on identical text leaves no changed region', (() => {
+    const d = Q.diffLines('a\nb', 'a\nb');
+    return d.pre === 2 && d.suf === 0;
+})());
+
+// ---------- B127: a date move names the date it replaced ----------
+
+check('dueMoveNote names a cleared date',
+    Q.dueMoveNote('2026-03-15', '') === 'Due date cleared — was 📅 2026-03-15');
+check('dueMoveNote names a replaced date',
+    Q.dueMoveNote('2026-03-15', '2026-12-22') === 'Due date set to 2026-12-22 — was 📅 2026-03-15');
+check('dueMoveNote names a first date',
+    Q.dueMoveNote(null, '2026-12-22') === 'Due date set to 2026-12-22 — it had no date');
+check('dueMoveNote is silent when the date is untouched',
+    Q.dueMoveNote('2026-03-15', undefined) === null && Q.dueMoveNote('2026-03-15', '2026-03-15') === null
+    && Q.dueMoveNote(null, '') === null);
 
 // ---------- fuzzy matching ----------
 
@@ -387,6 +465,14 @@ const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
 const reached = [...new Set([...appSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]))];
 const missing = reached.filter((id) => !ids.has(id));
 check('every id the app reaches for exists in index.html', missing.length === 0, missing.join(' '));
+// B112: the dialog elements are captured once in dom.js, before any note is
+// previewed, and used by reference. A heading whose slug is "modal" must not be
+// able to shadow them through a call-time getElementById, so the dialog modules
+// never look them up again.
+for (const f of ['modals.js', 'events.js']) {
+    check(`B112: ${f} uses the captured dialog references`,
+        !/\$\('modal/.test(readFileSync(appDir + f, 'utf8')));
+}
 check('index.html loads one ES module and nothing else',
     (html.match(/<script\b/g) || []).length === 1 && html.includes('<script type="module" src="main.js"></script>'));
 check('the app imports qol.js as a module', /^import \* as Q from '\.\.\/qol\.js';$/m.test(appSrc));
@@ -676,7 +762,7 @@ test('every icon the app references exists in the sprite', () => {
 test('a dialog can be cancelled with Esc or the backdrop', () => {
     assert.ok(appSrc.includes('let closeDialog = null'), 'modal must keep a cancel handle');
     assert.ok(appSrc.includes("if (o.id === 'modal')"), 'backdrop click on the dialog should cancel, not just hide');
-    assert.ok(/if \(!\$\('modal'\)\.classList\.contains\('hidden'\)\) \{/.test(appSrc), 'Esc should resolve the dialog');
+    assert.ok(/if \(!modalBox\.classList\.contains\('hidden'\)\) \{/.test(appSrc), 'Esc should resolve the dialog');
     // Hiding it without resolving would leave deleteFlow / ask awaiting forever.
     assert.ok(appSrc.includes('closeDialog = () => close(null)'), 'the modal must hand the backdrop and Esc a cancel');
     assert.ok(appSrc.includes('closeDialog = null'), 'the handle is cleared once the dialog resolves');
@@ -764,7 +850,9 @@ test('zen really strips the chrome', () => {
 test('Ctrl+Shift+Z reaches zen, like the button promises', () => {
     const title = /id="toggle-zen"[^>]*title="([^"]+)"/.exec(html)[1];
     assert.ok(title.includes('Ctrl+Shift+Z'), title);
-    assert.ok(/ev\.key\.toLowerCase\(\) === 'z'/.test(appSrc), 'the shortcut the title promises is not bound');
+    // B122: the binding reads the key's position through letterOf, not the
+    // character the layout prints, so the regex follows the new rule.
+    assert.ok(/letter === 'z'[^}]*toggleZen/.test(appSrc), 'the shortcut the title promises is not bound');
 });
 
 test('the brand name never spills onto the vault buttons', () => {

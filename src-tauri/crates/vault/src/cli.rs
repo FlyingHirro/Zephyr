@@ -197,8 +197,8 @@ pub fn run(
             if a.rest.is_empty() {
                 return Err(usage("Missing search query"));
             }
-            let hits = search_in(&root, &a.rest.join(" ")).map_err(failed)?;
-            let hits: Vec<Value> = hits
+            let outcome = search_in(&root, &a.rest.join(" ")).map_err(failed)?;
+            let hits: Vec<Value> = outcome.results
                 .iter()
                 .map(|h| json!({ "path": h.file, "rel": rel(&root, &h.file), "name": h.name.trim_end_matches(".md"), "score": h.score, "matches": h.matches }))
                 .collect();

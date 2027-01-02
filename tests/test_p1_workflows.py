@@ -5,6 +5,7 @@ removed in 70f5ffb; see git history). Shares the throwaway-vault harness of test
 
 Run: python tests/test_p1_workflows.py   (or: python -m unittest discover -s tests)
 """
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -54,6 +55,67 @@ class LinkResolutionTest(BrowserHarness):
             expect(page.locator("#modal-title")).to_have_text("Which note?")
             page.locator("#modal button", has_text="Projects/Plan.md").click()
             expect(page.locator("#preview")).to_contain_text("project plan")
+
+        self.run_page(self.FILES, body)
+
+
+class UnresolvedLinkTest(BrowserHarness):
+    """B121: a wikilink to a note that does not exist is marked, so it does not
+    look like one that does. The link table the preview resolves through decides."""
+
+    FILES = {
+        "Hub.md": b"[[Gamma]] and [[Nowhere]]\n",
+        "Gamma.md": b"gamma body\n",
+    }
+
+    def test_unresolved_link_is_marked(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            page.click("#toggle-preview")
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            assert "unresolved" not in (links.nth(0).get_attribute("class") or "")
+            assert "unresolved" in (links.nth(1).get_attribute("class") or "")
+
+        self.run_page(self.FILES, body)
+
+
+class UnresolvedClickCreatesTheRightNote(BrowserHarness):
+    """B131: clicking a link whose name needs cleaning creates the note the
+    link can then find; a name with __ stays one note instead of inventing a
+    folder; an embed is text, not a link that offers to create a note."""
+
+    FILES = {
+        "Hub.md": b"[[What is Rust?]] [[My __strong init__]] ![[photo.png]]\n",
+    }
+
+    def test_a_cleaned_name_creates_the_note_the_link_finds(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            page.click("#toggle-preview")
+            # The embed is text, not a link: two wikilinks, not three.
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            # The __ name kept its underscores: no bold markup in the note
+            # it names.
+            self.assertEqual(links.nth(1).get_attribute("data-note"), "My __strong init__")
+
+            # Clicking it creates the note with the ? cleaned away...
+            links.nth(0).click()
+            expect(page.locator(".tree-name", has_text="What is Rust")).to_have_count(1)
+            self.assertTrue((root / "What is Rust.md").is_file())
+            # ...and the link now resolves, so a second click opens it instead
+            # of failing on "already exists".
+            self.jump(page, "Hub")
+            links = page.locator("#preview .wikilink")
+            expect(links).to_have_count(2)
+            assert "unresolved" not in (links.nth(0).get_attribute("class") or "")
+            # Nothing else was invented: no folder from the bold markup, no
+            # note from the embed.
+            self.assertFalse((root / "My strong").exists())
+            self.assertFalse((root / "photo.png.md").exists())
+            self.assertEqual(sorted(p.name for p in root.rglob("*.md")),
+                             ["Hub.md", "What is Rust.md"])
 
         self.run_page(self.FILES, body)
 
@@ -152,7 +214,8 @@ class ExternalChangeTest(BrowserHarness):
             self.jump(page, "Alpha")
             self.expect_text(page, "a\n")
             page.evaluate("(a) => window.__TAURI__.core.invoke('harness_delay', a)",
-                          {"ms": 1500, "commands": ["vault_index", "list_canvas"], "roots": [str(root)]})
+                          {"ms": 1500, "commands": ["vault_index", "vault_index_delta", "list_canvas"],
+                           "roots": [str(root)]})
             page.fill("#editor", "a, edited\n")
             page.clock.run_for(1000)             # the autosave lands
             expect(self.badge(page)).to_contain_text("Saved")
@@ -556,6 +619,383 @@ class PreviewTaskListTest(BrowserHarness):
         self.run_page({"List.md": b"- [ ] open task\n- [x] done task\n- plain item\n"}, body)
         self.assertEqual(seen["bullet"], "none")
         self.assertAlmostEqual(seen["task"], seen["plain"], delta=2, msg=seen)
+
+
+class SelectionStaysInView(BrowserHarness):
+    """B120: after about ten presses of the down arrow the selected row used to
+    sit below the visible list. The palette and the switcher keep it in view."""
+
+    FILES_20 = {f"Note {k:02d}.md": b"body\n" for k in range(20)}
+
+    def test_the_switcher_keeps_the_selection_in_view(self):
+        def body(page, root, expect):
+            # The switcher needs the index; wait for the tree before asking.
+            expect(page.locator(".tree-name")).to_have_count(20)
+            page.keyboard.press("Control+k")
+            expect(page.locator("#quick-switcher")).to_be_visible()
+            for _ in range(15):
+                page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(200)
+            self.selected_in_view(page, expect, "#switcher-list")
+
+        self.run_page(self.FILES_20, body)
+
+    def test_the_palette_keeps_the_selection_in_view(self):
+        def body(page, root, expect):
+            page.keyboard.press("Control+Shift+K")
+            expect(page.locator("#palette")).to_be_visible()
+            for _ in range(15):
+                page.keyboard.press("ArrowDown")
+            page.wait_for_timeout(200)
+            self.selected_in_view(page, expect, "#palette-list")
+
+        self.run_page({"Alpha.md": b"body\n"}, body)
+
+    def selected_in_view(self, page, expect, list_id):
+        sel = page.locator(f"{list_id} .switch-item.selected")
+        expect(sel).to_have_count(1)
+        box = sel.bounding_box()
+        list_box = page.locator(list_id).bounding_box()
+        self.assertIsNotNone(box, "there is no selected row")
+        self.assertGreaterEqual(box["y"], list_box["y"] - 1, "the selection is above the visible list")
+        self.assertLessEqual(box["y"] + box["height"], list_box["y"] + list_box["height"] + 1,
+                             "the selection is below the visible list")
+
+
+class DailyTemplateOpensTheSecondTime(BrowserHarness):
+    """B123: the guide says to press Ctrl+T then Enter each morning. The second
+    time that day it used to say "File already exists" instead of opening the
+    note."""
+
+    def test_the_second_press_opens_todays_note(self):
+        def body(page, root, expect):
+            # The vault must be loaded before a template can be written.
+            expect(page.locator(".tree-name", has_text="Existing")).to_be_visible()
+            page.keyboard.press("Control+t")
+            expect(page.locator("#template-menu")).to_be_visible()
+            page.keyboard.press("Enter")
+            # The first press wrote today's daily note and opened it; the tree
+            # shows both notes once the create has landed.
+            expect(page.locator(".tree-name")).to_have_count(2)
+            made = [p for p in root.rglob("*.md") if p.name != "Existing.md"]
+            self.assertEqual(len(made), 1, made)
+            stem = made[0].stem
+            expect(page.locator("#current-file")).to_have_text(stem)
+
+            # The second press opens it instead of failing.
+            page.keyboard.press("Control+t")
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(500)
+            expect(page.locator("#current-file")).to_have_text(stem)
+            self.assertFalse(page.locator("#modal").is_visible(),
+                             "the second press showed a modal instead of opening the note")
+            self.assertEqual(len([p for p in root.rglob("*.md") if p.name != "Existing.md"]), 1,
+                             "the second press created a second note")
+
+        self.run_page({"Existing.md": b"body\n"}, body)
+
+
+class ShortcutsFollowTheKeyNotTheCharacter(BrowserHarness):
+    """B122: on a Russian layout every shortcut tried was dead, because the
+    handlers compared event.key - the character the layout prints - instead
+    of event.code - the key's position. Alt+1..4 also never worked while the
+    editor had focus."""
+
+    def test_ctrl_t_works_on_a_russian_layout(self):
+        def body(page, root, expect):
+            expect(page.locator(".tree-name", has_text="Alpha")).to_be_visible()
+            # A Russian layout prints "е" where QWERTY has T: the physical
+            # KeyT still means Ctrl+T.
+            page.evaluate("""(key) => document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: key, code: 'KeyT', ctrlKey: true, bubbles: true, cancelable: true }))""", "е")
+            expect(page.locator("#template-menu")).to_be_visible()
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_alt_digits_reach_the_tabs_from_the_editor(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            expect(page.locator("#current-file")).to_have_text("Alpha")
+            # An AZERTY digit row prints "&" where QWERTY has 1, and the
+            # editor keeps the focus: the Tasks tab still switches.
+            page.evaluate("""() => (document.querySelector('#editor-host .cm-content')
+                || document.getElementById('editor-host')).dispatchEvent(new KeyboardEvent('keydown', {
+                key: '&', code: 'Digit2', altKey: true, bubbles: true, cancelable: true }))""")
+            expect(page.locator("#panel-tasks")).to_be_visible()
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_graph_letters_follow_the_key_position(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.keyboard.press("Control+g")
+            expect(page.locator("#graph-canvas")).to_be_visible()
+            read = """() => { for (const k of Object.keys(localStorage)) {
+                const v = localStorage.getItem(k);
+                if (v && v.includes('graphLabels')) return JSON.parse(v).graphLabels; } return null; }"""
+            before = page.evaluate(read)
+            # "в" is what a Russian layout prints on the physical KeyL.
+            page.evaluate("""() => document.dispatchEvent(new KeyboardEvent('keydown', {
+                key: 'в', code: 'KeyL', bubbles: true, cancelable: true }))""")
+            page.wait_for_timeout(250)
+            self.assertNotEqual(page.evaluate(read), before,
+                                "the graph letter shortcut was dead on the layout")
+
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_editor_undo_survives_a_russian_layout(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.click("#editor-host .cm-content")
+            page.keyboard.type("keepme")
+            page.wait_for_timeout(200)
+            before = page.evaluate(self.EDITOR_TEXT)
+            self.assertIn("keepme", before)
+            # A Russian layout prints "я" on KeyZ; CodeMirror's undo used to
+            # bind the character and stay dead.
+            page.evaluate("""() => document.querySelector('#editor-host .cm-content').dispatchEvent(
+                new KeyboardEvent('keydown', { key: 'я', code: 'KeyZ', ctrlKey: true,
+                                               bubbles: true, cancelable: true }))""")
+            page.wait_for_timeout(300)
+            self.assertNotIn("keepme", page.evaluate(self.EDITOR_TEXT),
+                             "Ctrl+Z was dead on the layout: the typing did not undo")
+
+        self.run_page({"Alpha.md": b"seed\n"}, body)
+
+
+class ListAndFormatKeysBehave(BrowserHarness):
+    """B125: Enter on an empty item ends the list, ordered items count up,
+    bold toggles instead of stacking four stars, and the bullet prefix
+    touches every selected line while keeping a task's checkbox."""
+
+    VALUE = "document.getElementById('editor-host').editor.value"
+
+    def value(self, page):
+        return page.evaluate(self.VALUE)
+
+    def caret_to_end(self, page):
+        page.click("#editor")
+        page.keyboard.press("Control+End")
+
+    def test_enter_on_an_empty_item_ends_the_list(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("- milk")
+            page.keyboard.press("Enter")      # continues the list as "- "
+            page.keyboard.press("Enter")      # empty item: the list ends
+            self.assertEqual(self.value(page), "# Alpha\n- milk\n")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_ordered_items_count_up(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("1. one")
+            page.keyboard.press("Enter")
+            self.assertEqual(self.value(page), "# Alpha\n1. one\n2. ")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_bold_twice_toggles_back(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("say hi")
+            page.keyboard.press("Shift+ArrowLeft")
+            page.keyboard.press("Shift+ArrowLeft")   # "hi" is selected
+            page.keyboard.press("Control+Shift+b")   # wraps it
+            page.keyboard.press("Control+Shift+b")   # and takes it off again
+            self.assertEqual(self.value(page), "# Alpha\nsay hi")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+    def test_bullet_prefix_touches_every_line_and_keeps_tasks(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            self.caret_to_end(page)
+            page.keyboard.type("alpha")
+            page.keyboard.press("Enter")
+            page.keyboard.type("beta")
+            page.evaluate("""() => { const e = document.getElementById('editor-host').editor;
+                e.selectionStart = 8; e.selectionEnd = 19; }""")
+            page.keyboard.press("Control+Shift+l")
+            self.assertEqual(self.value(page), "# Alpha\n- alpha\n- beta")
+            page.evaluate("""() => { const e = document.getElementById('editor-host').editor;
+                e.value = "- [ ] x\\n"; e.selectionStart = 0; e.selectionEnd = 7;
+                e.dispatchEvent(new Event('input')); }""")
+            page.keyboard.press("Control+Shift+l")
+            self.assertEqual(self.value(page), "- [ ] x\n")
+        self.run_page({"Alpha.md": b"# Alpha\n"}, body)
+
+
+class CompareDialogStaysReachable(BrowserHarness):
+    """B124: the conflict comparison is taller than the window: it must
+    scroll inside, mark what differs between the versions, and leave Back
+    reachable by mouse."""
+
+    LONG = "".join(f"line {k}\n" for k in range(40))
+
+    def test_the_compare_dialog_scrolls_marks_and_returns(self):
+        def body(page, root, expect):
+            self.jump(page, "Alpha")
+            page.keyboard.press("Control+Shift+M")     # autosave off
+            page.fill("#editor", self.LONG)
+            (root / "Alpha.md").write_text(self.LONG.replace("line 5\n", "line five\n", 1),
+                                           encoding="utf-8")
+            page.keyboard.press("Control+s")
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+            page.locator("#modal button", has_text="Compare").click()
+            expect(page.locator("#modal-title")).to_have_text("Three versions of this file")
+            # The dialog is taller than the window: it must scroll inside.
+            moved = page.locator("#modal").evaluate(
+                "(e) => { e.scrollTop = 99999; const ok = e.scrollTop > 0; e.scrollTop = 0; return ok; }")
+            self.assertTrue(moved, "the tall compare dialog cannot be scrolled")
+            # Each pane scrolls its own long text.
+            pane = page.locator(".compare-text").first
+            self.assertGreater(pane.evaluate("(e) => e.scrollHeight"),
+                               pane.evaluate("(e) => e.clientHeight"),
+                               "a pane does not scroll its text")
+            # What differs between the draft and the disk is marked.
+            self.assertGreater(page.locator("#modal .cmp-diff").count(), 0,
+                               "nothing marks what differs")
+            # Back is reachable: clicking it returns to the dialog.
+            page.locator("#modal button", has_text="Back").click()
+            expect(page.locator("#modal-title")).to_have_text("Outside change")
+
+        self.run_page({"Alpha.md": b"alpha body\n"}, body)
+
+
+class QuotedAndNumberedTasksAreTasks(BrowserHarness):
+    """B126: the preview draws a checkbox for tasks in quotes and numbered
+    lists; the index, the board, the Tasks panel and the CLI left them out
+    and a click did nothing. A line that starts with a link whose text is
+    [x] is not a done task."""
+
+    FILES = {
+        "Hub.md": (b"# Hub\n\n> - [ ] quoted task\n\n1. [ ] numbered task\n\n"
+                   b"- [ ] plain task\n\n[x](https://example.com) as a link.\n"),
+    }
+
+    def test_the_index_reports_them_and_a_click_ticks_them(self):
+        def body(page, root, expect):
+            self.jump(page, "Hub")
+            # The Tasks panel counts the index: quoted, numbered, plain - and
+            # not the link line.
+            page.click('.tab[data-tab="tasks"]')
+            expect(page.locator(".task-summary")).to_contain_text("of 3 done in the vault")
+            # Clicking the checkbox in the preview ticks the task in the
+            # buffer, keeping its shape, and the file gets it too.
+            page.click("#toggle-preview")
+            boxes = page.locator("#preview .task-box")
+            expect(boxes).to_have_count(3)
+            boxes.nth(0).click()
+            page.wait_for_timeout(300)
+            self.assertIn("> - [x] quoted task", page.evaluate(self.EDITOR_TEXT),
+                          "the quoted task did not tick in the buffer")
+            page.wait_for_timeout(1600)
+            disk = (root / "Hub.md").read_text(encoding="utf-8")
+            self.assertIn("> - [x] quoted task", disk, "the tick never reached the file")
+            self.assertIn("1. [ ] numbered task", disk, "the numbered task lost its shape")
+
+        self.run_page(self.FILES, body)
+
+
+class DateMovesAnnounceAndUndo(BrowserHarness):
+    """B127: dragging a card to Backlog erased its due date without a word,
+    and every date move said "Task reopened". The notice now names the date
+    it replaced and offers Undo."""
+
+    # The heading is a canary: a wrong line number would eat it, and the task
+    # sits on line 3, so the drop exercises a real line offset.
+    FILES = {"Board.md": "# Board\n\n- [ ] march task 📅 2026-03-15\n".encode("utf-8")}
+
+    def test_a_backlog_drop_names_the_old_date_and_undoes(self):
+        def body(page, root, expect):
+            self.jump(page, "Board")
+            page.click("#toggle-board")
+            expect(page.locator(".board-card")).to_have_count(1)
+            # One shared DataTransfer, the way test_file_management drags.
+            page.evaluate("""() => {
+                const dt = new DataTransfer();
+                const card = document.querySelector('.board-card');
+                card.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer: dt }));
+                const col = document.querySelector('.board-col[data-col="backlog"]');
+                col.dispatchEvent(new DragEvent('dragenter', { bubbles: true, dataTransfer: dt }));
+                col.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: dt }));
+            }""")
+            notice = page.locator("#stat-notice")
+            expect(notice).to_contain_text("Due date cleared — was 📅 2026-03-15")
+            page.wait_for_timeout(1600)
+            self.assertEqual((root / "Board.md").read_text(encoding="utf-8"),
+                             "# Board\n\n- [ ] march task\n", "the date did not clear")
+            # Undo puts the March date back.
+            page.click("#stat-notice .notice-action")
+            page.wait_for_timeout(1600)
+            self.assertIn("📅 2026-03-15", (root / "Board.md").read_text(encoding="utf-8"),
+                          "Undo did not restore the date")
+
+        self.run_page(self.FILES, body)
+
+
+class WebLinkBoardsOpen(BrowserHarness):
+    """B139: a standard web-link card used to stop the whole board from
+    opening. A board with url links opens editable now, and a board Zephyr
+    cannot write safely opens read-only instead of being refused."""
+
+    WEB = json.dumps({"nodes": [
+        {"id": "a", "type": "link", "url": "https://example.com",
+         "x": 0, "y": 0, "width": 200, "height": 60, "text": "web"},
+        {"id": "b", "type": "text", "x": 300, "y": 0, "width": 200, "height": 60, "text": "note"},
+    ], "edges": [{"id": "e1", "fromNode": "a", "toNode": "b"}]}).encode("utf-8")
+
+    BROKEN = json.dumps({"nodes": [
+        {"id": "a", "type": "text", "x": 0, "y": 0, "width": 200, "height": 60, "text": "a"},
+        {"id": "c", "type": "link", "x": 300, "y": 0, "width": 200, "height": 60},
+    ], "edges": [{"id": "e1", "fromNode": "a", "toNode": "ghost"}]}).encode("utf-8")
+
+    def test_a_url_link_board_opens_and_a_broken_one_opens_read_only(self):
+        def body(page, root, expect):
+            self.jump(page, "Web")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            expect(self.badge(page)).not_to_have_text("read-only")
+            self.jump(page, "Broken")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            expect(self.badge(page)).to_have_text("read-only")
+
+        self.run_page({"Web.canvas": self.WEB, "Broken.canvas": self.BROKEN}, body)
+
+
+class NoteLinkCardIsAFileCard(BrowserHarness):
+    """B140: a note card Zephyr draws is saved as the spec's `file` card,
+    not a Zephyr-only link field - other tools get an endpoint to draw."""
+
+    FILES = {"Board.canvas": json.dumps({"nodes": [
+        {"id": "n1", "type": "text", "x": 0, "y": 0, "width": 800, "height": 600,
+         "text": "card"},
+    ], "edges": []}).encode("utf-8")}
+
+    def test_the_link_dialog_makes_a_file_card(self):
+        def body(page, root, expect):
+            self.jump(page, "Board")
+            expect(page.locator("#drawing-canvas")).to_be_visible()
+            # A click without movement selects the card; the board fills the
+            # view, so the pane's middle is on it (the card-edit probe's trick).
+            box = page.locator("#drawing-canvas").bounding_box()
+            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.click("#canvas-link")
+            expect(page.locator("#modal-title")).to_have_text("Link this node to a note")
+            page.fill("#modal-body input", "Beta")
+            page.click("#modal-ok")
+            expect(page.locator("#modal")).to_be_hidden()
+            page.wait_for_timeout(1600)   # past the 700 ms autosave window
+            doc = json.loads((root / "Board.canvas").read_text(encoding="utf-8"))
+            self.assertEqual(doc["nodes"][0]["type"], "file",
+                             "the card is not a spec file card")
+            self.assertEqual(doc["nodes"][0].get("file"), "Beta",
+                             "the card has no file target")
+            self.assertNotIn("link", doc["nodes"][0],
+                             "the Zephyr-only link field is back")
+
+        self.run_page(self.FILES, body)
 
 
 if __name__ == "__main__":

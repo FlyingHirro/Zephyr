@@ -87,6 +87,47 @@ pub fn run() {
                 }
                 api.prevent_close();
                 let _ = window.app_handle().emit("close-requested", ());
+                // B149: a page that stops answering - its process gone, or a
+                // save that never lands - must not make the window unclosable.
+                // After CLOSE_GRACE_MS the offer goes out natively: the page
+                // has no voice left to answer with. One timer per episode.
+                if state.close_timer.compare_exchange(false, true,
+                        Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    let app = window.app_handle().clone();
+                    let close_state = state.close_state.clone();
+                    let close_timer = state.close_timer.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(CLOSE_GRACE_MS));
+                        // Only while the page has not answered: an authorized
+                        // or cancelled close needs no offer, and the window
+                        // may be gone already.
+                        if close_state.load(Ordering::Acquire) == CLOSE_WAITING {
+                            let st = close_state.clone();
+                            let tmr = close_timer.clone();
+                            let ap = app.clone();
+                            use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+                            app.dialog()
+                                .message("The page is not responding. Close anyway? Drafts journaled before this stay in the journal; anything newer is lost with the page.")
+                                .title("Zephyr")
+                                .buttons(MessageDialogButtons::OkCancel)
+                                .kind(MessageDialogKind::Warning)
+                                .show(move |ok| {
+                                    if ok {
+                                        let _ = crate::authorize_and_close(&ap, &st);
+                                    } else {
+                                        // Back to idle: the next close request
+                                        // gets the same protection instead of
+                                        // slipping past it.
+                                        st.store(CLOSE_IDLE, Ordering::Release);
+                                    }
+                                    tmr.store(false, Ordering::Release);
+                                });
+                        } else {
+                            close_timer.store(false, Ordering::Release);
+                        }
+                    });
+                }
             }
         })
         .manage(AppState::default())
@@ -120,6 +161,7 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         journal_discard,
         search_files,
         vault_index,
+        vault_index_delta,
         get_backlinks,
         apply_task_edit,
         rename_note,
@@ -130,6 +172,7 @@ pub(crate) fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) ->
         save_attachment,
         read_asset,
         graph_seed,
+        graph_edges,
         graph_tick,
         graph_stop,
         watch_vault

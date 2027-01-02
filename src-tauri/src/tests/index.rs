@@ -22,16 +22,22 @@ fn headings_only_from_hash_lines_and_capped() {
 
 #[test]
 fn tasks_detect_markers_indent_and_line_numbers() {
-    let content = "- [ ] first\n  * [x] nested\n+ [X] plus\nplain line\n[ ] bare";
+    // B126: one task grammar - the checkboxes the preview draws. A bare
+    // `[ ]` is prose to the preview, so the index does not report it;
+    // quoted and numbered list items are tasks.
+    let content = "- [ ] first\n  * [x] nested\n+ [X] plus\nplain line\n[ ] bare\n> - [ ] quoted\n2. [x] numbered";
     let tasks = extract_tasks(content, "f.md", "f.md");
-    assert_eq!(tasks.len(), 4);
+    assert_eq!(tasks.len(), 5);
     assert_eq!(tasks[0].text, "first");
     assert!(!tasks[0].done);
     assert!(tasks[1].done);
     assert_eq!(tasks[1].indent, 2);
     assert!(tasks[2].done);
-    assert_eq!(tasks[3].line, 5);
-    assert_eq!(tasks[3].file_name, "f.md");
+    assert_eq!(tasks[2].line, 3);
+    assert_eq!(tasks[2].file_name, "f.md");
+    assert_eq!(tasks[3].text, "quoted");
+    assert_eq!(tasks[4].line, 7);
+    assert!(tasks[4].done);
 }
 
 #[test]

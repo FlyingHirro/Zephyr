@@ -303,6 +303,8 @@ body.no-panel #right-panel { display: none; }
 .result-line b { color: var(--accent-2); font-weight: 600; }
 /* Search hits can jump straight to a line, so they look like buttons. */
 .result-ln { font-family: var(--font-mono); font-size: 10.5px; color: var(--dim); margin-right: 8px; }
+/* B132: how many notes matched; a capped list says "60 of 137 notes". */
+.result-count { color: var(--dim); font-family: var(--font-mono); font-size: 10.5px; padding: 0 2px 6px; }
 
 .sidebar-footer {
     border-top: 1px solid var(--line-soft);
@@ -430,6 +432,9 @@ body.writing #editor-host { opacity: 0.86; }
 /* Text starts at the margin, as it did in the textarea. */
 #editor .cm-line { padding: 0; }
 #editor ::selection, #editor::selection { background: var(--accent-soft); }
+
+/* B119: find marks every match of the query, focused or not. */
+#editor .cm-find-match { background: var(--accent-soft); border-radius: 2px; }
 #editor-host .cm-placeholder { color: var(--dim); }
 #editor-host .cm-gutters {
     background: transparent;
@@ -461,6 +466,17 @@ body.writing #editor-host { opacity: 0.86; }
 #stat-sel { color: var(--accent-2); }
 /* A quiet "that worked" line; it never opens a dialog. */
 #stat-notice { color: var(--accent-2); }
+/* B127: the one action a notice can carry (Undo after a date move). */
+.notice-action {
+    margin-left: 8px;
+    padding: 0 6px;
+    border: 1px solid var(--accent-2);
+    border-radius: 4px;
+    background: none;
+    color: var(--accent-2);
+    font: inherit;
+    cursor: pointer;
+}
 #stat-notice:empty { display: none; }
 
 #preview {
@@ -478,6 +494,11 @@ body.writing #editor-host { opacity: 0.86; }
 #preview h3 { font-size: 1.15em; margin: 1em 0 0.35em; }
 #preview h4, #preview h5, #preview h6 { font-size: 1em; margin: 0.9em 0 0.35em; color: var(--muted); }
 #preview p { margin: 0.7em 0; line-height: 1.8; }
+
+/* B138: footnotes - the reference sup and the collected section. */
+.fnref a { text-decoration: none; }
+.footnotes { margin-top: 1.2em; border-top: 1px solid var(--line-soft); padding-top: 0.4em; font-size: 0.92em; }
+.fnback { text-decoration: none; }
 #preview ul, #preview ol { margin: 0.6em 0 0.6em 1.4em; line-height: 1.8; }
 #preview li { margin: 0.3em 0; }
 #preview code {
@@ -901,6 +922,9 @@ body.no-panel #resize-panel { display: none; }
     align-items: flex-start;
     justify-content: center;
     padding: 7vh 20px 20px;
+    /* B124: a tall dialog (the four-pane comparison) scrolls inside the
+       overlay, so its buttons never end up out of the window's reach. */
+    overflow-y: auto;
     z-index: 40;
     animation: fade var(--dur) ease;
 }
@@ -995,6 +1019,8 @@ body.no-panel #resize-panel { display: none; }
     line-height: 1.5;
     color: var(--text);
 }
+/* B124: a line the pane does not share with the version compared against. */
+.cmp-diff { background: var(--warn-bg); border-radius: 3px; }
 
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; padding: 12px 18px 18px; }
 

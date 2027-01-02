@@ -67,8 +67,21 @@ const templateList = $('template-list');
 const moreBtn = /** @type {HTMLButtonElement} */ ($('more-actions'));
 const actionsMenu = $('actions-menu');
 
+// B112: the dialog elements are captured here, at load, before any note is
+// previewed. Heading ids are plain slugs and getElementById returns the first
+// match in document order — the preview pane precedes the dialog in index.html,
+// so a heading whose slug is "modal" would otherwise shadow the real dialog and
+// a delete would be "confirmed" with nothing shown on screen.
+const modalBox = $('modal');
+const modalTitle = $('modal-title');
+const modalBody = $('modal-body');
+const modalOk = $('modal-ok');
+const modalExtra = $('modal-extra');
+const modalCancel = $('modal-cancel');
+
 export { TAURI, invoke, $, button, editor, preview, tree, results, searchInput, fileTitle, renameInput, saveState,
     emptyState, wrapper, graphCanvas, graphHint, graphTip, drawingCanvas, canvasHint, canvasName, canvasNameBtn,
     canvasNameInput, tableView, boardView, cellEdit, findBar, findInput, replaceInput, findCount, diskBadge,
     paneToolbar, outlinePanel, palette, paletteInput, paletteList, settingsOverlay, settingsBody, switcher,
-    switcherInput, switcherList, templateMenu, templateList, moreBtn, actionsMenu };
+    switcherInput, switcherList, templateMenu, templateList, moreBtn, actionsMenu,
+    modalBox, modalTitle, modalBody, modalOk, modalExtra, modalCancel };

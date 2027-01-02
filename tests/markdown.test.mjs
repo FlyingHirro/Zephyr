@@ -26,6 +26,41 @@ check('spec: numeric references decode, upper or lower x',
   spec('&#X22; &#1234;'));
 check('spec: an unknown reference stays text', spec('&NotAnEntity;') === '<p>&amp;NotAnEntity;</p>', spec('&NotAnEntity;'));
 check('spec: a bare ampersand is still an ampersand', spec('R&D') === '<p>R&amp;D</p>', spec('R&D'));
+// B129: a fence opening on the list marker line is code; the notes after it
+// still render. The index shares this rule (text-rules.json "prose").
+{
+  const out = spec('- ```py\nprint(1)\n```\n\n# Real');
+  check('spec: a list-marker fence renders as code with its language',
+    out.includes('<pre><code class="lang-py"') && out.includes('print'), out);
+  check('spec: the heading after a list-marker fence survives',
+    /<h1[^>]*>Real<\/h1>/.test(out), out);
+}
+// B131: a link name's own emphasis can not leak into the note it names, and
+// an embed (![[photo.png]]) is text, not a link offering to create a note.
+{
+  const out = spec('[[My __strong init__]] and ![[photo.png]] [[What is Rust?]]');
+  check('spec: B131 bold inside a link name stays out of data-note',
+    out.includes('data-note="My __strong init__"'), out);
+  check('spec: B131 an embed is not a clickable wikilink',
+    (out.match(/class="wikilink"/g) || []).length === 2, out);
+  check('spec: B131 a question mark stays in the link name',
+    out.includes('data-note="What is Rust?"'), out);
+}
+// B126: the preview draws the checkbox exactly for the lines the index reports
+// (tests/fixtures/text-rules.json "task_extract"), and for nothing else.
+{
+  const fx = JSON.parse((await import('node:fs')).readFileSync(
+    new URL('./fixtures/text-rules.json', import.meta.url), 'utf8'));
+  for (const c of fx.task_extract) {
+    const out = spec(c.line + '\n');
+    const boxes = (out.match(/class="task-box/g) || []).length;
+    check(`spec: B126 preview box for ${JSON.stringify(c.line)}`, boxes === (c.task ? 1 : 0), out);
+    if (c.task) {
+      check(`spec: B126 preview state for ${JSON.stringify(c.line)}`,
+        out.includes(c.task.done ? 'class="task-box done"' : 'class="task-box "'), out);
+    }
+  }
+}
 
 const src = [
   '# Title',
@@ -292,3 +327,83 @@ check('indented code: a nested list under an item is still a list',
   M.parse('- a\n    - b') === '<ul><li>a<ul><li>b</li></ul></li></ul>', M.parse('- a\n    - b'));
 check('indented code: a # line inside it is not a heading',
   !M.parse('    # not a heading').includes('<h1'), M.parse('    # not a heading'));
+
+// B110: a crafted fence language cannot break out of the class attribute and
+// inject markup — only letters, digits and hyphens survive; anything else gets
+// no class at all.
+check('B110: a fence language cannot inject an attribute',
+  !M.parse('```" onmouseover="alert(1)\nsecret\n```').includes('onmouseover'),
+  M.parse('```" onmouseover="alert(1)\nsecret\n```'));
+check('B110: a plain fence language still gets its class',
+  M.parse('```js\nlet x\n```').includes('class="lang-js"'),
+  M.parse('```js\nlet x\n```'));
+
+// B113: deeply nested fractions are capped — beyond the depth the source shows
+// instead of parsing, so a tiny note cannot freeze the preview. Uncapped this
+// is exponential (the review measured 134 bytes at 5.7 s).
+const deepFrac = '$' + '\\frac{'.repeat(20) + 'x' + '}'.repeat(20) + '$';
+const deepStart = Date.now();
+const deepHtml = M.parse(deepFrac);
+const deepMs = Date.now() - deepStart;
+check('B113: nested fractions are capped, not exponential', deepMs < 1000, `took ${deepMs}ms`);
+check('B113: beyond the cap the fraction source shows', deepHtml.includes('\\frac'), deepHtml.slice(0, 120));
+
+// B114: a backslash-escaped colon in a link address is resolved before the
+// scheme check, so `javascript\:` cannot become a live javascript: link.
+check('B114: an escaped colon cannot make a javascript: link',
+  !M.parse('[x](javascript\\:alert(1))').includes('href="javascript'),
+  M.parse('[x](javascript\\:alert(1))'));
+check('B114: an https link still works',
+  M.parse('[x](https://example.com)').includes('href="https://example.com"'),
+  M.parse('[x](https://example.com)'));
+
+// B137: a list indented with tabs nests like the same list indented with
+// spaces. Before, a tab counted as one column, so a tab-indented sub-item was
+// eaten as the parent's wrap text and the list went flat.
+check('B137: a tab-indented sub-item nests', spec('- a\n\t- b') === '<ul><li>a<ul><li>b</li></ul></li></ul>', spec('- a\n\t- b'));
+check('B137: a space-indented sub-item still nests', spec('- a\n    - b') === '<ul><li>a<ul><li>b</li></ul></li></ul>', spec('- a\n    - b'));
+check('B137: a tab-indented ordered sub-item nests', spec('1. a\n\t1. b') === '<ol><li>a<ol><li>b</li></ol></li></ol>', spec('1. a\n\t1. b'));
+
+// B136: two prices on a line are not maths. The closing $ of a math span may
+// not be followed by a digit, so a price pair keeps its dollar signs.
+check('B136: a price pair is not maths', !spec('It costs $5 and $10').includes('math'), spec('It costs $5 and $10'));
+check('B136: a price pair keeps its dollars', spec('It costs $5 and $10') === '<p>It costs $5 and $10</p>', spec('It costs $5 and $10'));
+check('B136: real inline maths still renders', spec('area $x$ here').includes('class="math"'), spec('area $x$ here'));
+
+// B136: a mermaid diagram the preview cannot fully read shows its source
+// instead of drawing part of it as if it were complete.
+const mmBad = '```mermaid\ngraph TD\nA --> B\nnot a valid line\n```';
+const mmGood = '```mermaid\ngraph TD\nA --> B\n```';
+check('B136: an unreadable mermaid line shows the source', M.parse(mmBad).includes('mermaid-unsupported'), M.parse(mmBad));
+check('B136: a readable mermaid diagram still renders', M.parse(mmGood).includes('<svg') && !M.parse(mmGood).includes('mermaid-unsupported'), M.parse(mmGood));
+// B138: a bare URL standing in the text becomes a link (a GFM autolink), while
+// a URL already used as a link address is not linked a second time.
+check('B138: a bare URL becomes a link', M.parse('see https://example.com now').includes('<a href="https://example.com">https://example.com</a>'), M.parse('see https://example.com now'));
+check('B138: trailing punctuation is not part of the link', M.parse('go to https://example.com.').includes('<a href="https://example.com">https://example.com</a>.'), M.parse('go to https://example.com.'));
+check('B138: an explicit link is not doubled', M.parse('[x](https://example.com)') === '<p><a href="https://example.com">x</a></p>', M.parse('[x](https://example.com)'));
+
+// B136 (the rest): star and dash lines with spaces are rules, as CommonMark
+// says - `* * *`, `- - -` and cron-style `* * * * *` are horizontal rules,
+// not lists whose stars vanish into nested emphasis.
+check('B136: spaced stars are a rule', M.parse('* * *') === '<hr />', M.parse('* * *'));
+check('B136: cron-style stars are a rule', M.parse('* * * * *') === '<hr />', M.parse('* * * * *'));
+check('B136: spaced dashes are a rule', M.parse('- - -') === '<hr />', M.parse('- - -'));
+check('B136: a rule interrupts a paragraph', M.parse('text\n* * *\nafter') === '<p>text</p><hr /><p>after</p>', M.parse('text\n* * *\nafter'));
+check('B136: a plain star list still is one', M.parse('* one\n* two').includes('<li>one</li>'), M.parse('* one\n* two'));
+// B136: a dash-only row past the header is a row, not a second delimiter.
+check('B136: a dash-only data row survives', M.parse('| a | b |\n| --- | --- |\n| 1 | 2 |\n| - | - |').includes('<td>-</td>'), M.parse('| a | b |\n| --- | --- |\n| 1 | 2 |\n| - | - |'));
+// B138: a table without outer pipes is a table - the header above the
+// delimiter row, the rows below it.
+check('B138: a pipe-less table renders', M.parse('Name | Age\n--- | ---\nBob | 30') === '<table><tr><th>Name</th><th>Age</th></tr><tr><td>Bob</td><td>30</td></tr></table>', M.parse('Name | Age\n--- | ---\nBob | 30'));
+check('B138: pipe-less alignment reads', M.parse('a | b\n:--- | ---:\nx | y').includes('text-align:left') && M.parse('a | b\n:--- | ---:\nx | y').includes('text-align:right'), M.parse('a | b\n:--- | ---:\nx | y'));
+check('B138: prose with a pipe is not a table', !M.parse('a | b\nc | d').includes('<table'), M.parse('a | b\nc | d'));
+// B138: emphasis and links that wrap the line break are one construct.
+check('B138: bold wrapping the line break', M.parse('**whole\nline bold** end') === '<p><strong>whole line bold</strong> end</p>', M.parse('**whole\nline bold** end'));
+check('B138: emphasis wrapping the line break', M.parse('*whole\nline em* end') === '<p><em>whole line em</em> end</p>', M.parse('*whole\nline em* end'));
+check('B138: a link that wraps', M.parse('See [long link\ntext](Alpha.md) here.') === '<p>See <a href="Alpha.md">long link text</a> here.</p>', M.parse('See [long link\ntext](Alpha.md) here.'));
+// B138: footnotes - the reference links, the definition collects at the end.
+const fnOut = M.parse('See [^1].\n\n[^1]: the note.');
+check('B138: a footnote reference links', fnOut.includes('<sup') && fnOut.includes('href="#fn-1"'), fnOut);
+check('B138: the definition collects', fnOut.includes('id="fn-1"') && fnOut.includes('the note'), fnOut);
+check('B138: the definition line is not shown as text', !fnOut.includes('[^1]:'), fnOut);
+check('B138: an undefined footnote stays text', M.parse('See [^9].').includes('[^9]'), M.parse('See [^9].'));

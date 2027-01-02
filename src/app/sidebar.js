@@ -114,12 +114,56 @@ function refresh(force) {
     return refreshing;
 }
 
+// B134 stage 2: backlinks arrive per note - the refresh no longer carries the
+// vault's table - and the move/rename warnings ask for them like the links
+// panel does.
+const backlinksFor = (p) => invoke('get_backlinks', { root: state.root, filename: p }).catch(() => []);
+
+// B134 stage 3: fold the recorded changes into the page's copy of the index.
+// The tree, the board and the graph sort what they draw, so the merge only
+// has to be right about which entries exist - never about their order. A
+// note the delta does not mention is the note the page already has.
+function mergeDelta(index, reply) {
+    const files = new Map(index.files.map((f) => [f.path, f]));
+    for (const f of reply.files) files.set(f.path, f);
+    for (const p of reply.removed) files.delete(p);
+    const nodes = new Map(index.nodes.map((n) => [n.id, n]));
+    for (const n of reply.nodes) nodes.set(n.id, n);
+    for (const id of reply.removed_nodes) nodes.delete(id);
+    const changed = new Set(reply.tasks.map((t) => t.file));
+    for (const p of reply.removed) changed.add(p);
+    const tasks = index.tasks.filter((t) => !changed.has(t.file));
+    for (const t of reply.tasks) tasks.push(...t.tasks);
+    return {
+        ...index,
+        generation: reply.generation,
+        generated_ms: reply.generated_ms,
+        files: [...files.values()],
+        nodes: [...nodes.values()],
+        tasks,
+        tags: reply.tags || index.tags,
+        stats: reply.stats || index.stats,
+    };
+}
+
 async function refreshOnce(force) {
     const root = state.root;
     if (!root) return;
     let index, canvases, folders;
     try {
-        index = await invoke('vault_index', { root, force: !!force });
+        // B134 stage 3: a normal refresh asks for the changes since the
+        // page's generation and folds them into its copy of the index; a
+        // forced one (a rename, a move, a conflict), the first load, and any
+        // reply without a recorded chain still take the whole slim index.
+        // B134 stage 2: the refresh asks without the graph's edges and the
+        // backlinks table - the two heaviest shares of a measured vault -
+        // and fetches what it needs per note or on demand.
+        if (force || !state.index || typeof state.index.generation !== 'number') {
+            index = await invoke('vault_index', { root, force: !!force, links: false });
+        } else {
+            const reply = await invoke('vault_index_delta', { root, since: state.index.generation, links: false });
+            index = reply.kind === 'full' ? reply.index : mergeDelta(state.index, reply);
+        }
         // Canvas files sit beside the notes but are not part of the .md index.
         canvases = await invoke('list_canvas', { root }).catch(() => []);
         // B89: the tree shows the disk, not just the notes — every folder, the
@@ -364,6 +408,9 @@ async function movePathTo(path, destDir) {
             }
         }
     }
+    // B147: the rename's warning, for the move - links written against the
+    // old path stop resolving, and nothing outside the moved file is rewritten.
+    const inbound = await backlinksFor(path);
     try {
         const moved = await invoke('move_path', { path, dest: destDir });
         const movedBook = followPath(path, moved);
@@ -385,7 +432,12 @@ async function movePathTo(path, destDir) {
         assetUrls.clear();
         await refresh(true);
         if (reopen) await navigate(reopen);
-        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`);
+        const now = await backlinksFor(moved);
+        const still = inbound.filter((p) => p !== path && !now.includes(p));
+        notice(`moved to ${destDir ? destDir.replace(/\//g, ' / ') : 'the vault root'}`
+            + (still.length
+                ? ` — ${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(path)}” — their links were left as written`
+                : ''));
     } catch (e) { fail(e); }
 }
 
@@ -437,7 +489,22 @@ function showTreeMenu(ev, target) {
             menuEv.preventDefault();
             menuEv.stopPropagation();          // one Escape closes the menu, nothing below it
             closeTreeMenu();
+            return;
         }
+        // B148: the menu keeps the keyboard. Arrows walk it, Tab cycles inside
+        // rather than leaking the focus Escape could no longer get back, and
+        // Home/End jump. While the menu is open, focus stays on a button.
+        const buttons = [...menu.querySelectorAll('button')];
+        if (!buttons.length) return;
+        const at = buttons.findIndex((b) => b === document.activeElement);
+        const down = menuEv.key === 'ArrowDown' || (menuEv.key === 'Tab' && !menuEv.shiftKey);
+        const from = at < 0 ? (down ? -1 : 0) : at;
+        const go = (i) => buttons[((i % buttons.length) + buttons.length) % buttons.length].focus();
+        if (menuEv.key === 'ArrowDown') { menuEv.preventDefault(); go(from + 1); }
+        else if (menuEv.key === 'ArrowUp') { menuEv.preventDefault(); go(from - 1); }
+        else if (menuEv.key === 'Tab') { menuEv.preventDefault(); go(from + (menuEv.shiftKey ? -1 : 1)); }
+        else if (menuEv.key === 'Home') { menuEv.preventDefault(); go(0); }
+        else if (menuEv.key === 'End') { menuEv.preventDefault(); go(buttons.length - 1); }
     });
     const first = menu.querySelector('button');
     if (first) first.focus();
@@ -454,6 +521,28 @@ async function renameTarget(target) {
     const name = await ask(target.kind === 'folder' ? 'Rename folder' : 'Rename note',
         baseName(target.path), 'Rename');
     if (name === null) return;
+    // B99: a folder rename moves everything under it, and the reopen below
+    // closes the open session without settling it. The same settle-first rule
+    // as a move: a dirty document in the way is saved before the rename, or
+    // its unsaved text dies with the closed session.
+    if (state.file && (state.file === target.path || state.file.startsWith(target.path + vaultSep()))) {
+        const settled = docs.current(state.file);
+        if (settled && (settled.dirty || settled.state !== 'clean')) {
+            const settled = docs.current(state.file);
+            if (!settled) return;
+            docs.clearFlush(settled);
+            const result = await writeDocument(settled, { lock: true });
+            if (result.status !== 'saved' && result.status !== 'clean') {
+                fail('Nothing was renamed until the save resolved.');
+                await resolveConflict(settled);
+                return;
+            }
+            if (settled.dirty || settled.edits !== settled.savedEdits) {
+                fail('You typed while the save was landing — nothing was renamed.');
+                return;
+            }
+        }
+    }
     try {
         const moved = target.kind === 'folder'
             ? await invoke('rename_folder', { path: target.path, newName: name })
@@ -703,7 +792,7 @@ async function renameCurrent(raw) {
     // The backend keeps the document's own extension: "Release 1.2" stays a note,
     // and typing ".canvas" on a note is refused instead of converting it.
     const oldPath = state.file;
-    const inbound = (state.index && state.index.backlinks[oldPath]) || [];
+    const inbound = await backlinksFor(oldPath);
     lockEditor(true);
     try {
         docs.clearFlush(session);
@@ -732,7 +821,7 @@ async function renameCurrent(raw) {
         await navigate(path);
         // Inbound links are left as written: rewriting other notes is a separate,
         // previewed operation, not a side effect of renaming this one.
-        const now = (state.index && state.index.backlinks[path]) || [];
+        const now = await backlinksFor(path);
         const still = inbound.filter((p) => p !== oldPath && !now.includes(p));
         if (still.length) notice(`${still.length} note${still.length === 1 ? '' : 's'} still link to “${baseName(oldPath)}” — their links were left as written`);
     } catch (e) { fail(e); }
@@ -837,12 +926,18 @@ async function runSearch(term) {
     }
     const root = state.root;
     try {
-        const hits = await invoke('search_files', { root, query: term });
+        const out = await invoke('search_files', { root, query: term });
         if (seq !== searchSeq || root !== state.root || searchInput.value !== term) return;
+        const hits = out.results;
         results.textContent = '';
         tree.classList.add('hidden');
         results.classList.remove('hidden');
         if (!hits.length) { results.appendChild(el('div', 'empty-note', 'No matches')); return; }
+        // B132: the total counts every matching note, so a capped list says
+        // "60 of 137 notes" instead of stopping silently.
+        results.appendChild(el('div', 'result-count',
+            out.total > hits.length ? `${hits.length} of ${out.total} notes`
+                                    : `${out.total} ${out.total === 1 ? 'note' : 'notes'}`));
         for (const hit of hits) {
             const item = el('div', 'result-item');
             const head = el('div', 'result-file');

@@ -2,7 +2,7 @@
 
 use crate::*;
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_attachment(
     note: String,
     name: Option<String>,

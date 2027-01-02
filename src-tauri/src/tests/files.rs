@@ -58,6 +58,30 @@ fn move_path_moves_a_note_and_keeps_the_folder() {
 }
 
 #[test]
+fn moving_a_note_carries_copies_of_the_images_it_references() {
+    // B147: the note's links are .attachments/<name> beside it, so a move to
+    // another folder used to leave "Cannot read .attachments/..." behind.
+    // The referenced images are copied along; the originals stay for the
+    // notes in the old folder that may link to them too.
+    let root = temp_vault("move-attachments");
+    let state = vault_state(&root);
+    let body = "![pic](.attachments/20260101-pic.png)\nsee .attachments/other.png too\n";
+    write(&root.join("Projects").join("Alpha.md"), body);
+    write(&root.join("Projects").join(".attachments").join("20260101-pic.png"), "img");
+    write(&root.join("Projects").join(".attachments").join("other.png"), "img2");
+    fs::create_dir_all(root.join("Archive")).unwrap();
+
+    let moved = move_path_in(&state, &root.join("Projects/Alpha.md").to_string_lossy(), "Archive").unwrap();
+    let moved = PathBuf::from(&moved);
+
+    assert!(moved.is_file());
+    assert!(root.join("Archive/.attachments/20260101-pic.png").is_file(), "the referenced image did not come along");
+    assert!(root.join("Archive/.attachments/other.png").is_file(), "the second reference did not come along");
+    assert!(root.join("Projects/.attachments/20260101-pic.png").is_file(), "the original was moved, not copied");
+    assert_eq!(fs::read_to_string(&moved).unwrap(), body, "the note's text changed");
+}
+
+#[test]
 fn move_path_moves_a_whole_folder_with_its_contents() {
     let root = temp_vault("move-folder");
     let state = vault_state(&root);
@@ -118,4 +142,22 @@ fn move_path_to_root_lands_in_the_vault() {
     write(&root.join("Projects/Alpha.md"), "# a\n");
     let moved = move_path_in(&state, &root.join("Projects/Alpha.md").to_string_lossy(), "").unwrap();
     assert_eq!(PathBuf::from(&moved), root.join("Alpha.md"));
+}
+
+/// B109: the rename target must stay in the note's own folder. On Windows a
+/// name starting with a drive letter can make join() replace the whole path
+/// ("C: drive cleanup" landed at the root of drive C); the guard in
+/// rename_note_at refuses any target that left the folder. On Linux a colon
+/// is a legal character, so the rename goes through — the guard must not
+/// fire on names that stay put.
+#[test]
+fn rename_keeps_the_target_inside_the_notes_folder() {
+    let root = temp_vault("b109");
+    let state = vault_state(&root);
+    write(&root.join("Note.md"), "# n\n");
+    let path = root.join("Note.md").to_string_lossy().to_string();
+    let renamed = rename_note_at(path, "C: drive cleanup".into(), &state.store.changes).unwrap();
+    assert_eq!(PathBuf::from(&renamed), root.join("C: drive cleanup.md"));
+    assert!(root.join("C: drive cleanup.md").is_file());
+    assert!(!root.join("Note.md").exists());
 }
