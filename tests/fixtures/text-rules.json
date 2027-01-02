@@ -46,9 +46,21 @@
   },
   {
    "text": "mixed\nline\r\n",
+   "eol": "lf",
+   "final_newline": true,
+   "why": "B104: the majority wins — 1 CRLF against 1 LF is a tie, and a tie goes to LF"
+  },
+  {
+   "text": "a\r\nb\r\nc\r\nd\n",
    "eol": "crlf",
    "final_newline": true,
-   "why": "any CRLF makes the file CRLF"
+   "why": "B104: CRLF is the majority (3 against 1)"
+  },
+  {
+   "text": "a\r\nb\nc\nd\ne\n",
+   "eol": "lf",
+   "final_newline": true,
+   "why": "B104: one CRLF against four LF lines saves as LF"
   }
  ],
  "task_line": [
@@ -161,6 +173,28 @@
    "line": "plain line",
    "text": null
   }
+ ],
+ "task_extract": [
+  { "line": "- [ ] buy milk", "task": { "done": false, "text": "buy milk" } },
+  { "line": "- [x] done thing", "task": { "done": true, "text": "done thing" } },
+  { "line": "  * [ ] indented", "task": { "done": false, "text": "indented" } },
+  { "line": "-  [ ] wide gap", "task": { "done": false, "text": "wide gap" }, "why": "the preview's list gap counts the spaces" },
+  { "line": "1. [ ] numbered", "task": { "done": false, "text": "numbered" }, "why": "B126: Zephyr's own Ctrl+Enter writes this shape" },
+  { "line": "12) [X] paren done", "task": { "done": true, "text": "paren done" } },
+  { "line": "> - [ ] quoted", "task": { "done": false, "text": "quoted" }, "why": "B126: the preview draws a checkbox inside a quote" },
+  { "line": "> > 2. [x] quoted numbered", "task": { "done": true, "text": "quoted numbered" } },
+  { "line": "- [ ]", "task": { "done": false, "text": "" } },
+  { "line": "- [ ] call 📅 2026-03-01 soon", "task": { "done": false, "text": "call 📅 2026-03-01 soon" }, "due": "2026-03-01" },
+  { "line": "[x](https://example.com)", "task": null, "why": "B126: a link whose text is x is not a done task" },
+  { "line": "- [x](https://example.com)", "task": null, "why": "B126: the box must be followed by a space or the end" },
+  { "line": "[ ] bare", "task": null, "why": "B126: no list marker, the preview draws no checkbox" },
+  { "line": "> [ ] not a list item", "task": null, "why": "B126: a quote without a list marker draws no checkbox" },
+  { "line": "-[ ] no space", "task": null, "why": "B126: the preview's list needs a space after the marker" },
+  { "line": "- [  ] spaced box", "task": null, "why": "B126: the box is exactly [ ], [x] or [X]" },
+  { "line": "- [ ]call glued", "task": null, "why": "B126: the box must be followed by a space or the end" },
+  { "line": "- not a task", "task": null },
+  { "line": "1. not a task", "task": null },
+  { "line": "2024 notes [ ] x", "task": null, "why": "digits that are not an ordered marker" }
  ],
  "line_body": [
   {
@@ -370,6 +404,32 @@
    "links": [],
    "tags": [
     "free"
+   ]
+  },
+  {
+   "why": "B128: a hash inside a Markdown link address is a heading anchor, not a tag",
+   "content": "See [Setup](#setup) and #real\n",
+   "headings": [],
+   "task_lines": [],
+   "links": [],
+   "tags": [
+    "real"
+   ]
+  },
+  {
+   "why": "B129: a fence opening on the list marker line is a fence, so the rest of the note stays prose",
+   "content": "- ```py\n  code\n  ```\n# after\n- [ ] task\n[[Note]] #tag\n",
+   "headings": [
+    "after"
+   ],
+   "task_lines": [
+    5
+   ],
+   "links": [
+    "Note"
+   ],
+   "tags": [
+    "tag"
    ]
   }
  ],

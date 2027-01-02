@@ -4,7 +4,7 @@ import { $, editor, palette, paletteInput, paletteList, switcher, switcherInput,
     templateMenu } from './dom.js';
 import { S, state, store } from './state.js';
 import { cycleEditorSize, togglePin, toggleTheme, toggleZen } from './layout.js';
-import { baseName, el, fail, icon } from './modals.js';
+import { baseName, el, fail, icon, vaultBase, vaultSep } from './modals.js';
 import { createNote, cycleTreeSort, deleteFlow, navigate, newNoteFlow, pickVault, startRename } from './sidebar.js';
 import { requestClose, saveNow } from './editor.js';
 import { toggleBoard, toggleGraph, togglePreview, toggleSplit, toggleTable } from './preview.js';
@@ -51,6 +51,10 @@ function drawPalette() {
         row.onclick = () => { paletteSel = i; acceptPalette(); };
         paletteList.appendChild(row);
     });
+    // B120: enough presses of the arrow key put the selection below the
+    // visible list; keep it in view.
+    const sel = paletteList.querySelector('.switch-item.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
 }
 
 function acceptPalette() {
@@ -135,6 +139,9 @@ function drawSwitcher(query) {
         };
         switcherList.appendChild(row);
     });
+    // B120: keep the selection in view (same rule as the palette).
+    const sel = switcherList.querySelector('.switch-item.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
 }
 
 function switcherEnter() {
@@ -201,12 +208,24 @@ function openTemplates() {
         row.onclick = () => useTemplate(t);
         templateList.appendChild(row);
     });
+    // B120: the same rule as the palette, though seven rows never overflow.
+    const sel = templateList.querySelector('.switch-item.selected');
+    if (sel) sel.scrollIntoView({ block: 'nearest' });
     templateMenu.focus();
 }
 
 async function useTemplate(t) {
     templateMenu.classList.add('hidden');
-    await createNote(t.name(), t.body());
+    const name = t.name();
+    // B123: the guide says Ctrl+T then Enter each morning; the second time
+    // that day the note exists, and the point is to open it, not to meet
+    // "File already exists".
+    const target = state.root && state.index ? vaultBase() + vaultSep() + `${name}.md` : null;
+    if (target && state.index.files.some((f) => f.path === target)) {
+        await navigate(target);
+        return;
+    }
+    await createNote(name, t.body());
 }
 
 // Values that need other modules, set once every module has loaded (main.js).

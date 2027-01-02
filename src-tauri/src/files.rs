@@ -50,6 +50,12 @@ pub(crate) fn rename_note_at(path: String, new_name: String, changes: &Changes) 
     let name = renamed_file_name(&old, &new_name)?;
     let parent = old.parent().ok_or_else(|| "No parent directory".to_string())?;
     let target = parent.join(&name);
+    // B109: on Windows a typed name that starts with a drive letter can make
+    // join() replace the whole path ("C: drive cleanup" landed at the root of
+    // drive C). The result must stay in the note's own folder.
+    if target.parent() != Some(parent) {
+        return Err(format!("\"{name}\" cannot name a file inside this folder"));
+    }
     if target == old {
         return Ok(path);
     }
@@ -180,14 +186,12 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
         target
     };
     // Nothing under the trash, journal or attachments moves by hand: those are
-    // the app's own folders, and the tree never shows them.
-    if src
-        .strip_prefix(&vault)
-        .map_err(|_| format!("{} is not inside the vault", src.display()))?
-        .components()
-        .next()
-        .is_some_and(|c| is_ignored(Path::new(c.as_os_str())))
-    {
+    // the app's own folders, and the tree never shows them. B92: relative_to,
+    // not strip_prefix — the picked form (through a symlink on Linux,
+    // `C:\...` on Windows) must still resolve against the canonical vault,
+    // or every move fails with "not inside the vault".
+    let rel = relative_to(&vault, &src).ok_or_else(|| format!("{} is not inside the vault", src.display()))?;
+    if rel.components().next().is_some_and(|c| is_ignored(Path::new(c.as_os_str()))) {
         return Err(format!("{} is in a folder Zephyr keeps for itself", src.display()));
     }
     if !src.exists() {
@@ -217,8 +221,61 @@ pub(crate) fn move_path_in(state: &AppState, path: &str, dest: &str) -> Result<S
     } else {
         mark_path_changed(&state.store.changes, &src);
         mark_path_changed(&state.store.changes, &target);
+        // B147: a note's images live beside it and its links resolve against
+        // the note - carry copies of the ones it references along.
+        copy_note_attachments(&src, &target);
     }
     Ok(target.to_string_lossy().to_string())
+}
+
+/// B147: a note's pasted images live in `.attachments/` beside it and its
+/// links resolve against the note, so a move to another folder used to leave
+/// "Cannot read .attachments/..." behind. The referenced images are copied
+/// along so the note keeps reading them; the originals stay, because notes in
+/// the old folder may link to them too. A folder move needs none of this: its
+/// `.attachments/` moves with the folder.
+fn copy_note_attachments(old: &Path, new: &Path) {
+    let (Some(old_dir), Some(new_dir)) = (old.parent(), new.parent()) else {
+        return;
+    };
+    if old_dir == new_dir {
+        return; // a rename in place keeps its folder - the links still resolve
+    }
+    let Ok(content) = fs::read_to_string(new) else {
+        return;
+    };
+    let src_att = old_dir.join(ATTACHMENT_DIR);
+    let dst_att = new_dir.join(ATTACHMENT_DIR);
+    for name in attachment_refs(&content) {
+        let from = src_att.join(&name);
+        if !from.is_file() || dst_att.join(&name).exists() {
+            continue;
+        }
+        if fs::create_dir_all(&dst_att).is_err() {
+            return;
+        }
+        let _ = fs::copy(&from, dst_att.join(&name));
+    }
+}
+
+/// The `.attachments/<name>` tokens a note's text references: the paste and
+/// drop flows link them relative to the note, and a token ends at the first
+/// character that cannot be part of a file name.
+fn attachment_refs(content: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = content;
+    while let Some(at) = rest.find(".attachments/") {
+        let tail = &rest[at + ".attachments/".len()..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '`' | '(' | '<' | '>' | '\\' | '|'))
+            .unwrap_or(tail.len());
+        let name = &tail[..end];
+        if !name.is_empty() && !out.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
+        rest = &tail[end..];
+    }
+    out
 }
 
 /// Two paths name one file (a case-only rename on a case-insensitive disk).

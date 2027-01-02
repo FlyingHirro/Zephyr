@@ -32,12 +32,16 @@ function openFind() {
 function hideFind() {
     findBar.classList.add('hidden');
     clearTimeout(findTimer);
+    editor.setFindQuery('', false);   // B119: the marks leave with the bar
     editor.focus();
 }
 
 function runFind() {
     findHits = Q.findMatches(editor.value, findInput.value, findOpts());
     findSel = findHits.length ? Q.matchAround(findHits, editor.selectionStart, 1) : -1;
+    // B119: the editor marks every match itself - a selection alone is not
+    // drawn while the find box holds the focus.
+    editor.setFindQuery(findInput.value, findOpts().caseSensitive);
     drawFindCount();
     if (findSel >= 0) highlightMatch(findHits[findSel]);
 }
@@ -199,11 +203,11 @@ function wrapSelection(before, after) {
 }
 
 function prefixLine(prefix) {
-    const { start, end } = Q.lineBounds(editor.value, editor.selectionStart);
-    const bare = editor.value.slice(start, end).replace(/^(#{1,6}\s|>\s|[-*+]\s(?:\[[ xX]\]\s)?)/, '');
-    const next = prefix + bare;
-    editor.value = editor.value.slice(0, start) + next + editor.value.slice(end);
-    editor.selectionStart = editor.selectionEnd = start + next.length;
+    // B125: every touched line gets the prefix, and a task keeps its box.
+    const r = Q.reprefixLines(editor.value, editor.selectionStart, editor.selectionEnd, prefix);
+    editor.value = r.text;
+    editor.selectionStart = r.selStart;
+    editor.selectionEnd = r.selEnd;
     editor.dispatchEvent(new Event('input'));
     renderOutline();
     updateCaret();
@@ -254,7 +258,8 @@ function toggleTaskLine() {
 
 // Ctrl+Shift+<letter> is the QoL layer: the palette's commands, without the palette.
 function applyFormat(ev) {
-    switch (ev.key.toLowerCase()) {
+    // B122: the QoL layer reads the key's position, not the character.
+    switch (Q.letterOf(ev)) {
         case 'b': wrapSelection('**', '**'); return true;
         case 'i': wrapSelection('*', '*'); return true;
         case 'c': wrapSelection('`', '`'); return true;

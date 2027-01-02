@@ -39,3 +39,13 @@ pub fn graph_tick(
 pub fn graph_stop(generation: Option<u64>, state: tauri::State<'_, AppState>) -> Result<(), String> {
     slot_stop(&state.graph, generation.unwrap_or(0))
 }
+
+/// B134 stage 2: the graph's edges, on demand. The refresh no longer carries
+/// them - the graph view fetches them when it draws, and the page's cache
+/// follows the index generation. The heaviest half of the index stays home.
+#[tauri::command(async)]
+pub fn graph_edges(root: String, state: tauri::State<'_, AppState>) -> Result<Vec<GraphEdge>, String> {
+    let path = vault_path(&state, &root)?;
+    let index = index_for(path.as_path(), &state.store, false)?;
+    Ok(index.edges.iter().map(|e| e.as_ref().clone()).collect())
+}

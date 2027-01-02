@@ -176,25 +176,43 @@ function renderTags() {
 
 const DUE_MARK = '\u{1F4C5}';   // 📅 — the same token the backend looks for
 
-// Only a marker at the start of the line counts, so a literal "[ ]" inside the
-// task's own text is never touched.
+// The checkbox of a task line, mirroring the vault crate's task_marker:
+// quote prefixes, then a bullet or ordered marker or nothing, then the box.
+// B126: quotes ("> " any number of times) and ordered markers ("1. ",
+// "12) ") join bullets and bare boxes, and the box must be followed by a
+// space or the end of the line - "[x](url)" is a link whose text is x,
+// not a done task.
 function taskMarkerOf(line) {
-    const indent = line.length - line.trimStart().length;
-    const body = line.slice(indent);
-    let start = null;
-    if (body.startsWith('-') || body.startsWith('*') || body.startsWith('+')) {
-        const after = body.slice(1);
-        if (!after.trimStart().startsWith('[')) return null;
-        start = indent + 1 + (after.length - after.trimStart().length);
-    } else if (body.startsWith('[')) {
-        start = indent;
-    } else {
-        return null;
+    let pos = 0;
+    let rest = line;
+    for (;;) {
+        const trimmed = rest.replace(/^\s+/, '');
+        pos += rest.length - trimmed.length;
+        rest = trimmed;
+        if (!rest.startsWith('>')) break;
+        pos += 1;
+        rest = rest.slice(1);
     }
-    const rest = line.slice(start);
-    if (rest.startsWith('[ ]')) return { start, end: start + 3, done: false };
-    if (rest.startsWith('[x]') || rest.startsWith('[X]')) return { start, end: start + 3, done: true };
-    return null;
+    const first = rest.charAt(0);
+    if (first >= '0' && first <= '9') {
+        const m = /^\d{1,9}[.)]/.exec(rest);
+        if (!m) return null;
+        pos += m[0].length;
+        rest = rest.slice(m[0].length);
+    } else if (first === '-' || first === '*' || first === '+') {
+        const after = rest.slice(1);
+        const ws = after.length - after.replace(/^\s+/, '').length;
+        pos += 1 + ws;
+        rest = after.slice(ws);
+    }
+    if (!rest.startsWith('[')) return null;
+    let done = null;
+    if (rest.startsWith('[ ]')) done = false;
+    else if (rest.startsWith('[x]') || rest.startsWith('[X]')) done = true;
+    else return null;
+    const after = rest.slice(3);
+    if (after !== '' && !/^\s/.test(after)) return null;
+    return { start: pos, end: pos + 3, done };
 }
 
 function taskTextOf(line) {
@@ -269,6 +287,11 @@ function editActiveTask(t, opts) {
 async function editTask(t, opts) {
     if (!state.root || !t || !t.file) { fail('Open a vault first (Ctrl+O).'); return false; }
     const session = docs.current(t.file);
+    // B127: a date move names the date it replaced and offers Undo. The undo
+    // re-applies the old row's date to the same line; the line's text has
+    // moved on by then, so the text check is skipped on purpose.
+    const dueNote = Q.dueMoveNote(t.due, opts.due);
+    const undoEdit = () => editTask({ ...t, text: null }, { done: t.done, due: t.due || '' });
     // A tick in the note you are looking at always goes through the buffer, dirty
     // or not: editing the file underneath an open editor is what lost unsaved
     // paragraphs, and clicking a checkbox should mean the same thing whether the
@@ -283,7 +306,9 @@ async function editTask(t, opts) {
             renderOutline();
             updateEditorStats();
             updateCaret();
-            notice(prefs.autosaveMs ? 'Changed in the buffer — it will be saved shortly'
+            // B127: the date move names the date it replaced, and Undo is there.
+            if (dueNote) notice(dueNote, { label: 'Undo', run: undoEdit });
+            else notice(prefs.autosaveMs ? 'Changed in the buffer — it will be saved shortly'
                 : 'Changed in the buffer — it stays unsaved until you save');
         } else {
             notice('Already as it should be');
@@ -301,6 +326,11 @@ async function editTask(t, opts) {
     }
     let disk;
     try { disk = await invoke('file_state', { path: t.file }); } catch (e) { fail(e); return false; }
+    if (disk.unreadable) {
+        // B108: cannot be read right now is not gone — say so, close nothing.
+        fail(`${baseName(t.file)} cannot be read right now.`);
+        return false;
+    }
     if (!disk.exists) {
         fail(`${baseName(t.file)} is no longer on disk.`);
         await refresh(true);
@@ -310,6 +340,7 @@ async function editTask(t, opts) {
     // only sets an explicit state, and a null `done` means "leave the box alone".
     // The revision of that same read is the one the edit must match.
     let done = opts.done === undefined ? null : opts.done;
+    let prevDone = null;
     if (opts.toggle) {
         let read;
         try { read = await invoke('read_file', { path: t.file }); } catch (e) { fail(e); return false; }
@@ -321,6 +352,7 @@ async function editTask(t, opts) {
             await refresh(true);
             return false;
         }
+        prevDone = hit.done;
         done = !hit.done;
         disk = { exists: true, revision: read.revision };
     }
@@ -345,10 +377,19 @@ async function editTask(t, opts) {
                 refreshSaveBadge();
             }
         }
-        notice(outcome.status === 'unchanged' ? 'Already as it should be'
-            : done !== null
-                ? (done ? 'Task ticked' : 'Task reopened')
+        if (outcome.status === 'unchanged') {
+            notice('Already as it should be');
+        } else if (dueNote) {
+            // B127: the date is named, and Undo is offered.
+            notice(dueNote, { label: 'Undo', run: undoEdit });
+        } else {
+            // "Reopened" only when the box really was ticked before - B127:
+            // a date move used to report it for every move.
+            const wasDone = prevDone === null ? t.done : prevDone;
+            notice(done === true ? 'Task ticked'
+                : done === false && wasDone === true ? 'Task reopened'
                 : opts.due === '' ? 'Due date cleared' : 'Due date set');
+        }
         await refresh(true);
         return true;
     }

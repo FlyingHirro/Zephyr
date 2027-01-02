@@ -24,7 +24,7 @@ pub(crate) struct JournalOutcome {
     pub(crate) message: Option<String>,
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn journal_save(
     path: String,
     content: String,
@@ -42,7 +42,7 @@ pub fn journal_save(
 }
 
 /// Drops the journaled draft for one file: the user chose to throw it away.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn journal_discard(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
     let vault =
         state.store.vault.lock().map_err(|e| e.to_string())?.clone().ok_or_else(|| "No vault is open".to_string())?;

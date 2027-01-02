@@ -9,7 +9,7 @@ import { saveSession } from './layout.js';
 import { baseName, el, fail, icon, modalChoice, notice, relPath } from './modals.js';
 import { createNote, navigate, refresh } from './sidebar.js';
 import { jumpToAnchor } from './editor.js';
-import { graphStale, renderBoard, renderGraph, renderTable } from './views.js';
+import { graphStale, renderBoard, renderGraph, resumeGraph, renderTable } from './views.js';
 import { editTask, selectTag } from './tabs.js';
 
 // ---------- preview ----------
@@ -21,6 +21,10 @@ function renderPreview() {
     preview.appendChild(inner);
     preview.querySelectorAll('.wikilink').forEach((/** @type {HTMLElement} */ a) => {
         a.onclick = () => { openLink(a.dataset.note, a.dataset.anchor); };
+        // B121: a link to a note that does not exist is marked, so it does not
+        // look like one that does. The page's link table decides, the same one
+        // openLink resolves through.
+        if (state.index && !resolveLink(a.dataset.note).path) a.classList.add('unresolved');
     });
     // A task box in the preview ticks the same operation the panel uses, against
     // the task text the index actually reported — not a line number alone.
@@ -167,8 +171,10 @@ function applyView() {
     $('graph-tools').classList.toggle('hidden', !graphOn);
     document.body.classList.toggle('no-panel', state.view === 'preview' && !graphOn && !state.panelPeek);
     if (graphOn) {
-        if (S.graph) S.graph.resume();
+        // renderGraph runs first: it starts the edges fetch, and the resume
+        // waits for the draw when data is on its way (B134 stage 2).
         if (graphStale || !S.graph) renderGraph();
+        resumeGraph();
         requestAnimationFrame(() => { if (S.graph) { S.graph.resize(); S.graph.fit(); } });
     } else if (S.graph) {
         S.graph.pause();
@@ -240,7 +246,7 @@ function outgoingLinks(text) {
     return Q.wikiLinks(text);
 }
 
-function renderLinks() {
+async function renderLinks() {
     const out = $('outlinks-list');
     const back = $('backlinks-list');
     out.textContent = '';
@@ -272,7 +278,15 @@ function renderLinks() {
         row.onclick = () => { openLink(name); };
         out.appendChild(row);
     }
-    const backlinks = state.index.backlinks[state.file] || [];
+    // B134 stage 2: the backlinks arrive per note - the refresh no longer
+    // carries the vault's table. A navigation during the fetch leaves the
+    // stale answer to nobody.
+    const file = state.file;
+    let backlinks = [];
+    try {
+        backlinks = (await invoke('get_backlinks', { root: state.root, filename: file })) || [];
+    } catch (_) { backlinks = []; }
+    if (state.file !== file) return;
     if (!backlinks.length) back.appendChild(el('div', 'empty-note', 'Nothing references this note yet'));
     for (const src of backlinks) {
         const row = el('div', 'link-item');

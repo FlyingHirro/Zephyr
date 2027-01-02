@@ -105,13 +105,116 @@ class HarnessIPCTest(DevServerCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["result"], [str(self.vault / "Beta.md")])
 
+    def test_vault_index_can_drop_the_link_table_and_graph_edges_stand_alone(self):
+        # B134 stage 2: the page's refreshes carry no edges and no backlinks -
+        # the graph fetches its edges on demand, the links panel its backlinks
+        # per note - while the full index stays one call away. Measured on a
+        # generated 1198-note vault, those two shares are 46% of the payload.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        full = self.invoke("vault_index", {"root": str(self.vault), "force": True})["result"]
+        slim = self.invoke("vault_index", {"root": str(self.vault), "links": False})["result"]
+        self.assertIn("edges", full)
+        self.assertIn("backlinks", full)
+        self.assertNotIn("edges", slim)
+        self.assertNotIn("backlinks", slim)
+        # The notes stay: the tree, the tabs' lists and the graph hint read them.
+        self.assertIn("nodes", slim)
+        self.assertLess(len(json.dumps(slim)), len(json.dumps(full)))
+        edges = self.invoke("graph_edges", {"root": str(self.vault)})["result"]
+        self.assertEqual(edges, full["edges"])
+
+    def test_vault_index_delta_carries_only_what_changed(self):
+        # B134 stage 3: a refresh asks for the changes since the generation the
+        # page holds, and gets one note's worth of delta - not the vault. The
+        # notes, their tasks and the ripple the new link makes (the ghost the
+        # link names, the degree of the note whose links changed) all travel;
+        # a note nothing touched does not.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        empty = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(empty["kind"], "delta")
+        self.assertEqual(empty["files"], [])
+        self.assertEqual(empty["removed"], [])
+        self.assertEqual(empty["nodes"], [])
+        self.assertEqual(empty["tasks"], [])
+        self.assertIsNone(empty["tags"])
+        beta = self.vault / "Beta.md"
+        self.invoke("write_file", {"path": str(beta),
+                                   "content": "# Beta\n\n[[Alpha]] [[Zeta]]\n\n- [ ] a new task\n"})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual([f["name"] for f in delta["files"]], ["Beta.md"])
+        self.assertEqual(delta["removed"], [])
+        self.assertEqual({t["file"] for t in delta["tasks"]}, {str(beta)})
+        task_texts = " ".join(t["text"] for tf in delta["tasks"] for t in tf["tasks"])
+        self.assertIn("a new task", task_texts)
+        node_ids = {n["id"] for n in delta["nodes"]}
+        self.assertIn("u:Zeta", node_ids)                    # the ghost the new link names
+        self.assertIn(str(self.vault / "Beta.md"), node_ids)  # its own links changed
+        self.assertNotIn(str(self.vault / "Alpha.md"), node_ids)  # nothing about Alpha moved
+
+    def test_vault_index_delta_chains_across_several_changes(self):
+        # Two writes land with an index request in between: the log holds one
+        # transition per patch, and the reply covers the whole chain from the
+        # page's generation to the present.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        alpha = self.vault / "Alpha.md"
+        self.invoke("write_file", {"path": str(alpha), "content": "# Alpha\n\n[[Beta]] [[Gamma]]\n"})
+        self.invoke("vault_index", {"root": str(self.vault)})
+        beta = self.vault / "Beta.md"
+        self.invoke("write_file", {"path": str(beta), "content": "# Beta\n\n[[Alpha]]\n"})
+        self.invoke("vault_index", {"root": str(self.vault)})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual({f["name"] for f in delta["files"]}, {"Alpha.md", "Beta.md"})
+
+    def test_vault_index_delta_reports_removals(self):
+        # A deleted note leaves through the delta: its path in `removed`, its
+        # node gone, and the ghost its old links name on its way.
+        self.invoke("vault_index", {"root": str(self.vault)})
+        gen = self.invoke("vault_index", {"root": str(self.vault)})["result"]["generation"]
+        self.invoke("delete_file", {"path": str(self.vault / "Beta.md")})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertIn(str(self.vault / "Beta.md"), delta["removed"])
+        self.assertNotIn("Beta.md", [f["name"] for f in delta["files"]])
+        self.assertIn("u:Beta", {n["id"] for n in delta["nodes"]})  # Alpha still links to it
+
+    def test_one_notes_delta_is_a_fraction_of_a_bigger_index(self):
+        # B134's own ask: a test that counts bytes. On a vault of a hundred
+        # notes and more, one changed note's delta is a small fraction of the
+        # whole slim index - the payload a typing burst used to resend.
+        for i in range(120):
+            (self.vault / f"Note {i:03}.md").write_text(
+                f"# Note {i:03}\n\nSome words about note {i}. "
+                f"[[Note {(i + 1) % 120:03}]]\n\n- [ ] task {i}\n",
+                encoding="utf-8")
+        self.invoke("vault_index", {"root": str(self.vault)})
+        first = self.invoke("vault_index", {"root": str(self.vault)})["result"]
+        gen = first["generation"]
+        self.assertGreater(len(first["files"]), 100)
+        self.invoke("write_file", {"path": str(self.vault / "Note 042.md"),
+                                    "content": "# Note 042\n\nChanged words. "
+                                               "[[Note 043]] [[Note 044]]\n\n- [ ] task 42\n- [ ] task 42b\n"})
+        delta = self.invoke("vault_index_delta", {"root": str(self.vault), "since": gen})["result"]
+        self.assertEqual(delta["kind"], "delta")
+        self.assertEqual(len(delta["files"]), 1)
+        ratio = len(json.dumps(delta)) / len(json.dumps(first))
+        self.assertLess(ratio, 0.05, ratio)
+
     def test_search_scores_name_matches(self):
         result = self.invoke("search_files", {"root": str(self.vault), "query": "alpha"})
         self.assertTrue(result["ok"])
-        self.assertEqual(result["result"][0]["name"], "Alpha.md")
-        # lib.rs adds +20 when the file name contains the query (needle is a
-        # substring of the name, not the other way round).
-        self.assertEqual(result["result"][0]["score"], 21)
+        out = result["result"]
+        # B132: the reply carries the total count of matching notes and the
+        # shown list ranks title hits first. search.rs still adds +20 per
+        # query word found in the file name.
+        self.assertEqual(out["total"], 2)
+        self.assertEqual(out["results"][0]["name"], "Alpha.md")
+        self.assertEqual(out["results"][0]["score"], 21)
+        self.assertEqual(out["results"][1]["name"], "Beta.md")
+        self.assertEqual(out["results"][1]["score"], 1)
 
     def test_one_task_operation_ticks_only_the_marker(self):
         path = self.vault / "Alpha.md"
@@ -344,19 +447,37 @@ class HarnessIPCTest(DevServerCase):
         self.assertIn("cannot write this board", refused["error"])
         self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["nodes"][0]["type"], "sticky")
 
-    def test_canvas_rejects_duplicate_ids_dangling_edges_and_junk(self):
+    def test_a_broken_board_opens_read_only_and_junk_is_still_refused(self):
+        # B139/D11: structural damage opens read-only with its problems named;
+        # only a file that cannot be parsed or is oversized stays a hard error.
         dup = self.vault / "dup.canvas"
         dup.write_text(json.dumps({"nodes": [{"id": "a"}, {"id": "a"}]}), encoding="utf-8")
-        self.assertIn("Duplicate canvas node id", self.invoke("read_canvas", {"path": str(dup)})["error"])
+        read = self.invoke("read_canvas", {"path": str(dup)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("another node already uses" in p for p in read["problems"]), read["problems"])
 
         dangling = self.vault / "dangling.canvas"
         dangling.write_text(json.dumps({"nodes": [{"id": "a"}],
                                         "edges": [{"id": "e", "fromId": "a", "toId": "ghost"}]}), encoding="utf-8")
-        self.assertIn("not on the canvas", self.invoke("read_canvas", {"path": str(dangling)})["error"])
+        read = self.invoke("read_canvas", {"path": str(dangling)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("not on the canvas" in p for p in read["problems"]), read["problems"])
 
         linkless = self.vault / "linkless.canvas"
         linkless.write_text(json.dumps({"nodes": [{"id": "a", "type": "link", "link": "  "}]}), encoding="utf-8")
-        self.assertIn("has no target", self.invoke("read_canvas", {"path": str(linkless)})["error"])
+        read = self.invoke("read_canvas", {"path": str(linkless)})["result"]
+        self.assertTrue(read["read_only"])
+        self.assertTrue(any("has no target" in p for p in read["problems"]), read["problems"])
+
+        # B139: the standard web-link card - `url`, not Zephyr's own `link` -
+        # opens clean, which is the whole point of the fix.
+        web = self.vault / "web.canvas"
+        web.write_text(json.dumps({"nodes": [
+            {"id": "a", "type": "link", "url": "https://example.com",
+             "x": 0, "y": 0, "width": 200, "height": 60}]}), encoding="utf-8")
+        read = self.invoke("read_canvas", {"path": str(web)})["result"]
+        self.assertFalse(read["read_only"], read["problems"])
+        self.assertEqual(read["doc"]["nodes"][0]["url"], "https://example.com")
 
         junk = self.vault / "junk.canvas"
         junk.write_text("not json at all", encoding="utf-8")

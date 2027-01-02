@@ -94,7 +94,11 @@ function afterSave(session) {
         notice('Kept as unsaved: you typed while it was writing');
     }
     clearTimeout(S.indexTimer);
-    S.indexTimer = setTimeout(() => refresh(true), 800);
+    // B134: a save changes one note's bytes - the backend patches the cached
+    // index from the changed paths in a few milliseconds. Forcing a full
+    // rebuild here sent the whole vault's index back over IPC on every burst
+    // of typing: 26 MB at 9,836 notes, 3.4 MB at 1,198.
+    S.indexTimer = setTimeout(() => refresh(), 800);
 }
 
 async function saveDocument(session) {
@@ -175,6 +179,12 @@ async function checkDisk() {
     let disk;
     try { disk = await invoke('file_state', { path: state.file }); } catch (_) { return; }
     if (docs.current(state.file) !== session) return;
+    if (disk.unreadable) {
+        // B108: cannot be read right now is not deleted — a lock or a dropped
+        // network drive must not close the note or discard the draft. The save
+        // path reports read errors honestly on its own.
+        return;
+    }
     if (!disk.exists) {
         if (session.dirty) {
             // B97: pass the transport so the draft is journaled the moment the
@@ -251,8 +261,10 @@ function adopt(session) {
 async function showCompare(session, kept) {
     const cmp = docs.compare(session);
     const body = el('div', 'compare');
-    body.appendChild(comparePane('Your draft', cmp.mine, cmp.editRevision));
-    body.appendChild(comparePane('On disk', cmp.theirs, cmp.diskRevision));
+    // B124: the draft and the disk pane mark the lines each side does not
+    // share - the conflict itself. The reference versions stay plain.
+    body.appendChild(comparePane('Your draft', cmp.mine, cmp.editRevision, cmp.theirs));
+    body.appendChild(comparePane('On disk', cmp.theirs, cmp.diskRevision, cmp.mine));
     body.appendChild(comparePane('Last saved by Zephyr', cmp.saved, cmp.savedRevision));
     if (kept) body.appendChild(comparePane('Kept by the backend', kept.content, `${kept.message} · ${new Date(kept.saved_ms).toLocaleString()}`));
     await modalChoice('Three versions of this file', body, [{ kind: 'back', label: 'Back' }]);
@@ -384,6 +396,34 @@ async function settleEverything(reason) {
             lockEditor(false);
         }
         if (result.ok && !docs.dirty().length) { refreshSaveBadge(); return true; }
+        // B149: a save that never lands used to hold the close forever with no
+        // word. The flush now answers after its limit; the drafts go to the
+        // journal - what is known - and the user decides: close anyway (the
+        // late write still lands on its own), or keep working.
+        if (!result.ok && result.message === 'the save did not finish in time') {
+            const names = [];
+            let journaled = false;
+            for (const path of result.unresolved) {
+                const stuck = docs.current(path);
+                if (!stuck) continue;
+                names.push(relPath(stuck.path));
+                const outcome = await docs.journalNow(stuck, transport,
+                    'the save did not finish before the close; the draft is kept');
+                journaled = journaled || Boolean(outcome);
+            }
+            const what = names.length ? names.join(', ') : 'the drafts';
+            const body = el('div', undefined,
+                `${what} did not save in time. `
+                + (journaled ? 'The draft is in the journal.'
+                    : 'The draft could not be journaled - closing loses it.')
+                + ' Close anyway?');
+            const action = await modalChoice(reason, body, [
+                { kind: 'close', label: 'Close anyway', danger: true },
+                { kind: 'wait', label: 'Keep working' },
+            ]);
+            if (action && action.kind === 'close') { refreshSaveBadge(); return true; }
+            return false;
+        }
         // The documents that did not land are blocked, so the badge says "save failed"
         // instead of the "Unsaved" the last keystroke left there.
         refreshSaveBadge();

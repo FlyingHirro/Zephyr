@@ -22,7 +22,7 @@ class ReviewFixesTest(unittest.TestCase):
         "app/editing.js": "notice('Find works on a note — leave the view first.')",
         "app/editor.js": "document.title = 'Zephyr';",
         "app/events.js": "const inField = (ev) =>",
-        "app/modals.js": "$('modal-ok').click();",
+        "app/modals.js": "modalOk.click();",
         "app/preview.js": "button('toggle-find').disabled",
         "app/settings.js": "['open', 'unfinished tasks']",
         "app/sidebar.js": "document.title = 'Zephyr';",
@@ -54,9 +54,13 @@ class ReviewFixesTest(unittest.TestCase):
 
     def test_the_graph_hotkeys_respect_the_field(self):
         text = (SRC / "app/events.js").read_text(encoding="utf-8")
-        self.assertIn("!inField(ev)", text)
-        self.assertEqual(text.count("!inField(ev)"), 2,
-                         "both the Alt+1..4 and the graph-letter branches need the guard")
+        # Bare letters must not fire while typing (B70): the graph-letter
+        # branch keeps the field guard. Alt+1..4 must NOT carry one - B122:
+        # they were dead while the editor had focus, and Alt+digits type
+        # nothing, so the guard only broke them. The probe in
+        # test_p1_workflows presses Alt+2 from inside the editor.
+        self.assertRegex(text, r"state\.view === 'graph' && !inField\(ev\)")
+        self.assertNotRegex(text, r"if \(ev\.altKey && [^\n]*inField")
 
     def test_the_canvas_undo_keeps_the_last_removal(self):
         text = (SRC / "canvas.js").read_text(encoding="utf-8")

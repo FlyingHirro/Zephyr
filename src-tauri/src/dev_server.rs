@@ -51,6 +51,9 @@ struct Counters {
     ms: HashMap<String, f64>,
     /// Index builds: commands after which the cached index is a new one.
     builds: u64,
+    /// B134: vault_index calls that asked for a full rebuild (force), counted
+    /// apart so a test can tell a save's incremental refresh from a forced one.
+    forced_index: u64,
     close_requests: u64,
 }
 
@@ -210,7 +213,8 @@ impl DevServer {
                 let answer = if args.get("detail").and_then(|v| v.as_bool()).unwrap_or(false) {
                     let ms: HashMap<&String, f64> =
                         counters.ms.iter().map(|(k, v)| (k, (v * 100.0).round() / 100.0)).collect();
-                    serde_json::json!({ "calls": counters.calls, "ms": ms, "builds": counters.builds })
+                    serde_json::json!({ "calls": counters.calls, "ms": ms, "builds": counters.builds,
+                                        "forced_index": counters.forced_index })
                 } else {
                     serde_json::json!(counters.calls)
                 };
@@ -218,6 +222,7 @@ impl DevServer {
                     counters.calls.clear();
                     counters.ms.clear();
                     counters.builds = 0;
+                    counters.forced_index = 0;
                 }
                 Ok(answer)
             }
@@ -303,6 +308,9 @@ impl DevServer {
         let counted = !cmd.starts_with("harness_");
         if counted {
             *self.counters.lock().unwrap().calls.entry(cmd.to_string()).or_default() += 1;
+        }
+        if cmd == "vault_index" && args.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
+            self.counters.lock().unwrap().forced_index += 1;
         }
         // Slept outside the gate, so a slow call does not hold up every other one.
         let wait = self.wait_for(cmd, &args);

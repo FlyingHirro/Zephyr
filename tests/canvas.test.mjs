@@ -80,7 +80,7 @@ fire('mousemove', { clientX: screen(360, 190).x, clientY: screen(360, 190).y, sh
 fire('mouseup', { clientX: screen(360, 190).x, clientY: screen(360, 190).y, shiftKey: true });
 check('shift+drag links two nodes', api.stats().edges === 1, `got ${api.stats().edges}`);
 const edge = doc().edges[0];
-check('edge points the right way', edge && edge.fromId === 'n1' && edge.toId === 'n2', JSON.stringify(edge));
+check('edges are spelled the JSON Canvas way', edge && edge.fromNode === 'n1' && edge.toNode === 'n2' && !('fromId' in edge), JSON.stringify(edge));
 
 // The same pair twice is not worth a second edge.
 fire('mousedown', { clientX: screen(60, 30).x, clientY: screen(60, 30).y, shiftKey: true });
@@ -188,11 +188,30 @@ check('the copy becomes the selection', qol.selected() === copyId, `selected ${q
 check('the copy lands clear of the original', qnode(copyId).x !== qnode('a').x);
 qol.linkSelected('Beta');
 const linked = qnode(copyId);
-check('linkSelected turns the node into a link', linked.type === 'link' && linked.link === 'Beta', JSON.stringify(linked));
+// B140: a note card is the spec's file card - other tools have an endpoint
+// to draw - not a Zephyr-only link field.
+check('linkSelected makes a file card', linked.type === 'file' && linked.file === 'Beta', JSON.stringify(linked));
 check('linkSelected drops the text', !linked.text, JSON.stringify(linked));
 qol.unlinkSelected();
 const unlinked = qnode(copyId);
 check('unlinkSelected puts the name back as text', unlinked.type === 'text' && unlinked.text === 'Beta', JSON.stringify(unlinked));
+check('unlink clears the file target', !unlinked.file, JSON.stringify(unlinked));
+
+// B140: boards Zephyr wrote before carry their own spellings - they keep
+// working, and a re-linked card migrates to the spec shape.
+qol.setData({
+    nodes: [
+        { id: 'old', type: 'link', link: 'Gamma', x: 0, y: 0, width: 120, height: 60 },
+        { id: 'keep', type: 'text', x: 200, y: 0, width: 120, height: 60, text: 'x' }
+    ],
+    edges: [{ id: 'e9', fromId: 'old', toId: 'keep', label: null, color: null }]
+});
+qol.select('old');
+qol.unlinkSelected();
+check('an old link card unlinks like a new one', qnode('old').type === 'text' && qnode('old').text === 'Gamma', JSON.stringify(qnode('old')));
+check('an old edge keeps its own spelling', qdoc().edges[0].fromId === 'old', JSON.stringify(qdoc().edges[0]));
+qol.linkSelected('Delta');
+check('re-linking migrates the card to the spec shape', qnode('old').type === 'file' && qnode('old').file === 'Delta' && !qnode('old').link, JSON.stringify(qnode('old')));
 
 painted.length = 0;
 qol.setTheme({ bg: '#f5f7fa' });

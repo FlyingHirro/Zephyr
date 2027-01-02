@@ -1,8 +1,10 @@
 // Zephyr Canvas — tiny .canvas editor on a 2D canvas. No dependencies.
 // Drag a node to move it, drag its corner to resize, Shift+drag from one node to
 // another to link them, click an edge to select it, double-click an edge to label it.
-// Format mirrors Obsidian's .canvas JSON: { nodes:[{id,type,x,y,width,height,text,link,shape,color}],
-// edges:[{id,fromId,toId,label,color}] } so an Obsidian canvas file loads unchanged.
+// Format is the JSON Canvas spec: { nodes:[{id,type,x,y,width,height,text,file,url,shape,color}],
+// edges:[{id,fromNode,toNode,label,color}] } - edges Zephyr draws new are spelled the spec
+// way (B140); edges a loaded file already carried keep their own spelling, so an untouched
+// board saves the same bytes it read.
 const PALETTE = { '1': '#e2707a', '2': '#f0b564', '3': '#56cbb8', '4': '#9ec7f0', '5': '#c9a0dc', '6': '#8b9aab' };
 
 // Same idea as the graph: setTheme merges overrides onto these defaults, so a
@@ -508,8 +510,11 @@ function create(canvas, handlers) {
 
     canvas.addEventListener('keydown', (ev) => {
         // Ctrl+Z takes back the last deletion: Delete is instant and autosaved,
-        // so one stray Backspace used to be unrecoverable.
-        if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+        // so one stray Backspace used to be unrecoverable. B122: the letter is
+        // read from the key's position too, so a layout that prints something
+        // else on KeyZ cannot kill the undo. (Self-contained on purpose: this
+        // file imports nothing.)
+        if ((ev.ctrlKey || ev.metaKey) && ((ev.key || '').toLowerCase() === 'z' || ev.code === 'KeyZ')) {
             if (restoreLastDeleted()) { h.onChange && h.onChange(); ev.preventDefault(); }
             return;
         }
@@ -557,8 +562,8 @@ function create(canvas, handlers) {
     function removeNode(id) {
         if (!editable()) { refuse(); return; }
         const node = doc.nodes.find(n => n.id === id) || null;
-        // Both spellings of an edge, or deleting a node leaves a standard
-        // fromNode/toNode edge dangling and the backend refuses the board.
+        // Both spellings of an edge, or deleting a node leaves a dangling
+        // edge and the board opens read-only afterwards.
         const gone = doc.edges.filter(e => {
             const [fromId, toId] = endsOf(e);
             return fromId === id || toId === id;
@@ -579,7 +584,10 @@ function create(canvas, handlers) {
             const [a, b] = endsOf(e);
             return a === fromId && b === toId;
         })) return null;
-        const edge = { id: nextId('e'), fromId, toId, label: null, color: null };
+        // B140: an edge Zephyr draws new is spelled the JSON Canvas way,
+        // fromNode/toNode - other tools get ends to draw. Edges a loaded file
+        // already carried keep their own spelling; endsOf reads both.
+        const edge = { id: nextId('e'), fromNode: fromId, toNode: toId, label: null, color: null };
         doc.edges.push(edge);
         selected = null;
         selEdge = edge.id;
@@ -695,16 +703,18 @@ function create(canvas, handlers) {
         return true;
     }
 
-    // A text node becomes a link node (the Obsidian way of pointing at a note),
-    // and back again: the name returns as plain text.
+    // A text node becomes a file card (the JSON Canvas way of pointing at a
+    // note - B140: not a Zephyr-only link field other tools cannot read), and
+    // back again: the name returns as plain text.
     function linkSelected(target) {
         if (!editable()) { refuse(); return false; }
         const n = selected ? nodeById(selected) : null;
         const name = String(target || '').trim();
         if (!n || !name) return false;
-        n.type = 'link';
-        n.link = name;
+        n.type = 'file';
+        n.file = name;
         n.text = '';
+        n.link = null;
         h.onChange && h.onChange();
         draw();
         return true;
@@ -713,9 +723,12 @@ function create(canvas, handlers) {
     function unlinkSelected() {
         if (!editable()) { refuse(); return false; }
         const n = selected ? nodeById(selected) : null;
-        if (!n || n.type !== 'link') return false;
-        n.text = String(n.link || '').replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop();
+        // B140: note cards are file cards now; the old link field still
+        // unlinks on boards Zephyr wrote before.
+        if (!n || (n.type !== 'link' && n.type !== 'file')) return false;
+        n.text = String(n.file || n.link || '').replace(/\\/g, '/').replace(/\.md$/, '').split('/').pop();
         n.type = 'text';
+        n.file = null;
         n.link = null;
         h.onChange && h.onChange();
         draw();

@@ -26,9 +26,11 @@ function uniqueSlug(text, used) {
 
 // A fence opens on three or more backticks or tildes (a backtick fence's info
 // holds no backtick) and closes on a run of the same character, at least as
-// long, alone on its line. Same rule as crates/vault/src/prose.rs.
+// long, alone on its line. A list marker in front ("- ```py", B129) does not
+// hide the fence: the index, the outline and the preview must agree on what
+// is code. Same rule as crates/vault/src/prose.rs.
 function fenceOpen(line) {
-    const m = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
+    const m = /^\s*(?:[-*+][ ]+|\d{1,9}[.)][ ]+)?(`{3,}|~{3,})(.*)$/.exec(line);
     if (!m || (m[1][0] === '`' && m[2].includes('`'))) return null;
     return m[1];
 }
@@ -79,6 +81,26 @@ function fuzzy(query, text) {
         i = at + 1;
     }
     return { score: 500 - (marks[marks.length - 1] - marks[0]), marks };
+}
+
+// ---------- key events that follow the layout ----------
+
+// B122: a shortcut means the key's position, not the character the layout
+// prints on it. event.key is the truth where the two agree; event.code (the
+// physical key) is the fallback on a Russian layout, an AZERTY digit row and
+// anywhere else the character differs. Both read a plain {key, code} object.
+function letterOf(ev) {
+    const k = String((ev && ev.key) || '').toLowerCase();
+    if (/^[a-z]$/.test(k)) return k;
+    const m = /^Key([A-Z])$/.exec(String((ev && ev.code) || ''));
+    return m ? m[1].toLowerCase() : '';
+}
+
+function digitOf(ev) {
+    const k = String((ev && ev.key) || '');
+    if (/^[1-9]$/.test(k)) return k;
+    const m = /^(?:Digit|Numpad)([1-9])$/.exec(String((ev && ev.code) || ''));
+    return m ? m[1] : '';
 }
 
 // ---------- find & replace ----------
@@ -203,6 +225,18 @@ function wrap(text, start, end, before, after) {
         const bare = inner.slice(before.length, inner.length - after.length);
         return { text: text.slice(0, start) + bare + text.slice(end), selStart: start, selEnd: start + bare.length };
     }
+    // B125: markers around the selection (or the caret) - the second press
+    // of a toggle takes them off instead of stacking a second pair, which
+    // is how "bold twice" used to end up as four stars on each side.
+    if (start >= before.length && end + after.length <= text.length &&
+        text.slice(start - before.length, start) === before &&
+        text.slice(end, end + after.length) === after) {
+        return {
+            text: text.slice(0, start - before.length) + inner + text.slice(end + after.length),
+            selStart: start - before.length,
+            selEnd: start - before.length + inner.length,
+        };
+    }
     const next = before + inner + after;
     const selStart = start + before.length;
     return { text: text.slice(0, start) + next + text.slice(end), selStart, selEnd: selStart + inner.length };
@@ -227,6 +261,61 @@ function outdentLines(text, start, end) {
         return l;
     }).join('\n');
     return { text: text.slice(0, from) + next + text.slice(end), selStart: from, selEnd: from + next.length };
+}
+
+// B125: Enter on a list line continues the list the way a writer expects.
+// An empty item ends the list instead of adding another marker, and an
+// ordered item counts up. Returns the new text and caret, or null when the
+// part of the line before the caret is not a list item.
+function continueList(text, caret, selEnd) {
+    const end = Math.max(caret, selEnd == null ? caret : selEnd);
+    const lineStart = text.lastIndexOf('\n', caret - 1) + 1;
+    const lineEnd = text.indexOf('\n', lineStart);
+    const full = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+    // B126: a numbered task ("1. [ ] ") keeps its box when continued, like
+    // a bullet task does.
+    const m = /^(\s*)((?:[-*+]\s+\[[ xX]\]\s|\d+[.)]\s+\[[ xX]\]\s|[-*+]\s|\d+[.)]\s))/.exec(text.slice(lineStart, caret));
+    if (!m) return null;
+    // An empty item: the marker comes off, the list ends, the caret stays.
+    if (caret === end && caret === lineStart + full.length && full.trim() === m[0].trim()) {
+        return { text: text.slice(0, lineStart) + text.slice(lineStart + m[0].length), caret: lineStart };
+    }
+    let prefix = m[0].replace(/[xX]/, ' ');
+    // B125: ordered items count up - "1." continues as "2.".
+    prefix = prefix.replace(/^(\s*)(\d+)([.)])/, (w, sp, n, close) => `${sp}${Number(n) + 1}${close}`);
+    return {
+        text: text.slice(0, caret) + '\n' + prefix + text.slice(end),
+        caret: caret + 1 + prefix.length,
+    };
+}
+
+// B125: a line prefix applies to every touched line, not just the first,
+// and a task keeps its checkbox under the new prefix ("- [ ] x" survives
+// "- " instead of losing the box). Empty lines are left alone.
+function reprefixLines(text, start, end, prefix) {
+    const from = lineBounds(text, start).start;
+    let stop = end;
+    // A selection that ends right after a newline does not touch that line.
+    if (stop > from && text[stop - 1] === '\n') stop -= 1;
+    const to = lineBounds(text, stop).end;
+    const body = text.slice(from, to);
+    const next = body.split('\n')
+        .map((l) => (l.trim() ? prefix + l.replace(/^(?:#{1,6}\s|>\s|[-*+]\s+|\d+[.)]\s+)/, '') : l))
+        .join('\n');
+    return { text: text.slice(0, from) + next + text.slice(to), selStart: from, selEnd: from + next.length };
+}
+
+// B124: the compare dialog marks the lines a version does not share with
+// the version it is compared against. The common prefix and suffix line
+// counts: everything between them is the changed region, on both sides.
+function diffLines(a, b) {
+    const la = String(a).split('\n'), lb = String(b).split('\n');
+    let pre = 0;
+    while (pre < la.length && pre < lb.length && la[pre] === lb[pre]) pre++;
+    let suf = 0;
+    while (suf < la.length - pre && suf < lb.length - pre
+        && la[la.length - 1 - suf] === lb[lb.length - 1 - suf]) suf++;
+    return { pre, suf };
 }
 
 // Ctrl+Enter on a line: tick the box, untick it, or make the line a task.
@@ -285,12 +374,16 @@ function completeLinks(query, notes, limit) {
 // and the CLI never disagree about where a link goes.
 
 const NOTE_EXT = /\.md$/i;
+// B131: the characters joinVault strips when a link creates a note (the
+// Windows-illegal ones). Stripped on both sides of the key, so a link
+// resolves to the note its own click would have made.
+const UNSAFE_CHARS = /[:*?"<>|]/g;
 
 // A note's identity: its vault-relative path with `/` separators, the one
 // recognised extension dropped, case folded. A dot anywhere else is part of the
 // title ("Release 1.2").
 function noteKey(rel) {
-    return String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(NOTE_EXT, '').toLowerCase();
+    return String(rel || '').replace(/\\/g, '/').replace(/^\/+/, '').replace(NOTE_EXT, '').replace(UNSAFE_CHARS, '').toLowerCase();
 }
 
 // What a link asks for, in the same shape. Anchors and aliases are already gone
@@ -301,7 +394,7 @@ function linkKey(ident) {
     s = s.replace(/\\/g, '/');
     while (s.startsWith('./')) s = s.slice(2);
     s = s.replace(/^\/+/, '').trim();
-    return s.replace(NOTE_EXT, '').toLowerCase();
+    return s.replace(NOTE_EXT, '').replace(UNSAFE_CHARS, '').toLowerCase();
 }
 
 // A line with its inline code spans blanked out, one mask character per
@@ -1051,6 +1144,19 @@ function boardMove(t, column, today) {
     }
 }
 
+// B127: a date move names the date it replaced. Dragging a card to Backlog
+// used to erase a March date without a word and say "Task reopened".
+// newDue: undefined or null leaves the date alone, "" clears it, anything
+// else sets it. Returns the notice text, or null when the date did not move.
+function dueMoveNote(oldDue, newDue) {
+    if (newDue === undefined || newDue === null) return null;
+    const had = oldDue || '';
+    const now = newDue || '';
+    if (had === now) return null;
+    const was = had ? `was 📅 ${had}` : 'it had no date';
+    return now === '' ? `Due date cleared — ${was}` : `Due date set to ${now} — ${was}`;
+}
+
 // B103: which task a dropped card means. The drag carries the card's own text;
 // a line number alone can name a different task after an outside edit moved
 // things under the drag, so the text resolves first and the line is only a
@@ -1104,8 +1210,9 @@ function sizedCache(limit) {
 }
 
 export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, findMatches, matchAround, replaceOne,
+    letterOf, digitOf,
     replaceAll, lineBounds, caretPosition, lineOffset, selectionWords, textChange, wrap,
-    indentLines, outdentLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
+    indentLines, outdentLines, continueList, reprefixLines, diffLines, toggleTaskAt, linkRequest, completeLinks, noteKey, linkKey,
     wikiLinks, linkTable, tagMatches, tagIndex, notesByTag, unresolvedLinks, orphanNotes,
     graphSubset, taskFilter, groupTasks, matchLines, hslHex, luminance, folderHash, normalizeColor,
     folderColorFor, folderList, THEMES, isTheme, nextTheme, graphPalette, canvasPalette,
@@ -1114,4 +1221,4 @@ export { sizedCache, slug, uniqueSlug, fenceOpen, fenceCloses, outline, fuzzy, f
     loadSession, readingTime, folderColors, setFolderColor, clearFolderColor, resetFolderColors,
     tableCells, tableBlockAt, replaceTableCell, tableAt, TABLE_LINE, TABLE_SEPARATOR, META_NAME_KEY,
     metaValue, metaSort, metaFilter, metaColumns, vaultFolders, KANBAN_COLUMNS, dueDate, taskLabel, validDate,
-    daySlice, kanbanColumns, kanbanColumnOf, boardMove, taskForDrop, localDate, addDays };
+    daySlice, kanbanColumns, kanbanColumnOf, boardMove, dueMoveNote, taskForDrop, localDate, addDays };
