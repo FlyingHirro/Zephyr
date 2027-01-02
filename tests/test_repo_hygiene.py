@@ -118,6 +118,16 @@ class RepoHygieneTest(unittest.TestCase):
         self.assertIn("[Desktop Entry]", desktop)
         self.assertIn("Exec=zephyr", desktop)
 
+    def test_the_arch_container_script_has_no_stray_apostrophes(self):
+        # v0.2.6: a comment inside the single-quoted container script said
+        # "image's" - the apostrophe silently ended the string, the container
+        # received half a script, and the runner tried to run pacman itself
+        # (exit 127). The script region between the two delimiters may hold
+        # no apostrophes at all; this is the pin that would have caught it.
+        release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        script = release.split("bash -ec '\n", 1)[1].split("\n            '\n", 1)[0]
+        self.assertNotIn("'", script, "an apostrophe inside the container script silently ends its quoting")
+
 
 if __name__ == "__main__":
     unittest.main()
